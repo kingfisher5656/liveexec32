@@ -38,6 +38,7 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 struct LC32RotationBuildVersion { uint32_t platform, version; };
 extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
+extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
 extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     UIWindow *window, UIViewController *client, void (^rotate)(void));
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation side);
@@ -55,9 +56,20 @@ namespace {
 const void *RegisteredClassKey = &RegisteredClassKey;
 // The side last announced by willRotate, so each turn is announced once.
 const void *AnnouncedOrientationKey = &AnnouncedOrientationKey;
+// The last declared side whose didRotate completed on this controller, used as
+// fromOrientation when UIKit passes an undeclared intermediate side (e.g.
+// portrait after a suppressed 3 -> 1 snap followed by 1 -> 4).
+const void *CompletedOrientationKey = &CompletedOrientationKey;
 // A side whose didRotate was delivered by AnnounceHostedLandscapeTurn, so a
 // native didRotate UIKit might still send for that turn is not repeated.
 const void *SyntheticDidRotateKey = &SyntheticDidRotateKey;
+// Per-controller delivery state for the current native rotation turn:
+// distinguishes a pending accepted willRotate from a rejected/redundant turn.
+enum class TurnDelivery : NSInteger { None = 0, Pending = 1, Suppressed = 2 };
+const void *TurnDeliveryKey = &TurnDeliveryKey;
+// Source orientation of a native didRotate that arrived while guest callbacks
+// were temporarily unavailable, so the pending turn can finish once callable.
+const void *PendingFromOrientationKey = &PendingFromOrientationKey;
 const void *WindowStateKey = &WindowStateKey;
 bool startupFinished;
 using NativeRotationQuery = BOOL (*)(id, SEL, UIInterfaceOrientation, BOOL, BOOL *);
@@ -446,13 +458,21 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
                 ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window, current) == orientation;
             bool initialSync = initializing && RegisteredClass(object_getClass(controller)) &&
                 sameOrientation;
-            if(initialSync) [controller willRotateToInterfaceOrientation:orientation duration:0];
+            if(initialSync) {
+                objc_setAssociatedObject(controller, AnnouncedOrientationKey, @(orientation),
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [controller willRotateToInterfaceOrientation:orientation duration:0];
+            }
             // Force only a same-orientation layout refresh. For an actual turn,
             // UIKit's forced path skips the client's rotation lifecycle, leaving
             // renderer layout and touch coordinates in the previous orientation.
             ((void (*)(id, SEL, UIInterfaceOrientation, NSTimeInterval, BOOL))objc_msgSend)(
                 window, rotate, orientation, 0, sameOrientation);
-            if(initialSync) [controller didRotateFromInterfaceOrientation:orientation];
+            if(initialSync) {
+                objc_setAssociatedObject(controller, CompletedOrientationKey, @(orientation),
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [controller didRotateFromInterfaceOrientation:orientation];
+            }
         } else {
             [UIViewController attemptRotationToDeviceOrientation];
         }
@@ -515,6 +535,8 @@ void ResyncLandscapeSideAfterRotation(UIWindow *window) {
 
 bool AnnounceWillRotate(UIViewController *controller, UIInterfaceOrientation orientation,
         NSTimeInterval duration);
+void AnnounceSyntheticTurn(UIViewController *content, UIInterfaceOrientation to,
+        UIInterfaceOrientation from, NSTimeInterval duration);
 
 // A portrait-hosted landscape game (launched with the phone upright; see
 // LC32DecidePortraitHostedLandscape in UIKit.mm) keeps its scene portrait,
@@ -544,10 +566,7 @@ void AnnounceHostedLandscapeTurn(UIWindow *window, UIInterfaceOrientation to,
         "announcing the landscape side to the guest\n", (long)from, (long)to);
     // One controller for both callbacks, even if willRotate replaces the
     // canvas content.
-    if(!AnnounceWillRotate(content, to, duration)) return;
-    [content didRotateFromInterfaceOrientation:from];
-    objc_setAssociatedObject(content, SyntheticDidRotateKey, @(to),
-        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    AnnounceSyntheticTurn(content, to, from, duration);
 }
 
 void UpdateWindows(UIInterfaceOrientation orientation, bool initialOnly) {
@@ -676,22 +695,99 @@ extern "C" void LC32PrepareNativeLegacyRotationClass(Class cls) {
 }
 
 namespace {
+bool AllowedGuestRotationOrientation(UIViewController *controller,
+        UIInterfaceOrientation orientation) {
+    const UIInterfaceOrientationMask bit = OrientationBit(orientation);
+    if(!(bit & DeclaredOrientations())) return false;
+    if(UIInterfaceOrientationIsPortrait(orientation)) {
+        // Legacy landscape-only plists (empty/missing UISupportedInterfaceOrientations
+        // with a landscape UIInterfaceOrientation) and portrait-hosted landscape
+        // windows snap the host scene to portrait without supporting portrait in the
+        // guest; suppress those portrait callbacks while preserving legitimate
+        // portrait callbacks on fixed-portrait apps that declare portrait support.
+        UIView *view = controller ? NativeView(controller) : nil;
+        UIWindow *window = view ? NativeWindow(view) : nil;
+        const bool portraitHosted = window
+            ? LC32UIKitWindowIsPortraitHosted(window)
+            : (LC32UIKitPortraitHostedStatusBarOrientation() != 0);
+        const UIInterfaceOrientationMask policyMask =
+            LC32UIKitGuestDeclaredOrientations();
+        if(portraitHosted ||
+                (policyMask &&
+                 !(policyMask &
+                   (UIInterfaceOrientationMaskPortrait |
+                    UIInterfaceOrientationMaskPortraitUpsideDown)))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool AnnounceWillRotate(UIViewController *controller, UIInterfaceOrientation orientation,
         NSTimeInterval duration) {
     if(!controller || !RegisteredClass(object_getClass(controller)) || !startupFinished ||
             !LC32NativeLegacyRotationCanCallGuest()) return false;
+    if(!AllowedGuestRotationOrientation(controller, orientation)) return false;
     NSNumber *announced = objc_getAssociatedObject(controller, AnnouncedOrientationKey);
     if(announced && announced.integerValue == orientation) return false;
     objc_setAssociatedObject(controller, AnnouncedOrientationKey, @(orientation),
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(controller, SyntheticDidRotateKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(controller, PendingFromOrientationKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(controller, TurnDeliveryKey,
+        @((NSInteger)TurnDelivery::Pending), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [controller willRotateToInterfaceOrientation:orientation duration:duration];
     return true;
 }
 
-// UIKit's own didRotate for a turn AnnounceHostedLandscapeTurn already
-// completed (its willRotate was deduplicated above).
+void FlushPendingDidRotate(UIViewController *content,
+        UIInterfaceOrientation to) {
+    // If a native willRotate(to) was delivered and its native didRotate arrived
+    // while guest callbacks were temporarily blocked, finish that pending turn
+    // now that callbacks are callable again.
+    NSNumber *state = objc_getAssociatedObject(content, TurnDeliveryKey);
+    NSNumber *announced = objc_getAssociatedObject(content, AnnouncedOrientationKey);
+    NSNumber *pendingFrom = objc_getAssociatedObject(content, PendingFromOrientationKey);
+    if(state && state.integerValue == (NSInteger)TurnDelivery::Pending &&
+            announced && announced.integerValue == to && pendingFrom &&
+            RegisteredClass(object_getClass(content)) && startupFinished &&
+            LC32NativeLegacyRotationCanCallGuest()) {
+        const UIInterfaceOrientation deferredFrom =
+            (UIInterfaceOrientation)pendingFrom.integerValue;
+        objc_setAssociatedObject(content, TurnDeliveryKey,
+            @((NSInteger)TurnDelivery::None), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, PendingFromOrientationKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, CompletedOrientationKey, @(to),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, SyntheticDidRotateKey, @(to),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [content didRotateFromInterfaceOrientation:deferredFrom];
+    }
+}
+
+void AnnounceSyntheticTurn(UIViewController *content,
+        UIInterfaceOrientation to, UIInterfaceOrientation from,
+        NSTimeInterval duration) {
+    if(AnnounceWillRotate(content, to, duration)) {
+        objc_setAssociatedObject(content, TurnDeliveryKey,
+            @((NSInteger)TurnDelivery::None), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, PendingFromOrientationKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, CompletedOrientationKey, @(to),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(content, SyntheticDidRotateKey, @(to),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [content didRotateFromInterfaceOrientation:from];
+        return;
+    }
+    FlushPendingDidRotate(content, to);
+}
+
+// UIKit's own didRotate for a turn AnnounceSyntheticTurn already completed
+// (its willRotate was deduplicated above).
 bool DidRotateAlreadyDelivered(UIViewController *controller) {
     NSNumber *synthetic = objc_getAssociatedObject(controller, SyntheticDidRotateKey);
     NSNumber *announced = objc_getAssociatedObject(controller, AnnouncedOrientationKey);
@@ -704,15 +800,95 @@ bool DidRotateAlreadyDelivered(UIViewController *controller) {
 
 extern "C" void LC32NativeLegacyRotationWillRotate(UIViewController *root,
         UIInterfaceOrientation orientation, NSTimeInterval duration) {
-    AnnounceWillRotate(LC32NativeLegacyRotationContentController(root), orientation, duration);
+    UIViewController *controller = LC32NativeLegacyRotationContentController(root);
+    if(!controller) return;
+    if(AnnounceWillRotate(controller, orientation, duration)) return;
+    NSNumber *announced = objc_getAssociatedObject(controller, AnnouncedOrientationKey);
+    NSNumber *state = objc_getAssociatedObject(controller, TurnDeliveryKey);
+    const bool duplicatePending =
+        state && state.integerValue == (NSInteger)TurnDelivery::Pending &&
+        announced && announced.integerValue == orientation;
+    if(!duplicatePending) {
+        objc_setAssociatedObject(controller, PendingFromOrientationKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(controller, TurnDeliveryKey,
+            @((NSInteger)TurnDelivery::Suppressed), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 extern "C" void LC32NativeLegacyRotationDidRotate(UIViewController *root,
         UIInterfaceOrientation fromOrientation) {
     UIViewController *controller = LC32NativeLegacyRotationContentController(root);
-    if(RegisteredClass(object_getClass(controller)) && startupFinished &&
-            LC32NativeLegacyRotationCanCallGuest())
-        [controller didRotateFromInterfaceOrientation:fromOrientation];
+    if(!controller) return;
+    NSNumber *state = objc_getAssociatedObject(controller, TurnDeliveryKey);
+    const TurnDelivery delivery = state
+        ? (TurnDelivery)state.integerValue : TurnDelivery::None;
+    if(delivery == TurnDelivery::Suppressed) {
+        objc_setAssociatedObject(controller, TurnDeliveryKey,
+            @((NSInteger)TurnDelivery::None), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(controller, PendingFromOrientationKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if(!objc_getAssociatedObject(controller, CompletedOrientationKey) &&
+                AllowedGuestRotationOrientation(controller, fromOrientation)) {
+            objc_setAssociatedObject(controller, CompletedOrientationKey,
+                @(fromOrientation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    if(!RegisteredClass(object_getClass(controller)) ||
+            DidRotateAlreadyDelivered(controller)) {
+        objc_setAssociatedObject(controller, TurnDeliveryKey,
+            @((NSInteger)TurnDelivery::None), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(controller, PendingFromOrientationKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    UIInterfaceOrientation effectiveFrom = fromOrientation;
+    if(!AllowedGuestRotationOrientation(controller, effectiveFrom)) {
+        NSNumber *completed = objc_getAssociatedObject(
+            controller, CompletedOrientationKey);
+        if(completed &&
+                AllowedGuestRotationOrientation(controller,
+                    (UIInterfaceOrientation)completed.integerValue)) {
+            effectiveFrom = (UIInterfaceOrientation)completed.integerValue;
+        } else {
+            const UIInterfaceOrientation hosted =
+                (UIInterfaceOrientation)LC32UIKitPortraitHostedStatusBarOrientation();
+            if(AllowedGuestRotationOrientation(controller, hosted)) {
+                effectiveFrom = hosted;
+            }
+        }
+    }
+    if(!startupFinished || !LC32NativeLegacyRotationCanCallGuest()) {
+        if(delivery == TurnDelivery::Pending) {
+            objc_setAssociatedObject(controller, PendingFromOrientationKey,
+                @(effectiveFrom), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
+    objc_setAssociatedObject(controller, TurnDeliveryKey,
+        @((NSInteger)TurnDelivery::None), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(controller, PendingFromOrientationKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSNumber *announced = objc_getAssociatedObject(
+        controller, AnnouncedOrientationKey);
+    if(announced) {
+        objc_setAssociatedObject(controller, CompletedOrientationKey,
+            announced, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [controller didRotateFromInterfaceOrientation:effectiveFrom];
+}
+
+extern "C" void LC32NativeLegacyRotationAnnounceLandscapeSide(
+        UIViewController *root, UIInterfaceOrientation to,
+        UIInterfaceOrientation from) {
+    UIViewController *content = LC32NativeLegacyRotationContentController(root);
+    if(!content) return;
+    if(from == UIInterfaceOrientationUnknown) {
+        FlushPendingDidRotate(content, to);
+        return;
+    }
+    AnnounceSyntheticTurn(content, to, from, 0);
 }
 
 extern "C" bool LC32NativeLegacyRotationStartupSceneReady(void) {
@@ -857,10 +1033,7 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
 - (void)lc32_rotationWindow:(UIWindow *)window didRotateFromInterfaceOrientation:(UIInterfaceOrientation)orientation
         oldSize:(CGSize)size {
     [self lc32_rotationWindow:window didRotateFromInterfaceOrientation:orientation oldSize:size];
-    UIViewController *controller = LC32NativeLegacyRotationContentController(self);
-    if(RegisteredClass(object_getClass(controller)) && startupFinished &&
-            LC32NativeLegacyRotationCanCallGuest() && !DidRotateAlreadyDelivered(controller))
-        [controller didRotateFromInterfaceOrientation:orientation];
+    LC32NativeLegacyRotationDidRotate(self, orientation);
 }
 @end
 
@@ -1167,5 +1340,7 @@ extern "C" void LC32NativeLegacyRotationWillRotate(UIViewController *,
     UIInterfaceOrientation, NSTimeInterval) {}
 extern "C" void LC32NativeLegacyRotationDidRotate(UIViewController *,
     UIInterfaceOrientation) {}
+extern "C" void LC32NativeLegacyRotationAnnounceLandscapeSide(UIViewController *,
+    UIInterfaceOrientation, UIInterfaceOrientation) {}
 extern "C" void LC32NativeLegacyRotationFollowDevice(void) {}
 #endif // LC32_UIKIT_COMPATIBILITY

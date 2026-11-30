@@ -74,6 +74,7 @@ struct AudioConverterEntry {
     std::vector<AudioStreamPacketDescription>
         callbackPacketDescriptions;
     std::mutex mutex;
+    bool pendingReset = false;
 };
 
 struct GuestAudioBuffer {
@@ -2097,6 +2098,62 @@ OSStatus DispatchAudioConverterDispose(
     return status;
 }
 
+struct ActiveAudioConverterFillScope {
+    AudioConverterEntry *entry;
+    ActiveAudioConverterFillScope *previous;
+
+    explicit ActiveAudioConverterFillScope(AudioConverterEntry *target)
+        : entry(target), previous(Current()) {
+        Current() = this;
+    }
+
+    ~ActiveAudioConverterFillScope() {
+        Current() = previous;
+    }
+
+    static ActiveAudioConverterFillScope *&Current() {
+        thread_local ActiveAudioConverterFillScope *head = nullptr;
+        return head;
+    }
+
+    static bool Contains(const AudioConverterEntry *target) {
+        for(const auto *scope = Current(); scope; scope = scope->previous) {
+            if(scope->entry == target) return true;
+        }
+        return false;
+    }
+};
+
+OSStatus DispatchAudioConverterReset(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 1)) return kAudio_ParamError;
+    auto entry = FindAudioConverter(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+
+    if(ActiveAudioConverterFillScope::Contains(entry.get())) {
+        /* FillComplexBuffer holds entry->mutex on this thread while the native
+         * converter synchronously invokes the guest input callback. Defer the
+         * reset until FillComplexBuffer unwinds so reentry cannot deadlock on
+         * entry->mutex or invalidate in-flight callback buffers. */
+        if(!entry->converter) return kAudio_ParamError;
+        entry->pendingReset = true;
+        return noErr;
+    }
+
+    std::lock_guard<std::mutex> lock(entry->mutex);
+    if(!entry->converter) return kAudio_ParamError;
+    OSStatus status;
+    {
+        AudioToolboxGuestHostCallQuiescence quiescence;
+        status = AudioConverterReset(entry->converter);
+    }
+    if(status == noErr) {
+        entry->callbackAudioStorage.clear();
+        entry->callbackPacketDescriptions.clear();
+    }
+    return status;
+}
+
 OSStatus DispatchAudioConverterFillComplexBuffer(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 6) || !SlotU32(call, 1) ||
@@ -2182,12 +2239,30 @@ OSStatus DispatchAudioConverterFillComplexBuffer(
         {
             std::lock_guard<std::mutex> lock(entry->mutex);
             if(!entry->converter) return kAudio_ParamError;
-            AudioToolboxGuestHostCallQuiescence quiescence;
-            status = AudioConverterFillComplexBuffer(
-                entry->converter, AudioConverterInputCallbackBridge,
-                &inputContext, &returnedPackets, hostList,
-                packetDescriptions.empty()
-                    ? nullptr : packetDescriptions.data());
+            entry->pendingReset = false;
+            {
+                ActiveAudioConverterFillScope activeFill(entry.get());
+                AudioToolboxGuestHostCallQuiescence quiescence;
+                status = AudioConverterFillComplexBuffer(
+                    entry->converter, AudioConverterInputCallbackBridge,
+                    &inputContext, &returnedPackets, hostList,
+                    packetDescriptions.empty()
+                        ? nullptr : packetDescriptions.data());
+            }
+            if(entry->pendingReset && entry->converter) {
+                entry->pendingReset = false;
+                OSStatus resetStatus;
+                {
+                    AudioToolboxGuestHostCallQuiescence quiescence;
+                    resetStatus = AudioConverterReset(entry->converter);
+                }
+                if(resetStatus == noErr) {
+                    entry->callbackAudioStorage.clear();
+                    entry->callbackPacketDescriptions.clear();
+                } else if(status == noErr) {
+                    status = resetStatus;
+                }
+            }
         }
 
         const u32 returnedBufferCount = hostList->mNumberBuffers;
@@ -4270,6 +4345,9 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioConverterDispose:
             return static_cast<u32>(
                 DispatchAudioConverterDispose(call));
+        case LC32AudioToolboxOpAudioConverterReset:
+            return static_cast<u32>(
+                DispatchAudioConverterReset(call));
         case LC32AudioToolboxOpAudioConverterFillComplexBuffer:
             return static_cast<u32>(
                 DispatchAudioConverterFillComplexBuffer(call));

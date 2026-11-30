@@ -69,6 +69,7 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 - (BOOL)applyGuestRootFrame:(CGRect)frame;
 - (BOOL)isGuestContentView:(UIView *)view;
 - (BOOL)restoreGuestContentView:(UIView *)view;
+- (void)refitAfterLockedPortraitGLRootProbe;
 @end
 
 /*
@@ -1911,8 +1912,20 @@ std::atomic<long> LC32PortraitHostedTurnedSide{0};
 
 extern "C" void LC32UIKitPortraitHostedSideChanged(
         UIInterfaceOrientation side) {
-    if(UIInterfaceOrientationIsLandscape(side))
-        LC32PortraitHostedTurnedSide.store(side);
+    if(!UIInterfaceOrientationIsLandscape(side)) return;
+    LC32PortraitHostedTurnedSide.store(side);
+    if(!pthread_main_np()) return;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+            LC32LegacyIPadContainerController *container =
+                LC32LegacyContainerForWindow(window);
+            if(container && container.isViewLoaded) {
+                [container fitGuestContentForViewport:container.view.bounds
+                    hostOrientation:UIInterfaceOrientationUnknown];
+            }
+        }
+    }
 }
 
 /* The side the guest draws its sideways canvas for: its launch side
@@ -4052,6 +4065,188 @@ bool LC32PhoneCanvasHasPortraitGLChild(UIView *contentView) {
     return false;
 }
 
+static char LC32LockedPortraitGLRootKey;
+/* Set on a GL root when LC32LegacyPhoneCanvasGeometryMode chose the portrait
+ * canvas only because its -setTransform: verdict was still unknown. */
+static char LC32LockedPortraitGLRootFallbackKey;
+
+/* GL roots whose -setTransform: verdict could not be probed yet (see
+ * LC32PhoneCanvasHasLockedPortraitGLRoot). Main thread only; compared by
+ * pointer so adding one never calls a guest -hash/-isEqual:. */
+static NSHashTable<UIView *> *LC32PendingLockedPortraitGLRoots;
+static CFRunLoopObserverRef LC32PendingLockedPortraitGLRootObserver;
+bool LC32PhoneCanvasHasLockedPortraitGLRoot(
+    UIView *contentView, bool allowProbe);
+
+/* True once for a root whose portrait canvas came from the unknown-verdict
+ * fallback and whose probe has since found that it forwards rotations: its
+ * container should classify it again. Clears the fallback mark once the
+ * verdict is known either way. */
+static bool LC32PhoneCanvasLockedPortraitGLRootFallbackResolved(UIView *view) {
+    if(!view || !objc_getAssociatedObject(
+            view, &LC32LockedPortraitGLRootFallbackKey)) {
+        return false;
+    }
+    NSNumber *verdict =
+        objc_getAssociatedObject(view, &LC32LockedPortraitGLRootKey);
+    if(!verdict) return false;
+    objc_setAssociatedObject(view, &LC32LockedPortraitGLRootFallbackKey,
+        nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return !verdict.boolValue;
+}
+
+static void LC32ProbePendingLockedPortraitGLRoots(void) {
+    NSArray<UIView *> *views =
+        LC32PendingLockedPortraitGLRoots.allObjects;
+    [LC32PendingLockedPortraitGLRoots removeAllObjects];
+    for(UIView *view in views) {
+        /* A root the game already took off its window is probed again if
+         * it is installed again. */
+        if(!LC32NativeViewWindow(view)) continue;
+        if(LC32PhoneCanvasHasLockedPortraitGLRoot(view, true)) continue;
+        /* Refit only on a known forwarding verdict; an inconclusive probe
+         * (the root is turned) waits for a later install or layout. */
+        NSNumber *verdict =
+            objc_getAssociatedObject(view, &LC32LockedPortraitGLRootKey);
+        if(!verdict || verdict.boolValue || !objc_getAssociatedObject(
+                view, &LC32LockedPortraitGLRootFallbackKey)) {
+            continue;
+        }
+        /* The install-time fallback kept this root on the portrait canvas;
+         * it forwards the turn after all, so let its container classify it
+         * as any other GL root. A container not in a scene yet does so on
+         * its next layout (-fitGuestContentForViewport:hostOrientation:). */
+        for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+                LC32LegacyIPadContainerController *container =
+                    LC32LegacyContainerForWindow(window);
+                if([container isGuestContentView:view]) {
+                    [container refitAfterLockedPortraitGLRootProbe];
+                }
+            }
+        }
+    }
+}
+
+/* Probe deferred roots at the first idle of the outermost main run loop
+ * once guest orientation callbacks are allowed: the boundary the startup
+ * gate (LC32_UIKit_UIApplicationMain) uses for the renderer's first turn. */
+static void LC32ScheduleLockedPortraitGLRootProbe(UIView *view) {
+    if(!view) return;
+    if(!pthread_main_np()) {
+        /* The copied block keeps the view alive until main adds it to the
+         * weak table. */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LC32ScheduleLockedPortraitGLRootProbe(view);
+        });
+        return;
+    }
+    if(objc_getAssociatedObject(view, &LC32LockedPortraitGLRootKey)) return;
+    if(!LC32PendingLockedPortraitGLRoots) {
+        LC32PendingLockedPortraitGLRoots = [[NSHashTable alloc]
+            initWithOptions:NSPointerFunctionsWeakMemory |
+                NSPointerFunctionsObjectPointerPersonality
+                   capacity:1];
+    }
+    [LC32PendingLockedPortraitGLRoots addObject:view];
+    if(LC32PendingLockedPortraitGLRootObserver) return;
+    LC32PendingLockedPortraitGLRootObserver =
+        CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault,
+            kCFRunLoopBeforeWaiting, true, LONG_MAX,
+            ^(CFRunLoopObserverRef observer, CFRunLoopActivity) {
+                if(LC32GuestCallbackDepth() >
+                        LC32GuestOrientationStartupCallbackDepth ||
+                        !LC32CanQueryGuestOrientation()) {
+                    return;
+                }
+                CFRunLoopObserverInvalidate(observer);
+                CFRelease(observer);
+                LC32PendingLockedPortraitGLRootObserver = nullptr;
+                LC32ProbePendingLockedPortraitGLRoots();
+            });
+    CFRunLoopAddObserver(CFRunLoopGetMain(),
+        LC32PendingLockedPortraitGLRootObserver, kCFRunLoopCommonModes);
+}
+
+/* A guest CAEAGLLayer root view whose guest class hierarchy overrides
+ * -setTransform: and actually rejects a rotation (PopCap's GameView in
+ * Zuma's Revenge, an empty override, and LC32PhoneProjectionRenderer in the
+ * phone canvas test) owns its own GL projection inside a portrait drawable.
+ * The verdict comes from calling that override once, so only probe when
+ * guest orientation callbacks are allowed (after the startup gate, on a
+ * registered main thread, not from a suppressed native callback) and
+ * allowProbe is set (install time, not host layout). Otherwise answer
+ * "locked" without caching it and probe at the next safe idle, which
+ * refits the container if the root turned out to forward the rotation. */
+bool LC32PhoneCanvasHasLockedPortraitGLRoot(
+        UIView *contentView, bool allowProbe) {
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    if(!contentView ||
+            ![LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass]) {
+        return false;
+    }
+    if(NSNumber *cached = objc_getAssociatedObject(
+            contentView, &LC32LockedPortraitGLRootKey)) {
+        return cached.boolValue;
+    }
+    Class guestClass = nil;
+    Class nativeSuper = UIView.class;
+    for(Class cls = object_getClass(contentView); cls && cls != UIView.class;
+            cls = class_getSuperclass(cls)) {
+        if([(id)cls isGuestClass]) {
+            if(!guestClass) guestClass = cls;
+        } else if(guestClass) {
+            nativeSuper = cls;
+            break;
+        }
+    }
+    if(!guestClass ||
+            class_getMethodImplementation(guestClass, @selector(setTransform:)) ==
+                class_getMethodImplementation(nativeSuper, @selector(setTransform:))) {
+        return false;
+    }
+    if(!allowProbe || !pthread_main_np() ||
+            !LC32CanQueryGuestOrientation()) {
+        /* Probing is unavailable (startup, off-main root assignment or host
+         * layout). Stay conservative without caching so a rotation-rejecting
+         * GL root keeps its portrait drawable, and retry when it is safe. */
+        LC32ScheduleLockedPortraitGLRootProbe(contentView);
+        return true;
+    }
+    const CGAffineTransform original = LC32NativeViewTransform(contentView);
+    if(!LC32TransformNearlyEquals(original, CGAffineTransformIdentity)) {
+        return false;
+    }
+    static bool probing = false;
+    /* A layout the override itself triggers must not promote the root to
+     * the landscape canvas before the verdict exists. */
+    if(probing) return true;
+    bool rejected = false;
+    probing = true;
+    @try {
+        const CGAffineTransform probe =
+            CGAffineTransformMake(0, 1, -1, 0, 0, 0);
+        ((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(
+            contentView, @selector(setTransform:), probe);
+        rejected = LC32TransformNearlyEquals(
+            LC32NativeViewTransform(contentView), original);
+        if(!rejected) {
+            ((void (*)(id, SEL, CGAffineTransform))objc_msgSend)(
+                contentView, @selector(setTransform:), original);
+            if(!LC32TransformNearlyEquals(
+                    LC32NativeViewTransform(contentView), original)) {
+                LC32NativeSetViewTransform(contentView, original);
+            }
+        }
+    } @finally {
+        probing = false;
+    }
+    objc_setAssociatedObject(contentView, &LC32LockedPortraitGLRootKey,
+        @(rejected), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return rejected;
+}
+
 bool LC32PhoneCanvasGeometryModeWasGuessed(UIViewController *controller) {
     return controller && objc_getAssociatedObject(
         controller, &LC32PhoneCanvasGeometryGuessKey) != nil;
@@ -4116,19 +4311,29 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
              * EAGLView in a plain controller view). */
             const bool portraitGLChild =
                 LC32PhoneCanvasHasPortraitGLChild(contentView);
+            const bool lockedPortraitGLRoot =
+                bounds.size.width < bounds.size.height &&
+                LC32TransformNearlyEquals(
+                    LC32NativeViewTransform(contentView),
+                    CGAffineTransformIdentity) &&
+                LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true);
             const bool portraitGLSurface = portraitGLChild ||
                 [LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass];
             /* iOS 6 turned and resized a landscape-only root even when it
              * is the GL view itself (Zenonia 5's cocos2d EAGLView), before
-             * the engine sized its framebuffer at makeKeyAndVisible. */
+             * the engine sized its framebuffer at makeKeyAndVisible. A guest
+             * GL view that overrides -setTransform: blocks UIKit's rotation
+             * and keeps a portrait drawable instead. */
             const bool rotatedGLRoot =
                 [LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass] &&
+                !lockedPortraitGLRoot &&
                 LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
                 !(LC32GuestInterfacePolicy().declaredOrientations &
                   (UIInterfaceOrientationMaskPortrait |
                    UIInterfaceOrientationMaskPortraitUpsideDown));
-            const bool landscapeLayout = rotatedGLRoot || (!portraitGLChild &&
-                LC32PhoneCanvasContentHasLandscapeLayout(contentView));
+            const bool landscapeLayout = rotatedGLRoot ||
+                (!portraitGLChild && !lockedPortraitGLRoot &&
+                 LC32PhoneCanvasContentHasLandscapeLayout(contentView));
             if(LC32GuestUsesFixedLandscapePhoneCanvas() &&
                     bounds.size.width < bounds.size.height &&
                     LC32TransformNearlyEquals(
@@ -4139,6 +4344,14 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
                  * projection matrix. Preserve it before the first drawable
                  * allocation; some old renderers never reallocate storage.
                  * Matching only the short/long edges loses this contract. */
+                if(lockedPortraitGLRoot && !objc_getAssociatedObject(
+                        contentView, &LC32LockedPortraitGLRootKey)) {
+                    /* Only the unknown -setTransform: verdict decided this;
+                     * the deferred probe may still turn it landscape. */
+                    objc_setAssociatedObject(contentView,
+                        &LC32LockedPortraitGLRootFallbackKey, @YES,
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
                 return LC32LegacyIPadGeometryModePreservePhonePortraitCanvas;
             }
             /* Old applications often follow setRootViewController: with a
@@ -6129,6 +6342,19 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
          * the portrait canvas was only a default. Classify the loaded view. */
         _geometryMode = LC32LegacyPhoneCanvasGeometryMode(controller);
     }
+    if(_geometryMode ==
+            LC32LegacyIPadGeometryModePreservePhonePortraitCanvas) {
+        /* Ensure a replacement controller that inherited portrait mode still
+         * caches its rotation-rejection verdict while install-time probing is
+         * allowed, so later refits do not promote a locked portrait GL root. */
+        (void)LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true);
+    }
+    if(generation != _guestContentGeneration ||
+            controller != _guestContentController) {
+        /* Probing a guest -setTransform: override can synchronously replace the
+         * window root; abort this stale install before mutating containment. */
+        return;
+    }
     CGRect canonicalBounds = LC32NativeViewBounds(contentView);
     const CGFloat shortEdge = MIN(canonicalBounds.size.width,
                                   canonicalBounds.size.height);
@@ -6264,8 +6490,33 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     _fittingGuestContent = YES;
     if(_geometryMode ==
             LC32LegacyIPadGeometryModePreservePhonePortraitCanvas &&
+            LC32PhoneCanvasLockedPortraitGLRootFallbackResolved(contentView)) {
+        /* The portrait canvas was only the fallback for a GL root whose
+         * -setTransform: could not be probed at install; it forwards the
+         * turn, so classify it as at install with the verdict known. The
+         * verdict is cached, so this does not call guest code. */
+        UIView *currentView = nil;
+        const LC32LegacyIPadGeometryMode mode =
+            LC32NativeViewIfLoaded(_guestContentController, &currentView) &&
+                currentView == contentView
+            ? LC32LegacyPhoneCanvasGeometryMode(_guestContentController)
+            : _geometryMode;
+        if(mode == LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
+            _geometryMode = mode;
+            _canonicalGuestBounds =
+                CGRectMake(0, 0, LC32GuestPhoneCanvasLongEdge(), 320);
+            fprintf(stderr, "LC32: canvas root %s forwards -setTransform:; "
+                "mode %d (%.0fx%.0f)\n",
+                object_getClassName(_guestContentController),
+                (int)_geometryMode, _canonicalGuestBounds.size.width,
+                _canonicalGuestBounds.size.height);
+        }
+    }
+    if(_geometryMode ==
+            LC32LegacyIPadGeometryModePreservePhonePortraitCanvas &&
             LC32GuestUsesFixedLandscapePhoneCanvas() &&
             !LC32PhoneCanvasHasPortraitGLChild(contentView) &&
+            !LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, false) &&
             LC32PhoneCanvasContentHasLandscapeLayout(contentView)) {
         /* Engines that add their controls after the root is installed
          * (Zenonia 5) only now show that the root is a landscape canvas. */
@@ -6431,6 +6682,17 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     return YES;
 }
 
+/* LC32ProbePendingLockedPortraitGLRoots found that the GL root installed on
+ * the portrait canvas (the conservative answer while its -setTransform:
+ * override could not be probed) forwards rotations after all; the refit
+ * classifies it again (see -fitGuestContentForViewport:hostOrientation:). */
+- (void)refitAfterLockedPortraitGLRootProbe {
+    if(!self.isViewLoaded || !_guestContentView) return;
+    [self fitGuestContentForViewport:self.view.bounds
+        hostOrientation:UIInterfaceOrientationUnknown];
+    [self scheduleGuestLayout];
+}
+
 - (BOOL)isGuestContentView:(UIView *)view {
     return view && view == _guestContentView;
 }
@@ -6518,10 +6780,45 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     const UIInterfaceOrientation side = scene.interfaceOrientation;
     if(!UIInterfaceOrientationIsLandscape(side)) return;
     const UIInterfaceOrientation previous = _layoutLandscapeSide;
+    if(!UIInterfaceOrientationIsLandscape(previous)) {
+        _layoutLandscapeSide = side;
+        if(LC32NativeLegacyRotationCanCallGuest()) {
+            LC32NativeLegacyRotationAnnounceLandscapeSide(
+                self, side, UIInterfaceOrientationUnknown);
+        }
+        return;
+    }
+    if(previous == side) {
+        if(LC32NativeLegacyRotationCanCallGuest()) {
+            LC32NativeLegacyRotationAnnounceLandscapeSide(
+                self, side, UIInterfaceOrientationUnknown);
+        }
+        return;
+    }
+    /* A 180-degree turn keeps the container's bounds size, so UIKit does not
+     * re-run viewDidLayoutSubviews. Refit the inner canvas wrapper so a
+     * portrait-canvas counter-rotation flips with the new landscape side. */
+    [self fitGuestContentForViewport:self.view.bounds
+        hostOrientation:UIInterfaceOrientationUnknown];
+    if(!LC32NativeLegacyRotationCanCallGuest()) return;
     _layoutLandscapeSide = side;
-    if(!UIInterfaceOrientationIsLandscape(previous) || previous == side) return;
-    LC32NativeLegacyRotationWillRotate(self, side, 0);
-    LC32NativeLegacyRotationDidRotate(self, previous);
+    LC32NativeLegacyRotationAnnounceLandscapeSide(self, side, previous);
+}
+
+- (void)willAnimateRotationToInterfaceOrientation:
+        (UIInterfaceOrientation)toInterfaceOrientation
+                                         duration:(NSTimeInterval)duration {
+    [super willAnimateRotationToInterfaceOrientation:toInterfaceOrientation
+                                            duration:duration];
+    [self fitGuestContentForViewport:self.view.bounds
+        hostOrientation:UIInterfaceOrientationUnknown];
+}
+
+- (void)didRotateFromInterfaceOrientation:
+        (UIInterfaceOrientation)fromInterfaceOrientation {
+    [super didRotateFromInterfaceOrientation:fromInterfaceOrientation];
+    [self fitGuestContentForViewport:self.view.bounds
+        hostOrientation:UIInterfaceOrientationUnknown];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object

@@ -25,6 +25,11 @@ void LC32NativeLegacyRotationWillRotate(UIViewController *root,
     UIInterfaceOrientation orientation, NSTimeInterval duration);
 void LC32NativeLegacyRotationDidRotate(UIViewController *root,
     UIInterfaceOrientation fromOrientation);
+/* Deliver a synthetic landscape side flip (e.g. from the scene observer when
+ * UIKit skips window rotation callbacks on a 180-degree turn) only if no
+ * native turn for `to` is already announced or pending. */
+void LC32NativeLegacyRotationAnnounceLandscapeSide(UIViewController *root,
+    UIInterfaceOrientation to, UIInterfaceOrientation from);
 /* Re-run the device-orientation rotation after the allowed sides changed. */
 void LC32NativeLegacyRotationFollowDevice(void);
 

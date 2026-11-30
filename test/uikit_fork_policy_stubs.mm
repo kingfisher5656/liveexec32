@@ -4,7 +4,14 @@
 // rotation fixtures do not use the fixed phone canvas or portrait hosting.
 extern "C" bool LC32FullScreenRootlessHostingActive(void) { return false; }
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *) {}
+extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
+        UIWindow *, UIViewController *, void (^rotate)(void)) {
+    if(rotate) rotate();
+}
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void) { return false; }
+extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void) {
+    return 0;
+}
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void) { return 0; }
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation) {}
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *) { return false; }

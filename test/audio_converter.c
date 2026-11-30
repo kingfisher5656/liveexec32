@@ -95,6 +95,42 @@ static OSStatus retained_converter_input_callback(
     return noErr;
 }
 
+typedef struct {
+    AudioConverterRef converter;
+    SInt16 samples[2];
+    UInt32 callbackCount;
+    OSStatus resetStatus;
+    int callbackValid;
+} ReentrantResetInputState;
+
+static OSStatus reentrant_reset_input_callback(
+        AudioConverterRef converter, UInt32 *ioNumberDataPackets,
+        AudioBufferList *ioData,
+        AudioStreamPacketDescription **outDataPacketDescription,
+        void *inUserData) {
+    ReentrantResetInputState *state = (ReentrantResetInputState *)inUserData;
+    if(!state || converter != state->converter || !ioNumberDataPackets ||
+       !ioData || ioData->mNumberBuffers < 1) {
+        if(state) state->callbackValid = 0;
+        if(ioNumberDataPackets) *ioNumberDataPackets = 0;
+        return kAudio_ParamError;
+    }
+
+    ++state->callbackCount;
+    if(outDataPacketDescription) *outDataPacketDescription = NULL;
+    if(state->callbackCount != 1) {
+        *ioNumberDataPackets = 0;
+        return noErr;
+    }
+
+    ioData->mBuffers[0].mNumberChannels = 1;
+    ioData->mBuffers[0].mDataByteSize = sizeof(state->samples);
+    ioData->mBuffers[0].mData = state->samples;
+    *ioNumberDataPackets = 2;
+    state->resetStatus = AudioConverterReset(converter);
+    return noErr;
+}
+
 static AudioStreamBasicDescription pcm_format(void) {
     AudioStreamBasicDescription format = {0};
     format.mSampleRate = 44100.0;
@@ -237,6 +273,153 @@ int main(void) {
             AudioConverterDispose(retainedConverter);
         passed &= retainedDisposeStatus == noErr;
     }
+
+    OSStatus (*resetConverter)(AudioConverterRef) = AudioConverterReset;
+    const OSStatus nullResetStatus = resetConverter(NULL);
+    const OSStatus invalidResetStatus = resetConverter(
+        (AudioConverterRef)(uintptr_t)0x12345678);
+    const int invalidResetPassed = nullResetStatus != noErr &&
+        invalidResetStatus != noErr;
+    passed &= invalidResetPassed;
+    printf("audio-converter-reset-invalid: %s (null=%d invalid=%d)\n",
+        invalidResetPassed ? "PASS" : "FAIL",
+        (int)nullResetStatus, (int)invalidResetStatus);
+
+    AudioConverterRef resetTestConverter = NULL;
+    const OSStatus resetNewStatus = newConverter(
+        &format, &format, &resetTestConverter);
+    RetainedConverterInputState resetRetainedState = {
+        .converter = resetTestConverter,
+        .samples = {321, -654},
+        .callbackValid = 1,
+    };
+    SInt16 resetFirstSample = 0;
+    SInt16 resetAfterSample = 0;
+    UInt32 resetAfterFrames = 1;
+    OSStatus resetFillBeforeStatus = kAudio_ParamError;
+    OSStatus resetStatus = kAudio_ParamError;
+    OSStatus resetFillAfterStatus = kAudio_ParamError;
+    if(resetNewStatus == noErr && resetTestConverter) {
+        expectedRetainedInputState = &resetRetainedState;
+        UInt32 frameCount = 1;
+        AudioBufferList firstList = {
+            .mNumberBuffers = 1,
+            .mBuffers = {{
+                .mNumberChannels = 1,
+                .mDataByteSize = sizeof(resetFirstSample),
+                .mData = &resetFirstSample,
+            }},
+        };
+        resetFillBeforeStatus = AudioConverterFillComplexBuffer(
+            resetTestConverter, retained_converter_input_callback,
+            &resetRetainedState, &frameCount, &firstList, NULL);
+        if(resetFillBeforeStatus != noErr || frameCount != 1 ||
+           resetFirstSample != resetRetainedState.samples[0]) {
+            resetRetainedState.callbackValid = 0;
+        }
+        resetStatus = AudioConverterReset(resetTestConverter);
+        AudioBufferList afterList = {
+            .mNumberBuffers = 1,
+            .mBuffers = {{
+                .mNumberChannels = 1,
+                .mDataByteSize = sizeof(resetAfterSample),
+                .mData = &resetAfterSample,
+            }},
+        };
+        resetFillAfterStatus = AudioConverterFillComplexBuffer(
+            resetTestConverter, retained_converter_input_callback,
+            &resetRetainedState, &resetAfterFrames, &afterList, NULL);
+        expectedRetainedInputState = NULL;
+    }
+    const int resetFlushesPassed = resetNewStatus == noErr &&
+        resetRetainedState.callbackValid &&
+        resetFillBeforeStatus == noErr &&
+        resetStatus == noErr &&
+        resetFillAfterStatus == noErr &&
+        resetRetainedState.callbackCount == 2 &&
+        resetAfterFrames == 0;
+    passed &= resetFlushesPassed;
+    printf("audio-converter-reset-flushes-buffer: %s "
+           "(new=%d before=%d reset=%d after=%d callbacks=%u afterFrames=%u)\n",
+        resetFlushesPassed ? "PASS" : "FAIL",
+        (int)resetNewStatus, (int)resetFillBeforeStatus,
+        (int)resetStatus, (int)resetFillAfterStatus,
+        (unsigned int)resetRetainedState.callbackCount,
+        (unsigned int)resetAfterFrames);
+    if(resetTestConverter) {
+        const OSStatus resetDisposeStatus =
+            AudioConverterDispose(resetTestConverter);
+        const OSStatus disposedResetStatus =
+            resetConverter(resetTestConverter);
+        const int disposedResetPassed = resetDisposeStatus == noErr &&
+            disposedResetStatus != noErr;
+        passed &= disposedResetPassed;
+        printf("audio-converter-reset-after-dispose: %s (dispose=%d reset=%d)\n",
+            disposedResetPassed ? "PASS" : "FAIL",
+            (int)resetDisposeStatus, (int)disposedResetStatus);
+    }
+
+    AudioConverterRef reentrantConverter = NULL;
+    const OSStatus reentrantNewStatus = newConverter(
+        &format, &format, &reentrantConverter);
+    ReentrantResetInputState reentrantState = {
+        .converter = reentrantConverter,
+        .samples = {777, -888},
+        .resetStatus = kAudio_ParamError,
+        .callbackValid = 1,
+    };
+    SInt16 reentrantFirstSample = 0;
+    SInt16 reentrantAfterSample = 0;
+    UInt32 reentrantAfterFrames = 1;
+    OSStatus reentrantFirstStatus = kAudio_ParamError;
+    OSStatus reentrantAfterStatus = kAudio_ParamError;
+    if(reentrantNewStatus == noErr && reentrantConverter) {
+        UInt32 firstFrames = 1;
+        AudioBufferList firstList = {
+            .mNumberBuffers = 1,
+            .mBuffers = {{
+                .mNumberChannels = 1,
+                .mDataByteSize = sizeof(reentrantFirstSample),
+                .mData = &reentrantFirstSample,
+            }},
+        };
+        reentrantFirstStatus = AudioConverterFillComplexBuffer(
+            reentrantConverter, reentrant_reset_input_callback,
+            &reentrantState, &firstFrames, &firstList, NULL);
+        if(reentrantFirstStatus != noErr || firstFrames != 1 ||
+           reentrantFirstSample != reentrantState.samples[0]) {
+            reentrantState.callbackValid = 0;
+        }
+        AudioBufferList afterList = {
+            .mNumberBuffers = 1,
+            .mBuffers = {{
+                .mNumberChannels = 1,
+                .mDataByteSize = sizeof(reentrantAfterSample),
+                .mData = &reentrantAfterSample,
+            }},
+        };
+        reentrantAfterStatus = AudioConverterFillComplexBuffer(
+            reentrantConverter, reentrant_reset_input_callback,
+            &reentrantState, &reentrantAfterFrames, &afterList, NULL);
+        const OSStatus reentrantDisposeStatus =
+            AudioConverterDispose(reentrantConverter);
+        passed &= reentrantDisposeStatus == noErr;
+    }
+    const int reentrantResetPassed = reentrantNewStatus == noErr &&
+        reentrantState.callbackValid &&
+        reentrantState.resetStatus == noErr &&
+        reentrantFirstStatus == noErr &&
+        reentrantAfterStatus == noErr &&
+        reentrantState.callbackCount == 2 &&
+        reentrantAfterFrames == 0;
+    passed &= reentrantResetPassed;
+    printf("audio-converter-reset-reentrant: %s "
+           "(new=%d first=%d reset=%d after=%d callbacks=%u afterFrames=%u)\n",
+        reentrantResetPassed ? "PASS" : "FAIL",
+        (int)reentrantNewStatus, (int)reentrantFirstStatus,
+        (int)reentrantState.resetStatus, (int)reentrantAfterStatus,
+        (unsigned int)reentrantState.callbackCount,
+        (unsigned int)reentrantAfterFrames);
 
     const OSStatus disposeStatus = AudioConverterDispose(converter);
     const int disposePassed = disposeStatus == noErr;
