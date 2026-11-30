@@ -45,6 +45,8 @@ extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation side);
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void);
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *window);
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *window);
+extern "C" bool LC32UIKitPortraitCanvasTurnsController(
+    UIWindow *window, UIViewController *controller);
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window);
 extern "C" void LC32UIKitNoteRootlessControllerOrientation(
     UIViewController *controller, UIInterfaceOrientation orientation);
@@ -404,7 +406,11 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
         // the old rotatable-client path. The scene-era window updater ignores
         // it without a root controller. Keep the hierarchy intact, and leave
         // NO-returning/manual renderers in charge of their own transforms.
+        // A fixed portrait phone canvas turns a landscape-only controller
+        // itself (UIKit.mm); UIKit's turn would size its view to the scene,
+        // past the canvas.
         if(accepted && UsesLegacyRotationPolicy(object_getClass(controller)) &&
+                !LC32UIKitPortraitCanvasTurnsController(window, controller) &&
                 [window respondsToSelector:@selector(_setRotatableClient:toOrientation:
                     updateStatusBar:duration:force:isRotating:)]) {
             RotationRequest request{window, controller, orientation, accepted, activeRequest};

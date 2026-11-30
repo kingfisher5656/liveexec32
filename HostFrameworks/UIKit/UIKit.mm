@@ -3901,6 +3901,28 @@ void LC32FitPortraitPhoneCanvasWindow(UIWindow *window) {
  * timed re-fits above (Dungeon Raid: several seconds of OpenFeint/PlayHaven
  * set-up), leaving a 320x480 GL picture at the bottom of a taller drawable.
  * Re-fit after UIKit is done with the window. */
+/* True when LC32RotatePortraitPhoneCanvasController turns this window's
+ * controller inside the 320x480 canvas itself (the first subview's guest
+ * controller refuses portrait but accepts a landscape side). UIKit's
+ * rotatable-client turn of that controller would lay it out scene-sized, past
+ * the canvas (LegacyRotation.mm, UpdateWindow). Other controllers keep it. */
+extern "C" bool LC32UIKitPortraitCanvasTurnsController(
+        UIWindow *window, UIViewController *controller) {
+    if(!window || !controller || !window.guest_selfOrNull ||
+            !LC32GuestUsesFixedPortraitPhoneCanvas() ||
+            LC32NativeViewSubviews(window).firstObject.nextResponder != controller ||
+            !LC32ObjectUsesGuestClass(controller)) return false;
+    SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
+    if(![controller respondsToSelector:should]) return false;
+    auto accepts = [&](UIInterfaceOrientation orientation) {
+        return ((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
+            controller, should, orientation) != NO;
+    };
+    return !accepts(UIInterfaceOrientationPortrait) &&
+        (accepts(UIInterfaceOrientationLandscapeRight) ||
+         accepts(UIInterfaceOrientationLandscapeLeft));
+}
+
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *window) {
     if(!window || !window.guest_selfOrNull ||
             !LC32GuestUsesFixedPortraitPhoneCanvas()) return;
