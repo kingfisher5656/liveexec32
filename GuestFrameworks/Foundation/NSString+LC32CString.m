@@ -1,8 +1,49 @@
 #import <Foundation/Foundation+LC32.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <LC32/LC32.h>
+#import <objc/runtime.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+/*
+ * Returns guest storage for a `required`-byte C string (NUL included) whose
+ * bytes past the NUL are zero through a 16-byte boundary, at least 4 bytes.
+ * Native Foundation usually leaves zeros there, and pre-iOS 7 code assumed
+ * a 40-character UDID: Ace Combat Xi memcpys 40 bytes from
+ * -[UIDevice uniqueIdentifier].UTF8String (36 characters here) into its
+ * save checksum, so stale heap bytes made every save fail on reload.
+ *
+ * C strings get their own associated storage: the generic guest buffer also
+ * backs CFStringGetCharactersPtr, whose UniChar pointer must survive a later
+ * UTF8String on the same string.
+ */
+static const void *kLC32CStringBuffer = &kLC32CStringBuffer;
+
+static char *LC32ZeroPaddedCStringBuffer(id string, uint32_t required) {
+    if(!string || !required || required > UINT32_MAX - 32) return NULL;
+    const uint32_t capacity = (required + 4 + 15) & ~(uint32_t)15;
+    @synchronized(string) {
+        LC32GuestBuffer *buffer =
+            objc_getAssociatedObject(string, kLC32CStringBuffer);
+        if(!buffer) {
+            buffer = [LC32GuestBuffer new];
+            objc_setAssociatedObject(string, kLC32CStringBuffer, buffer,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [buffer release];
+        }
+        if(buffer->_capacity < capacity) {
+            void *grown = realloc(buffer->_bytes, capacity);
+            if(!grown) return NULL;
+            buffer->_bytes = grown;
+            buffer->_capacity = capacity;
+        }
+        char *bytes = buffer->_bytes;
+        memset(bytes + required, 0, capacity - required);
+        return bytes;
+    }
+}
 
 @implementation NSString (LC32CString)
 
@@ -26,7 +67,7 @@
 - (const char *)UTF8String {
     uint32_t required = LC32CopyHostStringUTF8(self.host_self, NULL, 0);
     if(!required) return NULL;
-    char *bytes = LC32GetAssociatedGuestBuffer(self, required);
+    char *bytes = LC32ZeroPaddedCStringBuffer(self, required);
     if(!bytes) return NULL;
     return LC32CopyHostStringUTF8(self.host_self, bytes, required) == required
         ? bytes : NULL;
@@ -36,7 +77,7 @@
     uint32_t required = LC32CopyHostStringBytes(
         self.host_self, (uint32_t)encoding, NULL, 0);
     if(!required) return NULL;
-    char *bytes = LC32GetAssociatedGuestBuffer(self, required);
+    char *bytes = LC32ZeroPaddedCStringBuffer(self, required);
     if(!bytes) return NULL;
     return LC32CopyHostStringBytes(
         self.host_self, (uint32_t)encoding, bytes, required) == required
@@ -125,7 +166,7 @@ static CFStringEncoding LC32DefaultCStringCFEncoding(void) {
     if(!data) return NULL;
     const NSUInteger size = data.length;
     if(size >= UINT32_MAX) return NULL;
-    char *bytes = LC32GetAssociatedGuestBuffer(self, (uint32_t)size + 1);
+    char *bytes = LC32ZeroPaddedCStringBuffer(self, (uint32_t)size + 1);
     if(!bytes) return NULL;
     if(size) [data getBytes:bytes length:size];
     bytes[size] = '\0';
