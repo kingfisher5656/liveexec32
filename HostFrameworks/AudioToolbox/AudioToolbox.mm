@@ -75,6 +75,9 @@ struct AudioConverterEntry {
         callbackPacketDescriptions;
     std::mutex mutex;
     bool pendingReset = false;
+    /* The source format has variable-size packets (AAC, MP3), so its input
+     * callback must describe each packet it returns. */
+    bool sourceNeedsPacketDescriptions = false;
 };
 
 struct GuestAudioBuffer {
@@ -460,6 +463,7 @@ struct AudioConverterInputContext {
     GuestAudioConverterCallbackStorage *storage = nullptr;
     std::vector<std::vector<uint8_t>> *audioStorage = nullptr;
     std::vector<AudioStreamPacketDescription> *packetDescriptions = nullptr;
+    bool sourceNeedsPacketDescriptions = false;
 };
 
 OSStatus AudioConverterInputCallbackBridge(
@@ -557,8 +561,14 @@ OSStatus AudioConverterInputCallbackBridge(
                 guestPacketDescriptions)) {
             return kAudio_ParamError;
         }
+        /* A converter may offer a description slot even for a constant
+         * packet-size input such as IMA4 (the iOS device decoder does; the
+         * Simulator's does not). A callback that returns none for such data
+         * is valid (Zuma's Revenge sound effects); only variable-size
+         * packets must be described. */
         if(outDataPacketDescription && returnedPackets &&
-           !guestPacketDescriptions) {
+           !guestPacketDescriptions &&
+           context->sourceNeedsPacketDescriptions) {
             return kAudio_ParamError;
         }
         if(guestPacketDescriptions && returnedPackets) {
@@ -2070,6 +2080,14 @@ OSStatus DispatchAudioConverterNew(
     } catch(const std::bad_alloc &) {
         token = 0;
     }
+    if(token) {
+        if(auto inserted = FindAudioConverter(token)) {
+            std::lock_guard<std::mutex> lock(inserted->mutex);
+            inserted->sourceNeedsPacketDescriptions =
+                sourceFormat.mBytesPerPacket == 0 ||
+                sourceFormat.mFramesPerPacket == 0;
+        }
+    }
     if(token && WriteGuestU32(SlotU32(call, 2), token)) return noErr;
 
     auto entry = token ? TakeAudioConverter(token) : nullptr;
@@ -2232,6 +2250,8 @@ OSStatus DispatchAudioConverterFillComplexBuffer(
             .audioStorage = &entry->callbackAudioStorage,
             .packetDescriptions =
                 &entry->callbackPacketDescriptions,
+            .sourceNeedsPacketDescriptions =
+                entry->sourceNeedsPacketDescriptions,
         };
 
         UInt32 returnedPackets = requestedPackets;
