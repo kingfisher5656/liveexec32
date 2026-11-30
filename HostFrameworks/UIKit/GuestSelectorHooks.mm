@@ -568,6 +568,7 @@ static UIDeviceOrientation LC32GuestDisplayedLandscapeDevice(void) {
 
 static std::atomic<long> LC32GuestReportedDeviceOrientation{-1};
 extern "C" bool LC32UIKitGuestFixedCanvasDeviceOrientation(UIDeviceOrientation *);
+extern "C" bool LC32UIKitGuestDeclaresLandscapeOnly(void);
 static std::atomic<bool> LC32GuestDeviceRecheckScheduled{false};
 
 static void LC32ScheduleGuestDeviceOrientationRecheck(void);
@@ -584,7 +585,13 @@ static UIDeviceOrientation LC32GuestDeviceOrientation(id device, SEL) {
         }
         return pinned;
     }
-    if(LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+    /* SDK 8+ guests keep native readings unless they are landscape-only.
+     * Adobe AIR 16 (Airship 2iOs) stores the first orientation
+     * notification as its launch side and then turns its own view from that
+     * side to landscape inside our already-landscape canvas window; a
+     * portrait reading at launch left the picture turned and clipped. */
+    if((LC32GetGuestExecutableSDKVersion() >= 0x80000 &&
+                !LC32UIKitGuestDeclaresLandscapeOnly()) ||
             UIDeviceOrientationIsLandscape(native) || !NSThread.isMainThread) {
         return native;
     }

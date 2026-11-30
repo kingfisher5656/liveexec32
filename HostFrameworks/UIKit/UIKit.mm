@@ -7268,6 +7268,21 @@ extern "C" bool LC32UIKitGuestFixedCanvasDeviceOrientation(
     return true;
 }
 
+/* Read by the guest -[UIDevice orientation] hook. An app that declares only
+ * the two landscape sides never had a portrait interface, so a portrait,
+ * flat or unknown device reading cannot name the side it is shown on. Only
+ * an explicit UISupportedInterfaceOrientations array counts: the legacy
+ * UIInterfaceOrientation key is just a launch side, and the app's
+ * controllers may still support portrait. */
+extern "C" bool LC32UIKitGuestDeclaresLandscapeOnly(void) {
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(!policy.constrainsControllerOrientations) return false;
+    const UIInterfaceOrientationMask declared = policy.declaredOrientations;
+    return (declared & UIInterfaceOrientationMaskLandscape) &&
+        !(declared & (UIInterfaceOrientationMaskPortrait |
+                      UIInterfaceOrientationMaskPortraitUpsideDown));
+}
+
 /* Fixed-canvas games whose rootless window the synthetic root's orientation
  * policy decides (LC32WindowFollowsFixedCanvasRootPolicy), even when a
  * leftover AVKit full-screen controller sits on top of it, and whose

@@ -3995,6 +3995,10 @@ u64 LC32InvokeGuestC(u32 pc, bool ret64, int argc, u32 *args) {
     return result;
 }
 
+static inline bool LC32HostValueIsGuestToken(u64 value) {
+    return value != 0 && value == (u64)(u32)value;
+}
+
 u32 LC32HostToGuestArgument(char *type, u64 value) {
     while(*type && strchr("rnNoORVA", *type)) type++;
     switch(*type) {
@@ -4014,6 +4018,18 @@ u32 LC32HostToGuestArgument(char *type, u64 value) {
             return (float)(CGFloat)value;
         case '@': // id
         case '#': // Class
+            /*
+             * Guest code sometimes declares an opaque legacy context token
+             * as id: Adobe AIR 16's -rotationDidStop:finished:context: is
+             * "v20@0:4@8@12@16" while it hands a raw guest pointer to
+             * +beginAnimations:context: (void *). UIKit returns that token
+             * unchanged. No ARM64 host object or tagged pointer lies below
+             * 4 GiB (__PAGEZERO), so a non-nil value that fits in 32 bits
+             * can only be a guest token: give it back as is instead of
+             * messaging it (SIGSEGV in the simulator, a rotation that
+             * never finishes on device).
+             */
+            if(LC32HostValueIsGuestToken(value)) return (u32)value;
             return [(id)value guest_self];
         case ':': { // SEL
             SEL selector = (SEL)value;
@@ -5144,7 +5160,8 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
         } else {
             const u64 hostArgument = nextHostArgument();
             if(unqualifiedType[0] == '@' &&
-               unqualifiedType[1] != '?') {
+               unqualifiedType[1] != '?' &&
+               !LC32HostValueIsGuestToken(hostArgument)) {
                 LC32TraceNativeNetworkObject(
                     "host->guest", _cmd, (unsigned int)(i - 2),
                     (id)hostArgument);
@@ -5186,6 +5203,13 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                         }
                         [[fallthrough]];
                     case '#': {
+                        if(LC32HostValueIsGuestToken(hostArgument)) {
+                            /* See LC32HostToGuestArgument: a guest token
+                             * typed as id, not a host object. */
+                            argument.kind = LC32GuestBlockValueUnsigned32;
+                            argument.value = hostArgument;
+                            break;
+                        }
                         argument.kind = LC32GuestBlockValueObject;
                         id object = reinterpret_cast<id>(
                             static_cast<uintptr_t>(hostArgument));
