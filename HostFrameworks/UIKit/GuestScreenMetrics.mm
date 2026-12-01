@@ -35,6 +35,9 @@ extern "C" bool LC32UIKitModernCanvasWindowFrame(
     UIWindow *window, CGRect *frame);
 extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window);
 extern "C" uint32_t LC32UIKitLegacyIPadCanvasEnabled(void);
+// UIKit.mm: the 768x1024 screen of a pre-iOS-8 iPad game on an iPad.
+extern "C" bool LC32UIKitClassicIPadScreen(
+    CGRect *bounds, CGRect *applicationFrame);
 extern "C" uint32_t LC32UIKitLegacyCompatibilityEnabled(void);
 
 namespace {
@@ -190,6 +193,13 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
         }
         return size;
     }
+    // The classic iPad screen: a Retina iPad's 1536x2048 mode.
+    if(usesLegacyMetrics && LC32UIKitClassicIPadScreen(&canvas, nullptr) &&
+            LC32ModeIsMainScreenCurrentMode(self)) {
+        const CGFloat scale = [UIScreen.mainScreen lc32_guestScreenScale];
+        return CGSizeMake(canvas.size.width * scale,
+                          canvas.size.height * scale);
+    }
     // An SDK 8+ guest's letterboxed screen in pixels, portrait-ordered like
     // every screen mode.
     CGRect modern;
@@ -288,7 +298,9 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
     // Otherwise the fixed phone canvas is a Retina 320x480 screen at most.
     // Some engines derive integer asset/world scales from the resulting
     // pixel width.
-    if(LC32UIKitFixedLandscapePhoneScreen(nullptr, nullptr) && scale > 2.0) {
+    if((LC32UIKitFixedLandscapePhoneScreen(nullptr, nullptr) ||
+            (self == UIScreen.mainScreen &&
+             LC32UIKitClassicIPadScreen(nullptr, nullptr))) && scale > 2.0) {
         scale = 2.0;
     }
     return scale;
@@ -324,6 +336,10 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
     CGRect bounds;
     if(LC32UIKitFixedLandscapePhoneScreen(&bounds, nullptr)) return bounds;
     if(self == UIScreen.mainScreen &&
+            LC32UIKitClassicIPadScreen(&bounds, nullptr)) {
+        return bounds;
+    }
+    if(self == UIScreen.mainScreen &&
             LC32UIKitModernPhoneScreen(&bounds, nullptr)) {
         return bounds;
     }
@@ -338,6 +354,10 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
     if(LC32GetClassicScreenGeometry(self, &saved)) return saved.applicationFrame;
     CGRect frame;
     if(LC32UIKitFixedLandscapePhoneScreen(nullptr, &frame)) return frame;
+    if(self == UIScreen.mainScreen &&
+            LC32UIKitClassicIPadScreen(nullptr, &frame)) {
+        return frame;
+    }
     if(self == UIScreen.mainScreen &&
             LC32UIKitModernPhoneScreen(nullptr, &frame)) {
         return frame;
@@ -371,7 +391,8 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
                                           CGRect *guest) {
     (void)window;
     CGRect screenBounds;
-    if(!LC32UIKitFixedLandscapePhoneScreen(&screenBounds, nullptr)) {
+    if(!LC32UIKitFixedLandscapePhoneScreen(&screenBounds, nullptr) &&
+            !LC32UIKitClassicIPadScreen(&screenBounds, nullptr)) {
         return false;
     }
     UIScreen *screen = UIScreen.mainScreen;

@@ -2,6 +2,8 @@
 #include <atomic>
 #include "../../include/LC32GameProfile.h"
 extern "C" double LC32UIKitPhoneCanvasLongEdge(void); // UIKit.mm
+extern "C" bool LC32UIKitIPadScreenIsClassicHeight(void); // UIKit.mm
+extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void); // UIKit.mm
 #include "dynarmic_internal.h"
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
@@ -441,6 +443,11 @@ public:
         return LC32UIKitPhoneCanvasLongEdge() == 568.0 &&
             LC32GameProfileCanvasScale() > 2.0;
     }
+    /* Zen Garden on a 1024-point-tall iPad, on the iPad's own screen. */
+    static bool ZenGardenNativeIPadSplash() {
+        return LC32UIKitIPadScreenIsClassicHeight() &&
+            !LC32UIKitGuestGetsClassicIPadScreen();
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -475,6 +482,23 @@ public:
              "Modern Combat 4 mission entity check skips missing entities"},
             {0x110bab34, 0x0001f020, 0xd1092808, 0xf79c4628, 0xd1092804,
              "Modern Combat 4 mission entity check skips missing entities"},
+            /*
+             * Modern Combat 4 1.2.1: the first unlock of any trophy calls
+             * 0x113f0(trophyId), which dispatch_asyncs a main-queue block
+             * (0x11448) that shows Gameloft's NotifyTrophyView banner with
+             * the game version and GGI read from a GameView global
+             * (0x9ed094). Nothing in the binary ever stores that global, so
+             * the block reads address 0x108 and the game dies mid-mission.
+             * All 49 callers ignore the result, then set their own "unlocked"
+             * flag and save (0x20823c, SaveGame.bin), so return at once
+             * ("bx lr" in place of "push {r4, r7, lr}"): trophies still
+             * unlock and save, without a banner. The skipped block's
+             * showNotifyTrophy: would also have sent the trophy ID to
+             * Gameloft Live's unlock.php (long offline); it crashed before
+             * that send anyway.
+             */
+            {0x110113f0, 0xbf004770, 0xaf01b590, 0xf646b086, 0xaf014770,
+             "Modern Combat 4 trophy unlocks skip the banner that crashes"},
             /*
              * Gangstar Rio 1.4.11: the world streamer (0xee1d4) copies
              * streamed vertex data into one big VBO. In its "mapped" mode
@@ -521,6 +545,26 @@ public:
              */
             {0x0005d464, 0xe1a03723, 0xe785300c, 0xe59f30c0, 0xe785b00c,
              "Ace Combat Xi skips its startup memory purge"},
+            /*
+             * Epic Zen Garden 1.1.0 (Thumb, not slid): -[IOSAppDelegate
+             * application:didFinishLaunchingWithOptions:] picks its launch
+             * image from the device type (0x58eaa0, from hw.machine) and the
+             * screen height. It runs as an iPhone 6 (dynarmic_syscalls.cpp),
+             * which shows the 16:9 iPhone 6 art stretched over an iPad. On an
+             * iPad whose landscape screen is 1024 points tall, "not an
+             * iPhone 6" takes the height branch: 0x58e6d0 "bl 0x58eaa0" ->
+             * "movs r0, #0; nop". That branch loads Default-Landscape@2x but
+             * turns it a quarter (UIImageOrientationRight, the iOS 7 portrait
+             * window); 0x58ea4e "movs r0, #3" -> "movs r0, #0" keeps it
+             * upright in the iOS 8 landscape window. The engine's own device
+             * profile still sees the iPhone 6 (full resolution).
+             */
+            {0x0058e6d0, 0xc800f07c, 0xf9e6f000, 0xd116280c, 0xbf002000,
+             "Zen Garden takes its iPad launch image on this iPad",
+             ZenGardenNativeIPadSplash},
+            {0x0058ea4c, 0xf07b4621, 0x2003ce42, 0xed9fe6cc, 0x2000ce42,
+             "Zen Garden shows its iPad launch image upright",
+             ZenGardenNativeIPadSplash},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

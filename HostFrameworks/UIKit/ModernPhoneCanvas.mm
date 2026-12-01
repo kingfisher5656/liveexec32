@@ -379,7 +379,9 @@ extern "C" bool LC32UIKitModernPhoneScreen(
     if(applicationFrame) {
         const int requested =
             guestStatusBarHidden.load(std::memory_order_relaxed);
-        const bool hidden = landscape || (requested >= 0
+        /* iPads kept the status bar in landscape. */
+        const bool phoneCanvas = MIN(canvas.width, canvas.height) < 600;
+        const bool hidden = (landscape && phoneCanvas) || (requested >= 0
             ? requested == 1 : LC32UIKitGuestStatusBarHiddenByDefault());
         *applicationFrame = hidden
             ? CGRect{CGPointZero, canvas}
@@ -423,13 +425,7 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
 + (void)load {
     LC32RegisterHostSelectorHook(self, @selector(windows),
         {@selector(lc32_modernCanvasWindows), nullptr});
-    // The other two status-bar setters are noted in GuestSelectorHooks.mm.
-    LC32RegisterHostSelectorHook(self,
-        @selector(setStatusBarHidden:withAnimation:),
-        {nullptr, [](id, const uint64_t *arguments) {
-            LC32UIKitModernCanvasNoteStatusBarHidden(
-                (arguments[0] & 0xff) != 0);
-        }});
+    // The status-bar setters are noted in GuestSelectorHooks.mm.
 }
 
 - (NSArray<UIWindow *> *)lc32_modernCanvasWindows {

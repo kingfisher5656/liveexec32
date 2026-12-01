@@ -433,6 +433,8 @@ static inline BOOL LC32BundleMayRetainLegacyLandscapePhoneCanvas(
  *   original  the screen iOS itself gave the game on a later iPhone: 320x480
  *             (3:2) without 568-point launch art, else 320x568 (16:9)
  *   wide      320x568 even without tall launch art (screen-relative engines)
+ *   4:3       360x480, the iPad's shape, for screen-relative engines; on an
+ *             iPad, games with an iPad layout get the 768x1024 iPad screen
  *   fill      no letterboxed phone canvas: the game sees the whole screen
  * iPad canvases (iPad-only bundles) are unaffected. SDK 8+ bundles follow
  * LC32BundleModernCanvasForHost below. */
@@ -441,6 +443,7 @@ typedef enum {
     LC32AspectModeOriginal,
     LC32AspectModeWide,
     LC32AspectModeFill,
+    LC32AspectModeFourThree,
 } LC32AspectMode;
 
 static inline LC32AspectMode LC32AspectModeFromString(const char *value) {
@@ -451,6 +454,8 @@ static inline LC32AspectMode LC32AspectModeFromString(const char *value) {
         return LC32AspectModeWide;
     if(strcmp(value, "fill") == 0 || strcmp(value, "native") == 0)
         return LC32AspectModeFill;
+    if(strcmp(value, "4:3") == 0 || strcmp(value, "ipad") == 0)
+        return LC32AspectModeFourThree;
     return LC32AspectModeAuto;
 }
 
@@ -492,12 +497,13 @@ typedef struct {
     BOOL letterboxed;
     BOOL landscape;
     double longEdge;
+    double shortEdge;
 } LC32AspectCanvas;
 
 static inline LC32AspectCanvas LC32BundleAspectCanvasForHost(
         NSBundle *bundle, uint32_t sdkVersion, BOOL phoneHost,
         LC32AspectMode mode) {
-    LC32AspectCanvas result = {NO, NO, NO, 480};
+    LC32AspectCanvas result = {NO, NO, NO, 480, 320};
     if(mode == LC32AspectModeAuto || !phoneHost ||
             sdkVersion >= 0x00080000 ||
             LC32BundleLegacyIPadCanvasKind(bundle, sdkVersion) !=
@@ -509,6 +515,11 @@ static inline LC32AspectCanvas LC32BundleAspectCanvasForHost(
     if(mode == LC32AspectModeFill) return result;
     result.letterboxed = YES;
     result.landscape = LC32BundleLaunchesLandscape(bundle);
+    if(mode == LC32AspectModeFourThree) {
+        result.longEdge = 480;
+        result.shortEdge = 360;
+        return result;
+    }
     result.longEdge = mode == LC32AspectModeWide ||
         LC32BundleContainsTallPhoneLaunchArt(bundle, [bundle infoDictionary])
         ? 568 : 480;
@@ -609,6 +620,12 @@ static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
     result.applies = YES;
     if(mode == LC32AspectModeFill) return result;
     NSDictionary *info = [bundle infoDictionary];
+    if(mode == LC32AspectModeFourThree) {
+        result.letterboxed = YES;
+        result.shortEdge = 360;
+        result.longEdge = 480;
+        return result;
+    }
     const BOOL storyboard = LC32BundleHasLaunchStoryboard(info);
     static const double xEdges[] = {812, 896};
     if((sdkVersion >= 0x000B0000 && storyboard) ||

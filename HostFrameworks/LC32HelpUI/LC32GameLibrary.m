@@ -235,6 +235,29 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
 - (NSString *)originalShapeDescription {
     NSBundle *bundle = [NSBundle bundleWithPath:self.bundlePath];
     if(!bundle) return @"Unknown";
+    /* On an iPad the runtime gives games with an iPad layout the classic
+     * iPad screen (UIKit.mm classicIPadScreen / SDK 8+ canvas). */
+    if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad &&
+            LC32BundleSupportedDeviceFamilies(bundle).supportsPad) {
+        const LC32SupportedDeviceFamilies families =
+            LC32BundleSupportedDeviceFamilies(bundle);
+        UIScreen *screen = UIScreen.mainScreen;
+        const BOOL tallIPad = fabs(MIN(screen.nativeBounds.size.width,
+            screen.nativeBounds.size.height) / screen.nativeScale - 1024) < 0.5;
+        /* The same list as UIKit.mm's knownClassic. */
+        const BOOL classic = !families.supportsPhone ||
+            [self.bundleIdentifier isEqualToString:@"com.gameloft.9mm"] ||
+            [self.bundleIdentifier
+                isEqualToString:@"com.gameloft.ModernCombat4"] ||
+            [self.bundleIdentifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
+            ([self.bundleIdentifier isEqualToString:@"com.epicgames.ZenGarden"]
+                && !tallIPad);
+        return classic
+            ? @"iPad app: on the 1024×768 iPad screen it was made for, "
+                "scaled to fill this iPad (4:3)"
+            : @"iPad app: shown on this iPad's own screen (Screen Shape 4:3 "
+                "gives it the 1024×768 iPad screen)";
+    }
     if(LC32BundleLegacyIPadCanvasKind(bundle, self.sdkVersion) !=
             LC32LegacyIPadCanvasNone) {
         return @"iPad app: always shown on its 4:3 iPad screen";

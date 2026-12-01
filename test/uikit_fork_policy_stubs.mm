@@ -2,6 +2,16 @@
 
 // Fork-only UIKit.mm policies referenced by LegacyRotation.mm. The native
 // rotation fixtures do not use the fixed phone canvas or portrait hosting.
+
+// LiveExec32Shared's guest-class query (AdoptRootSwallowedByGuestWindow asks
+// it of window classes that override -addSubview:, such as UIKit's
+// UITextEffectsWindow): the fixtures have no guest classes.
+@interface NSObject (LC32RotationTestBridge)
+- (BOOL)isGuestClass;
+@end
+@implementation NSObject (LC32RotationTestBridge)
+- (BOOL)isGuestClass { return NO; }
+@end
 extern "C" bool LC32FullScreenRootlessHostingActive(void) { return false; }
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *) {}
 extern "C" bool LC32UIKitPortraitCanvasTurnsController(

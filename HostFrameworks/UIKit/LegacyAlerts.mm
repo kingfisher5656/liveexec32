@@ -19,6 +19,7 @@
 struct LC32AlertBuildVersion { uint32_t platform, version; };
 extern "C" bool dyld_program_sdk_at_least(LC32AlertBuildVersion version);
 extern "C" void LC32RestoreEmbeddedMoviePresenter(UIViewController *presenter);
+extern "C" void LC32NoteEmbeddedMoviePresenterDismissal(UIViewController *presenter);
 
 namespace {
 struct NativeMethod {
@@ -175,6 +176,7 @@ void DismissFrom(UIViewController *self, SEL selector, int transition,
     PolicyScope scope(from ? IsAlert(from) : DismissesAlert(self), privateDismiss);
     UIViewController *presenter = self.presentedViewController
         ? self : self.presentingViewController;
+    LC32NoteEmbeddedMoviePresenterDismissal(presenter);
     ((void (*)(id, SEL, int, UIViewController *, void (^)(void)))privateDismiss.original)(
         self, selector, transition, from, completion);
     LC32RestoreEmbeddedMoviePresenter(presenter);

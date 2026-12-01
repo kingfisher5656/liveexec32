@@ -805,6 +805,8 @@ struct LC32LegacyCanvasPolicy {
     bool usesFixedPortraitPhoneCanvas;
     /* Long edge of the fixed phone canvas: 480, or 568 for tall-art apps. */
     CGFloat phoneCanvasLongEdge;
+    /* Its short edge: 320, or 360 for the 4:3 shape (LC32_ASPECT=4:3). */
+    CGFloat phoneCanvasShortEdge;
     /* The host may composite a fixed phone canvas: always on an iPhone, and
      * on an iPad for phone-only guests, which iOS ran in a phone-sized
      * compatibility screen there (Tapsonic). Universal guests keep their
@@ -814,7 +816,34 @@ struct LC32LegacyCanvasPolicy {
      * iOS gave the game (375x667, 320x568 or 320x480); zero when the game
      * fills the scene. See ModernPhoneCanvas.mm. */
     CGSize modernPhoneCanvas;
+    /* Pre-iOS-8 iPad-capable guests on an iPad: the 768x1024 screen iOS 9+
+     * gave applications built before the iPad Pro (no launch storyboard),
+     * scaled to the iPad's screen. See LC32GuestUsesClassicIPadScreen. */
+    bool classicIPadScreen;
+    /* The host is an iPad (its idiom, read once with the rest). */
+    bool padHost;
 };
+
+/* An iPad whose landscape screen is 1024 points tall (12.9- and 13-inch):
+ * the old iPad screen's height, at a wider 1366 or 1376 points. */
+extern "C" bool LC32UIKitIPadScreenIsClassicHeight(void) {
+    /* Read once (the JIT's code-fix check asks on game threads); the idiom
+     * and the panel's orientation-independent size never change. */
+    static bool result;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if(UIDevice.currentDevice.userInterfaceIdiom !=
+                UIUserInterfaceIdiomPad) return;
+        UIScreen *screen = UIScreen.mainScreen;
+        const CGFloat nativeScale = screen.nativeScale;
+        if(!(nativeScale > 0)) return;
+        const CGFloat shortEdge = MIN(screen.nativeBounds.size.width,
+                                      screen.nativeBounds.size.height) /
+            nativeScale;
+        result = fabs(shortEdge - 1024) < 0.5;
+    });
+    return result;
+}
 
 const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
     static LC32LegacyCanvasPolicy result = {
@@ -824,8 +853,10 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
         false,
         false,
         480,
+        320,
         false,
         CGSizeZero,
+        false,
     };
     const char *guestExecutable = getenv("LC32_GUEST_EXECUTABLE");
     /* UIKit can create internal windows while the shim dylib is loading.
@@ -849,6 +880,8 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
                 UIUserInterfaceIdiomPhone ||
             (families.supportsPhone && !families.supportsPad);
         result.phoneCanvasHost = phoneHost;
+        result.padHost = UIDevice.currentDevice.userInterfaceIdiom ==
+            UIUserInterfaceIdiomPad;
         result.usesFixedLandscapePhoneCanvas =
             LC32BundleUsesFixedLandscapePhoneCanvasForHost(
                 bundle, LC32GetGuestExecutableSDKVersion(), phoneHost);
@@ -891,10 +924,11 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
                 canvas.letterboxed && !canvas.landscape;
             result.mayRetainLegacyLandscapePhoneCanvas = false;
             result.phoneCanvasLongEdge = canvas.longEdge;
+            result.phoneCanvasShortEdge = canvas.shortEdge;
             if(canvas.letterboxed) {
-                fprintf(stderr, "LC32: LC32_ASPECT=%s: %s 320x%.0f canvas\n",
+                fprintf(stderr, "LC32: LC32_ASPECT=%s: %s %.0fx%.0f canvas\n",
                     aspectValue, canvas.landscape ? "landscape" : "portrait",
-                    canvas.longEdge);
+                    canvas.shortEdge, canvas.longEdge);
             } else {
                 fprintf(stderr, "LC32: LC32_ASPECT=%s: full screen\n",
                     aspectValue);
@@ -907,8 +941,20 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
         const bool modernHost = LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32NativeLegacyRotationEnabled() &&
             LC32GetGuestExecutableSDKVersion() >= 0x80000;
+        /* iPadOS runs an iPhone-only application in an iPhone-sized
+         * compatibility screen, never on the iPad's own. On an iPad,
+         * Automatic gives such an SDK 8+ game the iPhone screen the
+         * "original" shape picks from its launch art: on the 1366x1024
+         * iPad screen Paladog 3.60's cocos2d drew nothing at all. */
+        const bool phoneAppOnPad = aspect == LC32AspectModeAuto &&
+            result.padHost && families.supportsPhone &&
+            !families.supportsPad;
+        const LC32AspectMode modernAspect =
+            phoneAppOnPad ? LC32AspectModeOriginal : aspect;
+        const char *modernAspectName =
+            phoneAppOnPad ? "auto (iPhone game on an iPad)" : aspectValue;
         CGFloat hostShortEdge = 0;
-        if(modernHost && aspect != LC32AspectModeAuto) {
+        if(modernHost && modernAspect != LC32AspectModeAuto) {
             // Orientation-independent, safe off the main thread.
             UIScreen *screen = UIScreen.mainScreen;
             const CGFloat nativeScale = screen.nativeScale;
@@ -916,21 +962,98 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
                 hostShortEdge = screen.nativeBounds.size.width / nativeScale;
             }
         }
-        const LC32ModernCanvas modern = LC32BundleModernCanvasForHost(
+        /* iOS 9+ ran iPad applications without iPad Pro support (no
+         * launch storyboard; every pre-iOS-8 build) on a 768x1024 screen
+         * scaled up to the iPad Pro's, and later iPads letterboxed that
+         * 4:3 screen. Pre-iOS-8 iPad games size their layouts from the
+         * exact iPad screen (9mm picks its 4:3 UI only at 1024x768) and
+         * keep 768x1024 nib windows (Asphalt 6 HD). fill keeps the iPad's
+         * own screen. */
+        const LC32SupportedDeviceFamilies ipadFamilies =
+            LC32BundleSupportedDeviceFamilies(bundle);
+        /* Which iPad games get it: Screen Shape 4:3 always, fill never;
+         * otherwise LC32_IPAD_CLASSIC_SCREEN=1 for every iPad game, =0 for
+         * none, and by default iPad-only games plus universal ones known to
+         * size themselves from the exact iPad screen. Universal games that
+         * scale to any screen (Air Mail's Unity) are left full screen. */
+        const char *classicValue = getenv("LC32_IPAD_CLASSIC_SCREEN");
+        NSString *identifier = bundle.bundleIdentifier ?: @"";
+        /* Zen Garden picks its launch image by the exact screen height and
+         * its quality by the device model. On a 1024-point-tall iPad a code
+         * fix (dynarmic_callbacks.cpp) makes its splash right on the iPad's
+         * own screen, keeping the iPhone 6 model's full resolution. */
+        /* Zuma's Revenge HD lays out its 1024x768 iPad screen only. Modern
+         * Combat 4 draws landscape into a rootless portrait window sized
+         * from the screen, which only the classic screen turns. */
+        const bool knownClassic =
+            [identifier isEqualToString:@"com.gameloft.9mm"] ||
+            [identifier isEqualToString:@"com.gameloft.ModernCombat4"] ||
+            [identifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
+            ([identifier isEqualToString:@"com.epicgames.ZenGarden"] &&
+             !LC32UIKitIPadScreenIsClassicHeight());
+        bool classicAllowed;
+        if(aspect == LC32AspectModeFourThree) {
+            classicAllowed = true;
+        } else if(classicValue && classicValue[0] == '0') {
+            classicAllowed = false;
+        } else if(classicValue && classicValue[0] == '1') {
+            classicAllowed = true;
+        } else {
+            classicAllowed = knownClassic || (ipadFamilies.supportsPad &&
+                !ipadFamilies.supportsPhone);
+        }
+        result.classicIPadScreen = aspectHost &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad &&
+            ipadFamilies.supportsPad &&
+            LC32GetGuestExecutableSDKVersion() < 0x80000 &&
+            aspect != LC32AspectModeFill && classicAllowed;
+        if(result.classicIPadScreen) {
+            fprintf(stderr, "LC32: classic 768x1024 iPad screen\n");
+        }
+
+        LC32ModernCanvas modern = LC32BundleModernCanvasForHost(
             bundle, LC32GetGuestExecutableSDKVersion(),
             phoneHost && modernHost && result.kind ==
                 LC32LegacyIPadCanvasNone,
-            hostShortEdge, aspect);
-        if(modern.applies && modern.letterboxed) {
+            hostShortEdge, modernAspect);
+        /* "Original" keeps an iPhone X-era game full screen on its phone;
+         * on an iPad it still gets an iPhone screen. */
+        if(phoneAppOnPad && modern.applies && !modern.letterboxed) {
+            modern.letterboxed = YES;
+            modern.shortEdge = 375;
+            modern.longEdge = 667;
+        }
+        /* The same classic iPad screen for SDK 8+ iPad games: only an
+         * application built with the iOS 9 SDK and a launch storyboard got
+         * an iPad Pro's own screen. UE4 (Zen Garden) picks and turns its
+         * splash from the exact iPad screen height. */
+        id ipadStoryboard = [[bundle infoDictionary]
+            objectForKey:@"UILaunchStoryboardName~ipad"];
+        const bool storyboard =
+            LC32BundleHasLaunchStoryboard([bundle infoDictionary]) ||
+            ([ipadStoryboard isKindOfClass:NSString.class] &&
+             [(NSString *)ipadStoryboard length]);
+        if(modernHost && aspect != LC32AspectModeFill && classicAllowed &&
+                UIDevice.currentDevice.userInterfaceIdiom ==
+                    UIUserInterfaceIdiomPad &&
+                ipadFamilies.supportsPad &&
+                (aspect == LC32AspectModeFourThree ||
+                 !(LC32GetGuestExecutableSDKVersion() >= 0x90000 &&
+                   storyboard))) {
+            result.modernPhoneCanvas = CGSizeMake(768, 1024);
+            fprintf(stderr, "LC32: classic 768x1024 iPad screen (SDK 8+)\n");
+        } else if(modern.applies && modern.letterboxed) {
             result.modernPhoneCanvas =
                 CGSizeMake(modern.shortEdge, modern.longEdge);
             fprintf(stderr, "LC32: LC32_ASPECT=%s: %.0fx%.0f canvas "
-                "(SDK 8+)\n", aspectValue, modern.shortEdge,
+                "(SDK 8+)\n", modernAspectName, modern.shortEdge,
                 modern.longEdge);
         } else if(modern.applies) {
             fprintf(stderr, "LC32: LC32_ASPECT=%s: full screen (SDK 8+)\n",
-                aspectValue);
-        } else if(!canvas.applies && aspect != LC32AspectModeAuto) {
+                modernAspectName);
+        } else if(!canvas.applies && aspect != LC32AspectModeAuto &&
+                !result.classicIPadScreen) {
             fprintf(stderr, "LC32: LC32_ASPECT=%s does not apply "
                 "(iPad canvas, not a phone host, or a host whose SDK does "
                 "not match the guest's)\n", aspectValue);
@@ -941,6 +1064,10 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
 
 CGFloat LC32GuestPhoneCanvasLongEdge(void) {
     return LC32GuestLegacyCanvasPolicy().phoneCanvasLongEdge;
+}
+
+CGFloat LC32GuestPhoneCanvasShortEdge(void) {
+    return LC32GuestLegacyCanvasPolicy().phoneCanvasShortEdge;
 }
 
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(
@@ -973,6 +1100,24 @@ bool LC32GuestUsesFixedLandscapeIPadCanvas(void) {
     return LC32GuestLegacyCanvasPolicy().usesFixedLandscapeIPadCanvas;
 }
 
+bool LC32GuestUsesClassicIPadScreen(void) {
+    return LC32GuestLegacyCanvasPolicy().classicIPadScreen;
+}
+
+/* Whether the guest gets the classic 768x1024 iPad screen, pre-iOS-8
+ * (classicIPadScreen) or SDK 8+ (the 768x1024 modern canvas). For code
+ * outside UIKit such as the hw.machine overrides and JIT code fixes. */
+extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void) {
+#if LC32_UIKIT_COMPATIBILITY
+    const LC32LegacyCanvasPolicy &policy = LC32GuestLegacyCanvasPolicy();
+    return policy.classicIPadScreen ||
+        (policy.modernPhoneCanvas.width == 768 &&
+         policy.modernPhoneCanvas.height == 1024);
+#else
+    return false;
+#endif
+}
+
 bool LC32GuestUsesFixedLandscapePhoneCanvas(void) {
     return LC32GuestLegacyCanvasPolicy()
         .usesFixedLandscapePhoneCanvas;
@@ -985,6 +1130,19 @@ bool LC32GuestUsesFixedPortraitPhoneCanvas(void) {
         !LC32UIKitLegacyCompatibilityEnabled() &&
         LC32NativeLegacyRotationEnabled() &&
         LC32GuestLegacyCanvasPolicy().phoneCanvasHost;
+}
+
+/* GuestSelectorHooks.mm: an iPhone game on a fixed phone canvas on an iPad
+ * keeps the status bar hidden. iPadOS shows one in landscape, where iPhone
+ * OS on the phones these games were made for did not, and showing it lays
+ * the scaled, turned game window out again: Starfront's pause menu calls
+ * setStatusBarHidden:NO, and the game shrank and turned a quarter. */
+extern "C" bool LC32UIKitFixedLandscapePhoneScreen(
+        CGRect *bounds, CGRect *applicationFrame);
+extern "C" bool LC32UIKitGuestKeepsStatusBarHidden(void) {
+    // Only while the fixed phone screen is in force (same gate).
+    return LC32GuestLegacyCanvasPolicy().padHost &&
+        LC32UIKitFixedLandscapePhoneScreen(nullptr, nullptr);
 }
 
 bool LC32GuestMayRetainLegacyLandscapePhoneCanvas(void) {
@@ -1312,11 +1470,19 @@ void LC32RestoreLegacyDirectWindowSublayerTransform(
  * hit testing honours but window-space touch locations do not. A guest that
  * asks for -[UITouch locationInView:nil] (Top Gear Stunt School) expects its
  * own 320x480 window space, so map the point back through that transform. */
+/* LC32FitClassicIPadSceneWindow: the classic iPad screen scaled into a
+ * scene-sized window on an iPad. */
+const void *LC32ClassicIPadContentScaleKey = &LC32ClassicIPadContentScaleKey;
+
 extern "C" bool LC32UIKitGuestWindowPointFromHost(
         UIWindow *window, CGPoint *point) {
     if(!window || !point) return false;
     NSValue *appliedValue = objc_getAssociatedObject(
         window, LC32LegacyDirectWindowAppliedSublayerTransformKey);
+    if(!appliedValue) {
+        appliedValue = objc_getAssociatedObject(
+            window, LC32ClassicIPadContentScaleKey);
+    }
     if(!appliedValue) return false;
     CATransform3D applied;
     [appliedValue getValue:&applied size:sizeof(applied)];
@@ -1348,7 +1514,7 @@ bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
     constexpr CGFloat epsilon = 0.5;
     return fabs(bounds.origin.x) < epsilon &&
         fabs(bounds.origin.y) < epsilon &&
-        fabs(bounds.size.width - 320) < epsilon &&
+        fabs(bounds.size.width - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
         fabs(bounds.size.height - LC32GuestPhoneCanvasLongEdge()) < epsilon &&
         fabs(position.x - anchor.x * bounds.size.width) < epsilon &&
         fabs(position.y - anchor.y * bounds.size.height) < epsilon &&
@@ -1612,7 +1778,7 @@ void LC32FitRootlessWindowPlacement(UIWindow *window, CALayer *layer) {
     const CGPoint anchor = layer.anchorPoint;
     if(LC32ObjectUsesGuestClass(window) || !window.windowScene ||
             !CGRectEqualToRect(bounds, CGRectMake(
-                0, 0, LC32GuestPhoneCanvasLongEdge(), 320)) ||
+                0, 0, LC32GuestPhoneCanvasLongEdge(), LC32GuestPhoneCanvasShortEdge())) ||
             !CGPointEqualToPoint(anchor, CGPointMake(0.5, 0.5))) {
         LC32ReconcileRootlessWindowPlacement(window, layer, true);
         return;
@@ -1723,7 +1889,7 @@ std::atomic<LC32PortraitHostState> LC32PortraitHostedLandscape{
 bool LC32WindowHasGuestPortraitCanvasSize(CALayer *windowLayer) {
     const CGRect bounds = windowLayer.bounds;
     constexpr CGFloat epsilon = 0.5;
-    return fabs(bounds.size.width - 320) < epsilon &&
+    return fabs(bounds.size.width - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
         fabs(bounds.size.height - LC32GuestPhoneCanvasLongEdge()) < epsilon;
 }
 
@@ -1880,7 +2046,7 @@ void LC32DecidePortraitHostedLandscape(UIWindow *window,
     if(rootless && !LC32WindowHasGuestPortraitCanvasSize(
             LC32NativeViewLayer(window)) &&
             !(windowBounds.size.height > windowBounds.size.width &&
-              windowBounds.size.width > 320.5)) return;
+              windowBounds.size.width > LC32GuestPhoneCanvasShortEdge() + 0.5)) return;
     const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
     /* The system routes touches by the device's (lock-aware) orientation,
      * not by the scene's: a landscape-only guest plist can start the scene
@@ -1984,7 +2150,7 @@ bool LC32WindowHasScenePortraitSize(UIWindow *window, CALayer *windowLayer) {
     const CGSize sceneSize = scene.coordinateSpace.bounds.size;
     const CGSize size = windowLayer.bounds.size;
     constexpr CGFloat epsilon = 0.5;
-    return size.height > size.width && size.width > 320 + epsilon &&
+    return size.height > size.width && size.width > LC32GuestPhoneCanvasShortEdge() + epsilon &&
         fabs(size.width - MIN(sceneSize.width, sceneSize.height)) < epsilon &&
         fabs(size.height - MAX(sceneSize.width, sceneSize.height)) < epsilon;
 }
@@ -2463,9 +2629,11 @@ const void *LC32RootlessIPadSideKey = &LC32RootlessIPadSideKey;
 
 bool LC32WindowIsRootlessIPadCanvas(UIWindow *window) {
     if(!window || !window.guest_selfOrNull ||
-            !LC32GuestNeedsLegacyIPadCanvas() ||
-            LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
-            !LC32WindowNeedsLegacyIPadContainer(window)) return false;
+            LC32GetGuestExecutableSDKVersion() >= 0x80000) return false;
+    /* On an iPad the classic 768x1024 screen is shown the same way. */
+    if(!LC32GuestUsesClassicIPadScreen() &&
+            (!LC32GuestNeedsLegacyIPadCanvas() ||
+             !LC32WindowNeedsLegacyIPadContainer(window))) return false;
     UIViewController *root = LC32NativeWindowRootViewController(window);
     if(root && ![root isKindOfClass:LC32LegacyWindowRootController.class])
         return false;
@@ -2550,8 +2718,242 @@ void LC32FitPresentedViewsInRootlessIPadWindow(UIView *view, int depth) {
     }
 }
 
+/* Undo the turn LC32FitRootlessIPadWindow put on the window's parent layer
+ * (the window was 768x1024 then and has changed shape since). */
+static void LC32ClearRootlessIPadParentTurn(UIWindow *window) {
+    CALayer *parent = LC32NativeViewLayer(window).superlayer;
+    NSValue *applied = parent ? objc_getAssociatedObject(
+        parent, LC32RootlessIPadTransformKey) : nil;
+    if(!applied) return;
+    CATransform3D appliedTransform;
+    [applied getValue:&appliedTransform size:sizeof(appliedTransform)];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if(CATransform3DEqualToTransform(parent.sublayerTransform,
+            appliedTransform)) {
+        parent.sublayerTransform = CATransform3DIdentity;
+    }
+    [CATransaction commit];
+    objc_setAssociatedObject(parent, LC32RootlessIPadTransformKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/* On an iPad host UIKit resizes a rootless guest window that once had a
+ * root controller (9mm's loading controller) to the portrait scene and turns
+ * it the iOS 6 way, while the game keeps drawing its 768x1024 iPad screen at
+ * the window's origin. Scale the window's content so that 768x1024 region
+ * fills the window, centred; the window itself stays UIKit's.
+ * A window with a guest root controller (Zuma's Revenge HD) gets the same
+ * scale, and its root view keeps the classic screen's size at the window
+ * origin: UIKit sizes it to the scene-sized window, so the game would draw
+ * its 1024x768 screen into a corner of a larger drawable. At the origin,
+ * window coordinates (window-space touches included) stay the guest's
+ * 768x1024 window space, as for a rootless window. Returns false
+ * when the window is not such a window. */
+static bool LC32TransformIsQuarterTurn(CGAffineTransform transform);
+/* The canvas size this fit gave a root view, so leaving the fit can return
+ * that view to the window's size unless something else resized it since. */
+const void *LC32ClassicIPadRootCanvasKey = &LC32ClassicIPadRootCanvasKey;
+static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize) {
+    NSValue *canvas = objc_getAssociatedObject(view,
+        LC32ClassicIPadRootCanvasKey);
+    if(!canvas) return;
+    objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if(!CGSizeEqualToSize(LC32NativeViewBounds(view).size,
+                          canvas.CGSizeValue)) return;
+    /* Swapped axes (any translation aside) keep the window's swapped size. */
+    const CGAffineTransform turn = LC32NativeViewTransform(view);
+    const bool swapped = fabs(turn.a) < 0.01 && fabs(turn.d) < 0.01 &&
+        fabs(turn.b) > 0.01;
+    const CGSize size = swapped
+        ? CGSizeMake(windowSize.height, windowSize.width) : windowSize;
+    LC32NativeSetViewBounds(view, CGRectMake(0, 0, size.width, size.height));
+    LC32NativeSetViewCenter(view,
+        CGPointMake(windowSize.width / 2, windowSize.height / 2));
+    fprintf(stderr, "LC32: classic iPad root view %s back to %.0fx%.0f\n",
+        object_getClassName(view), size.width, size.height);
+}
+static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
+    if(!window || !window.guest_selfOrNull ||
+            !LC32GuestUsesClassicIPadScreen() ||
+            LC32GetGuestExecutableSDKVersion() >= 0x80000) return false;
+    CALayer *layer = LC32NativeViewLayer(window);
+    if(!layer || LC32ObjectUsesGuestClass(layer)) return false;
+    UIViewController *root = LC32NativeWindowRootViewController(window);
+    const CGSize size = layer.bounds.size;
+    constexpr CGFloat epsilon = 0.5;
+    const bool canvasSized = fabs(size.width - 768) < epsilon &&
+        fabs(size.height - 1024) < epsilon;
+    const bool rootless = !root ||
+        [root isKindOfClass:LC32LegacyWindowRootController.class];
+    /* The guest root controller's view, sized by UIKit to the window
+     * (upright, or quarter-turned with the window's swapped size). */
+    UIView *directRoot = nil;
+    if(!rootless &&
+            ![root isKindOfClass:LC32LegacyIPadContainerController.class] &&
+            LC32NativeViewIfLoaded(root, &directRoot) && directRoot &&
+            LC32NativeViewSuperview(directRoot) != window) {
+        directRoot = nil;
+    }
+    const CGAffineTransform rootTurn = directRoot
+        ? LC32NativeViewTransform(directRoot) : CGAffineTransformIdentity;
+    const bool rootQuarter = LC32TransformIsQuarterTurn(rootTurn);
+    UIView *rootView = directRoot && (rootQuarter ||
+        LC32TransformNearlyEquals(rootTurn, CGAffineTransformIdentity))
+        ? directRoot : nil;
+    NSValue *applied = objc_getAssociatedObject(
+        window, LC32ClassicIPadContentScaleKey);
+    CATransform3D target = CATransform3DIdentity;
+    /* The window UIKit sized to the portrait scene (larger than the canvas
+     * on most iPads, smaller on an iPad mini 6's 744x1133). */
+    const CGRect sceneBounds = LC32WindowSceneBounds(window);
+    const CGFloat sceneShort = MIN(sceneBounds.size.width,
+                                   sceneBounds.size.height);
+    const CGFloat sceneLong = MAX(sceneBounds.size.width,
+                                  sceneBounds.size.height);
+    const bool wanted = (rootless || rootView) && !canvasSized &&
+        size.height > size.width &&
+        fabs(size.width - sceneShort) < epsilon &&
+        fabs(size.height - sceneLong) < epsilon &&
+        LC32TransformNearlyEquals(LC32NativeViewTransform(window),
+            CGAffineTransformIdentity);
+    if(wanted) {
+        const CGFloat scale = MIN(size.width / 768, size.height / 1024);
+        /* The game draws for the portrait window of an iPad held at the
+         * scene's side (9mm flips its own picture when the device turns).
+         * UIKit keeps the quarter turn it gave the window for the launch
+         * side when the scene flips straight to the other landscape side,
+         * leaving the window upside down; add the missing half turn. */
+        CGFloat extra = 0;
+        CGFloat ancestorAngle = 0;
+        UIWindowScene *scene = window.windowScene;
+        if(scene && LC32LegacyWindowAncestorRotation(layer, ancestorAngle)) {
+            CGFloat sceneAngle = NAN;
+            switch(scene.interfaceOrientation) {
+                case UIInterfaceOrientationLandscapeRight:
+                    sceneAngle = -M_PI_2; break;
+                case UIInterfaceOrientationLandscapeLeft:
+                    sceneAngle = M_PI_2; break;
+                default: break;
+            }
+            if(isfinite(sceneAngle) && fabs(sin(ancestorAngle)) > 0.5 &&
+                    cos(sceneAngle - ancestorAngle) < -0.5) {
+                extra = M_PI;
+            }
+        }
+        /* sublayerTransform maps about the layer's anchor (its centre):
+         * the canvas centre (384,512) must land on the window centre. */
+        const CGPoint anchor = {
+            layer.bounds.origin.x + layer.anchorPoint.x * size.width,
+            layer.bounds.origin.y + layer.anchorPoint.y * size.height,
+        };
+        const CGPoint canvasMid = CGPointMake(384, 512);
+        if(rootView) {
+            const CGSize canvas = rootQuarter ? CGSizeMake(1024, 768)
+                                              : CGSizeMake(768, 1024);
+            if(!CGSizeEqualToSize(LC32NativeViewBounds(rootView).size,
+                                  canvas)) {
+                LC32NativeSetViewBounds(rootView,
+                    CGRectMake(0, 0, canvas.width, canvas.height));
+                fprintf(stderr, "LC32: classic iPad root view %s kept at "
+                    "%.0fx%.0f in window %.0fx%.0f\n",
+                    object_getClassName(rootView), canvas.width,
+                    canvas.height, size.width, size.height);
+            }
+            /* Upright or quarter-turned, its frame is then the canvas. */
+            if(!CGPointEqualToPoint(LC32NativeViewCenter(rootView),
+                                    canvasMid)) {
+                LC32NativeSetViewCenter(rootView, canvasMid);
+            }
+            objc_setAssociatedObject(rootView, LC32ClassicIPadRootCanvasKey,
+                [NSValue valueWithCGSize:canvas],
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        CGAffineTransform affine = CGAffineTransformScale(
+            CGAffineTransformMakeRotation(extra), scale, scale);
+        const CGPoint offset = CGPointApplyAffineTransform(
+            CGPointMake(anchor.x - canvasMid.x, anchor.y - canvasMid.y),
+            affine);
+        affine.tx = offset.x + (CGRectGetMidX(layer.bounds) - anchor.x);
+        affine.ty = offset.y + (CGRectGetMidY(layer.bounds) - anchor.y);
+        target = CATransform3DMakeAffineTransform(affine);
+        LC32WatchDeviceRotationForDiagnostics(window);
+    }
+    if(!wanted && directRoot) LC32RestoreClassicIPadRootView(directRoot, size);
+    if(!wanted && !applied) return false;
+    if(wanted) LC32ClearRootlessIPadParentTurn(window);
+    if(!CATransform3DEqualToTransform(layer.sublayerTransform, target)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.sublayerTransform = target;
+        [CATransaction commit];
+        static int remaining = 20;
+        if(remaining > 0) {
+            remaining--;
+            fprintf(stderr, "LC32: classic iPad content of window %.0fx%.0f "
+                "scaled %.3f%s\n", size.width, size.height,
+                wanted ? hypot(target.m11, target.m12) : 1.0,
+                wanted && target.m11 < 0 ? ", half turn for the scene side"
+                    : "");
+        }
+    }
+    objc_setAssociatedObject(window, LC32ClassicIPadContentScaleKey,
+        wanted ? [NSValue valueWithBytes:&target
+                                 objCType:@encode(CATransform3D)] : nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return wanted;
+}
+
+bool LC32FitRootlessIPadWindow(UIWindow *window);
+
+/* LegacyIPadRootLayer.mm: after UIKit lays out or re-turns a window on an
+ * iPad host, keep the classic iPad screen placed. */
+/* LegacyIPadRootLayer.mm: after UIKit rebuilt a window's transform
+ * layers for its current shape, give the root view that shape too. */
+extern "C" void LC32UIKitRelayoutLegacyRootView(UIWindow *window) {
+    UIViewController *root = LC32NativeWindowRootViewController(window);
+    UIView *view = root.viewIfLoaded;
+    if(!view || LC32NativeViewSuperview(view) != window) return;
+    /* A classic iPad screen keeps its root view at 768x1024. */
+    if(LC32FitClassicIPadSceneWindow(window)) {
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+        return;
+    }
+    const CGRect bounds = LC32NativeViewBounds(window);
+    /* UIKit's iOS 6 rotation turns the root view inside the portrait
+     * window: a quarter-turned root has the window's swapped size. */
+    const CGAffineTransform turn = LC32NativeViewTransform(view);
+    const bool quarter = fabs(turn.a) < 0.01 && fabs(turn.d) < 0.01 &&
+        fabs(fabs(turn.b) - 1) < 0.01;
+    const bool upright = LC32TransformNearlyEquals(turn,
+        CGAffineTransformIdentity);
+    const CGSize wanted = quarter
+        ? CGSizeMake(bounds.size.height, bounds.size.width) : bounds.size;
+    if((quarter || upright) &&
+            !CGSizeEqualToSize(LC32NativeViewBounds(view).size, wanted)) {
+        LC32NativeSetViewBounds(view, CGRectMake(0, 0, wanted.width,
+                                                 wanted.height));
+        LC32NativeSetViewCenter(view, CGPointMake(CGRectGetMidX(bounds),
+                                                  CGRectGetMidY(bounds)));
+        fprintf(stderr, "LC32: root view of %.0fx%.0f window resized to "
+            "%.0fx%.0f\n", bounds.size.width, bounds.size.height,
+            wanted.width, wanted.height);
+    }
+    [view setNeedsLayout];
+    [view layoutIfNeeded];
+}
+
+extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window) {
+    if(!window || !window.guest_selfOrNull ||
+            !LC32GuestUsesClassicIPadScreen()) return;
+    LC32FitRootlessIPadWindow(window);
+}
+
 /* Returns false when the window is not such a canvas (callers continue). */
 bool LC32FitRootlessIPadWindow(UIWindow *window) {
+    if(LC32FitClassicIPadSceneWindow(window)) return true;
     if(!LC32WindowIsRootlessIPadCanvas(window)) return false;
     CALayer *layer = LC32NativeViewLayer(window);
     CALayer *parent = layer.superlayer;
@@ -2592,8 +2994,18 @@ bool LC32FitRootlessIPadWindow(UIWindow *window) {
     }
     CGFloat angle = 0;
     if(LC32LegacyWindowHasQuarterTurnAncestor(layer)) {
-        // UIKit already turns an ancestor for the scene; only scale.
-        angle = 0;
+        /* UIKit already turns an ancestor for the scene; only scale, unless
+         * it kept the launch side's turn after a flip to the other side
+         * (see LC32FitClassicIPadSceneWindow). */
+        CGFloat ancestorAngle = 0;
+        const CGFloat sceneAngle =
+            orientation == UIInterfaceOrientationLandscapeRight ? -M_PI_2 :
+            orientation == UIInterfaceOrientationLandscapeLeft ? M_PI_2 : NAN;
+        if(isfinite(sceneAngle) &&
+                LC32LegacyWindowAncestorRotation(layer, ancestorAngle) &&
+                cos(sceneAngle - ancestorAngle) < -0.5) {
+            angle = M_PI;
+        }
     } else if(UIInterfaceOrientationIsLandscape(orientation)) {
         if(!parentLandscape) {
             /* Created while the scene was portrait: UIKit leaves a rootless
@@ -2620,7 +3032,7 @@ bool LC32FitRootlessIPadWindow(UIWindow *window) {
             nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     const CGSize windowSize = layer.bounds.size;
-    const CGSize shownSize = angle != 0
+    const CGSize shownSize = fabs(sin(angle)) > 0.5
         ? CGSizeMake(windowSize.height, windowSize.width) : windowSize;
     const CGFloat scale = MIN(parentBounds.size.width / shownSize.width,
                               parentBounds.size.height / shownSize.height);
@@ -3520,6 +3932,23 @@ void LC32FitViewInFullScreenRootlessWindow(UIView *view) {
     [CATransaction commit];
 }
 
+extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(
+    UIWindow *guestKeyWindow);
+// GuestSelectorHooks.mm: the landscape side the game last set (0: none).
+extern "C" long LC32UIKitGuestRootlessStatusBarSide(void);
+
+/* GuestSelectorHooks.mm, when the game sets a new status bar side while
+ * LC32UIKitRootlessStatusBarOrientationFollowsGuest holds: turn its
+ * window to that side (LC32FitLegacyDirectWindowLayers). */
+extern "C" void LC32UIKitGuestStatusBarSideChanged(UIWindow *keyWindow) {
+    if(!keyWindow) return;
+    UIWindow *window = [keyWindow retain];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LC32FitLegacyDirectWindowLayers(window);
+        [window release];
+    });
+}
+
 bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     if(!window) return false;
 
@@ -3631,7 +4060,7 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
         for(CALayer *layer in windowLayer.sublayers) {
             if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
                 const CGRect bounds = layer.bounds;
-                if(fabs(bounds.size.width - 320) < 0.5 &&
+                if(fabs(bounds.size.width - LC32GuestPhoneCanvasShortEdge()) < 0.5 &&
                         fabs(bounds.size.height -
                             LC32GuestPhoneCanvasLongEdge()) < 0.5) {
                     if(portraitRenderer) {
@@ -3653,9 +4082,24 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
         return true;
     }
 
+    /* A game that tells UIApplication its side (status bar setter,
+     * LC32UIKitRootlessStatusBarOrientationFollowsGuest) is assumed to draw
+     * for that side and read it back for touches: turn its canvas to it
+     * (a game that set a side only for a movie or the status bar and kept
+     * drawing for another would now show upside down; none is known).
+     * Starfront sets the side it reads from the device; left on its
+     * Info.plist side, its window drew upside down or took mirrored taps
+     * when held the other way. Top Gear Stunt School (landscape window,
+     * no Info.plist side) does the same; its canvas stayed on the first
+     * listed side, so it showed upside down on the other one. */
+    const long gameSide = rootlessPhoneCanvas &&
+            LC32UIKitRootlessStatusBarOrientationFollowsGuest(window)
+        ? LC32UIKitGuestRootlessStatusBarSide() : 0;
     const UIInterfaceOrientation orientation =
-        rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
-                            : LC32GuestInterfacePolicy().preferredOrientation;
+        UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)gameSide)
+            ? (UIInterfaceOrientation)gameSide
+        : rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
+        : LC32GuestInterfacePolicy().preferredOrientation;
     CGFloat angle;
     if(portraitRootlessWindow) {
         angle = 0;
@@ -3680,7 +4124,7 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             savedTransform, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
-    const CGSize logicalSize = {320, LC32GuestPhoneCanvasLongEdge()};
+    const CGSize logicalSize = {LC32GuestPhoneCanvasShortEdge(), LC32GuestPhoneCanvasLongEdge()};
     const CGSize turnedSize = portraitRootlessWindow ? logicalSize
         : CGSizeMake(logicalSize.height, logicalSize.width);
     const CGFloat scale = MIN(
@@ -3757,12 +4201,15 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
         /* With UIKit's layers still turned for another side, the fit adds
          * the half turn they lack, or removes ours when they match. */
         const CGAffineTransform before = LC32NativeViewTransform(window);
+        /* orientation is the side the game set, if it set one (gameSide);
+         * the window turns to it. */
         LC32FitTurnedRootlessWindowPlacement(window, windowLayer,
             followsScene ? sceneSide : orientation);
         /* A presentation counter-turned against our previous turn would now
          * show upside down; fit it against the new one. */
-        if((sceneSized || canvasSized) && !LC32TransformNearlyEquals(
-                before, LC32NativeViewTransform(window)))
+        if((sceneSized || canvasSized || gameSide) &&
+                !LC32TransformNearlyEquals(
+                    before, LC32NativeViewTransform(window)))
             LC32FitPresentedViewsInTurnedRootlessWindow(window, 0);
     } else if(ownsWindowPlacement && ancestorsTurned) {
         /* UIKit turned the window's layers for the scene again (or the
@@ -3861,7 +4308,7 @@ void LC32FitPortraitPhoneCanvasWindow(UIWindow *window) {
     if(!window || !window.guest_selfOrNull || !window.windowScene ||
             LC32ObjectUsesGuestClass(window) ||
             !LC32GuestUsesFixedPortraitPhoneCanvas()) return;
-    const CGSize canvas = {320, LC32GuestPhoneCanvasLongEdge()};
+    const CGSize canvas = {LC32GuestPhoneCanvasShortEdge(), LC32GuestPhoneCanvasLongEdge()};
     const CGRect scene = LC32WindowSceneBounds(window);
     if(!(scene.size.width > 0) || !(scene.size.height > 0)) return;
     const CGFloat scale = MIN(scene.size.width / canvas.width,
@@ -4053,15 +4500,15 @@ bool LC32PhoneCanvasContentHasLandscapeLayout(UIView *contentView) {
     const CGRect bounds = LC32NativeViewBounds(contentView);
     const CGFloat canvasLong = LC32GuestPhoneCanvasLongEdge();
     constexpr CGFloat epsilon = 0.5;
-    if(fabs(bounds.size.width - 320) >= epsilon) return false;
+    if(fabs(bounds.size.width - LC32GuestPhoneCanvasShortEdge()) >= epsilon) return false;
     for(UIView *child in LC32NativeViewSubviews(contentView)) {
         const CGSize size = LC32NativeViewBounds(child).size;
         const CGPoint center = LC32NativeViewCenter(child);
         const CGRect frame = CGRectMake(center.x - size.width * 0.5,
             center.y - size.height * 0.5, size.width, size.height);
-        if(CGRectGetMaxX(frame) > 320 + epsilon &&
+        if(CGRectGetMaxX(frame) > LC32GuestPhoneCanvasShortEdge() + epsilon &&
                 CGRectGetMinX(frame) < canvasLong &&
-                CGRectGetMaxY(frame) <= 320 + epsilon) {
+                CGRectGetMaxY(frame) <= LC32GuestPhoneCanvasShortEdge() + epsilon) {
             return true;
         }
     }
@@ -4325,7 +4772,7 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
         const CGFloat longEdge = MAX(
             bounds.size.width, bounds.size.height);
         constexpr CGFloat epsilon = 0.5;
-        if(fabs(shortEdge - 320) < epsilon &&
+        if(fabs(shortEdge - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
                 fabs(longEdge - LC32GuestPhoneCanvasLongEdge()) < epsilon) {
             static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
             /* The GL surface may be the controller's view itself or an
@@ -4393,10 +4840,10 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
             for(UIView *child in LC32NativeViewSubviews(contentView)) {
                 const CGSize size = LC32NativeViewBounds(child).size;
                 if(fabs(size.width - canvasLong) < epsilon &&
-                        fabs(size.height - 320) < epsilon) {
+                        fabs(size.height - LC32GuestPhoneCanvasShortEdge()) < epsilon) {
                     return LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
                 }
-                if(fabs(size.width - 320) < epsilon &&
+                if(fabs(size.width - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
                         fabs(size.height - canvasLong) < epsilon) {
                     return LC32LegacyIPadGeometryModePreservePhonePortraitCanvas;
                 }
@@ -5865,6 +6312,23 @@ extern "C" u32 LC32UIKitNativeFixedPhoneCanvasEnabled(void) {
  * hosts; answering at the bridge also covers universal bundles and hosts
  * that report the guest's pre-iOS-8 SDK, whose scene can still be the
  * physical full screen. */
+/* Guest-visible UIScreen geometry of the classic iPad screen on an iPad. */
+extern "C" bool LC32UIKitClassicIPadScreen(
+        CGRect *bounds, CGRect *applicationFrame) {
+#if LC32_UIKIT_COMPATIBILITY
+    if(!LC32GuestUsesClassicIPadScreen()) return false;
+    if(bounds) *bounds = CGRectMake(0, 0, 768, 1024);
+    if(applicationFrame) {
+        *applicationFrame = LC32GuestInterfacePolicy().statusBarHidden
+            ? CGRectMake(0, 0, 768, 1024)
+            : CGRectMake(0, 20, 768, 1004);
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 /* Long edge of the fixed phone canvas (480, or 568 for tall bundles), for
  * code outside UIKit such as the JIT's per-game code fixes. */
 extern "C" double LC32UIKitPhoneCanvasLongEdge(void) {
@@ -5881,11 +6345,11 @@ extern "C" bool LC32UIKitFixedLandscapePhoneScreen(
         return false;
     }
     const CGFloat longEdge = LC32GuestPhoneCanvasLongEdge();
-    if(bounds) *bounds = CGRectMake(0, 0, 320, longEdge);
+    if(bounds) *bounds = CGRectMake(0, 0, LC32GuestPhoneCanvasShortEdge(), longEdge);
     if(applicationFrame) {
         *applicationFrame = LC32GuestInterfacePolicy().statusBarHidden
-            ? CGRectMake(0, 0, 320, longEdge)
-            : CGRectMake(0, 20, 320, longEdge - 20);
+            ? CGRectMake(0, 0, LC32GuestPhoneCanvasShortEdge(), longEdge)
+            : CGRectMake(0, 20, LC32GuestPhoneCanvasShortEdge(), longEdge - 20);
     }
     return true;
 #else
@@ -6250,7 +6714,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     for(UIView *view in LC32NativeViewSubviews(window)) {
         if(view == containerView || !view.guest_selfOrNull) continue;
         const CGSize size = LC32NativeViewBounds(view).size;
-        if(fabs(size.width - 320) >= epsilon ||
+        if(fabs(size.width - LC32GuestPhoneCanvasShortEdge()) >= epsilon ||
                 fabs(size.height - canvasLong) >= epsilon) continue;
         const CGFloat scale = area.size.width / size.width;
         if(!(scale > 0) || !isfinite(scale)) continue;
@@ -6406,7 +6870,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
          * UIKit's old compositor turn on the native wrapper below. */
         canonicalBounds = CGRectMake(
             canonicalBounds.origin.x, canonicalBounds.origin.y,
-            320, LC32GuestPhoneCanvasLongEdge());
+            LC32GuestPhoneCanvasShortEdge(), LC32GuestPhoneCanvasLongEdge());
     } else if(_geometryMode ==
             LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
         const CGAffineTransform transform =
@@ -6431,7 +6895,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
             /* A fixed canvas is the guest's whole screen, even when UIKit
              * already sized the root to the scene (Zenonia 2). */
             canonicalBounds = CGRectMake(
-                0, 0, LC32GuestPhoneCanvasLongEdge(), 320);
+                0, 0, LC32GuestPhoneCanvasLongEdge(), LC32GuestPhoneCanvasShortEdge());
         } else {
             /* The runtime probe deliberately matches by short/long edge: the
              * archived root may still be portrait-ordered while carrying the
@@ -6526,7 +6990,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
         if(mode == LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
             _geometryMode = mode;
             _canonicalGuestBounds =
-                CGRectMake(0, 0, LC32GuestPhoneCanvasLongEdge(), 320);
+                CGRectMake(0, 0, LC32GuestPhoneCanvasLongEdge(), LC32GuestPhoneCanvasShortEdge());
             fprintf(stderr, "LC32: canvas root %s forwards -setTransform:; "
                 "mode %d (%.0fx%.0f)\n",
                 object_getClassName(_guestContentController),
@@ -6544,7 +7008,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
          * (Zenonia 5) only now show that the root is a landscape canvas. */
         _geometryMode = LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
         _canonicalGuestBounds =
-            CGRectMake(0, 0, LC32GuestPhoneCanvasLongEdge(), 320);
+            CGRectMake(0, 0, LC32GuestPhoneCanvasLongEdge(), LC32GuestPhoneCanvasShortEdge());
     }
     const UIInterfaceOrientation target = LC32NativeLegacyRotationEnabled()
         ? self.interfaceOrientation
@@ -6681,7 +7145,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
         return NO;
     }
     const CGFloat longEdge = LC32GuestPhoneCanvasLongEdge();
-    const CGFloat shortEdge = 320;
+    const CGFloat shortEdge = LC32GuestPhoneCanvasShortEdge();
     if(frame.size.height > longEdge + 0.5 ||
             frame.size.width > shortEdge + 0.5) {
         return NO;
@@ -7217,9 +7681,10 @@ extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(
  * old one. The status-bar hooks report the side the game set while this
  * holds; the window itself follows the scene (LC32FitLegacyDirectWindowLayers). */
 static bool LC32RootlessGuestSetsStatusBarSide(UIWindow *guestKeyWindow) {
+    /* iPhone OS 3-5 never turned a rootless window either; Starfront (iOS 3)
+     * sets the side it reads from the device and maps touches by it. */
     const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
-    if(sdk < 0x60000 || sdk >= 0x80000 ||
-            !LC32NativeLegacyRotationEnabled()) return false;
+    if(sdk >= 0x80000 || !LC32NativeLegacyRotationEnabled()) return false;
     const UIInterfaceOrientationMask declared =
         LC32GuestInterfacePolicy().declaredOrientations;
     if((declared & UIInterfaceOrientationMaskLandscape) !=
@@ -7241,7 +7706,9 @@ extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(
  * becomes the hosted side (status bar, UIDevice readings, hosted movies). */
 extern "C" bool LC32UIKitHostedStatusBarOrientationFollowsGuest(
         UIWindow *guestKeyWindow) {
-    return LC32PortraitHostedLandscape == LC32PortraitHostState::Hosted &&
+    // Hosted pre-iOS-6 games (Starfront) keep their hosted side.
+    return LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
+        LC32PortraitHostedLandscape == LC32PortraitHostState::Hosted &&
         LC32RootlessGuestSetsStatusBarSide(guestKeyWindow);
 }
 
@@ -7431,6 +7898,66 @@ static CGRect LC32DefaultInitialViewFrame(id self, SEL _cmd) {
 + (void)lc32_applicationDidBecomeActive:(NSNotification *)notification;
 @end
 
+/* A game that shows its own overlay over a movie (Starfront's intro
+ * subtitles and Skip button) adds it to the window once the movie plays.
+ * iOS 4 had already put the presented movie view in the window by then;
+ * current UIKit is often still animating the presentation and adds the
+ * movie view to the window when that ends, on top of the overlay, which
+ * then can be neither seen nor tapped. Mark views the game adds while a
+ * movie is being presented and raise them over it afterwards. */
+extern "C" bool LC32UIKitMoviePresentationInProgress(void);
+const void *LC32AddedDuringMoviePresentationKey =
+    &LC32AddedDuringMoviePresentationKey;
+
+/* UIKit's legacy presentation animates the movie controller's view inside
+ * a UITransitionView in the window. */
+static bool LC32WindowIsPresentingMovie(UIWindow *window) {
+    static Class transitionClass = NSClassFromString(@"UITransitionView");
+    for(UIView *view in LC32NativeViewSubviews(window)) {
+        if(!transitionClass || ![view isKindOfClass:transitionClass]) continue;
+        for(UIView *child in LC32NativeViewSubviews(view)) {
+            UIResponder *next = child.nextResponder;
+            if([next isKindOfClass:UIViewController.class] &&
+                    LC32ControllerIsMoviePlayer((UIViewController *)next))
+                return true;
+        }
+    }
+    return false;
+}
+
+static void LC32NoteWindowSubviewAddedDuringMoviePresentation(
+        UIWindow *window, UIView *subview) {
+    if(!window.guest_selfOrNull || !subview.guest_selfOrNull ||
+            [subview.nextResponder isKindOfClass:UIViewController.class] ||
+            !(LC32UIKitMoviePresentationInProgress() ||
+              LC32WindowIsPresentingMovie(window))) return;
+    objc_setAssociatedObject(subview, LC32AddedDuringMoviePresentationKey,
+        @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void LC32RaiseOverlaysAbovePresentedMovie(UIView *toView) {
+    UIWindow *window = LC32NativeViewWindow(toView);
+    UIResponder *next = toView.nextResponder;
+    if(!window || LC32NativeViewSuperview(toView) != window ||
+            ![next isKindOfClass:UIViewController.class] ||
+            !LC32ControllerIsMoviePlayer((UIViewController *)next)) return;
+    NSArray<UIView *> *subviews = [LC32NativeViewSubviews(window) copy];
+    const NSUInteger movieIndex = [subviews indexOfObjectIdenticalTo:toView];
+    for(NSUInteger i = 0; i < movieIndex; i++) {
+        UIView *view = subviews[i];
+        if(!objc_getAssociatedObject(view,
+                LC32AddedDuringMoviePresentationKey)) continue;
+        objc_setAssociatedObject(view, LC32AddedDuringMoviePresentationKey,
+            nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [window bringSubviewToFront:view];
+        fprintf(stderr, "LC32: %s added during the movie's presentation "
+            "raised above the movie\n", object_getClassName(view));
+    }
+#if !__has_feature(objc_arc)
+    [subviews release];
+#endif
+}
+
 /* Games add loading/overlay views straight to the window at any time
  * (Zenonia 5's LoadingView); fit them to a landscape canvas as they arrive. */
 static void LC32WindowDidAddSubview(id self, SEL _cmd, UIView *subview) {
@@ -7438,6 +7965,7 @@ static void LC32WindowDidAddSubview(id self, SEL _cmd, UIView *subview) {
     ((void (*)(struct objc_super *, SEL, UIView *))objc_msgSendSuper)(
         &superInfo, _cmd, subview);
     UIWindow *window = (UIWindow *)self;
+    LC32NoteWindowSubviewAddedDuringMoviePresentation(window, subview);
     if(!window.guest_selfOrNull ||
             !LC32GuestUsesFixedLandscapePhoneCanvas()) return;
     LC32LegacyIPadContainerController *container =
@@ -8184,6 +8712,10 @@ static void LC32TransitionViewDidComplete(id self, SEL cmd, id transitionView,
     ((void (*)(id, SEL, id, UIView *, UIView *, BOOL))
         LC32OriginalTransitionViewDidComplete)(
             self, cmd, transitionView, fromView, toView, removeFromView);
+#if LC32_UIKIT_COMPATIBILITY
+    if([toView isKindOfClass:UIView.class])
+        LC32RaiseOverlaysAbovePresentedMovie(toView);
+#endif
     if([toView isKindOfClass:UIView.class] &&
             LC32FitPresentedViewInTurnedRootlessWindow(toView)) {
         /* AVKit's full-screen movie (Modern Combat 4's logo): the same

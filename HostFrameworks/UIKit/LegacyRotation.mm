@@ -672,6 +672,42 @@ void Swizzle(Class cls, SEL original, SEL replacement) {
 }
 
 BOOL LegacyApplicationStatusBarPolicy(id, SEL) { return NO; }
+
+// A rotation client that overrides the deprecated two-stage callbacks
+// (willAnimateFirstHalfOfRotationToInterfaceOrientation:duration: without the
+// one-part willAnimateRotation...) makes UIKit take its two-stage path. Its
+// completion blocks still send -_finishedFirstHalfRotation:context: and then
+// -_finishedFullRotation:context: (finished BOOL, rotation context array),
+// which iOS 18 and 26 UIKit no longer implement: the guest dies with an
+// unrecognized selector (Zuma's Revenge HD and PvZ iPad on an iPad host).
+// Forward to the surviving forms. -_finishedFirstHalfRotation:finished:context:
+// (animation-delegate form) reads only self and the context, then runs the
+// second half; -_finishedFullRotation:finished:context: is itself only
+// -_finishedFullRotation:context:skipNotification: with NO.
+const char *const FirstHalfDoneName = "_finishedFirstHalfRotation:finished:context:";
+const char *const FullDoneName = "_finishedFullRotation:context:skipNotification:";
+void FinishedFirstHalfRotation(UIWindow *self, SEL, BOOL finished, id context) {
+    static const SEL forward = sel_registerName(FirstHalfDoneName);
+    // Encoded v@:@B@ (animation id, finished BOOL, context).
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(self, forward, nil, finished, context);
+}
+void FinishedFullRotation(UIWindow *self, SEL, BOOL finished, id context) {
+    static const SEL forward = sel_registerName(FullDoneName);
+    ((void (*)(id, SEL, BOOL, id, BOOL))objc_msgSend)(self, forward, finished, context, NO);
+}
+void RestoreRotationCompletion(Class window, const char *missing, const char *forward,
+        IMP imp) {
+    SEL selector = sel_registerName(missing);
+    if(class_getInstanceMethod(window, selector) ||
+            !class_getInstanceMethod(window, sel_registerName(forward))) return;
+    class_addMethod(window, selector, imp, "v@:B@");
+}
+void InstallTwoStageRotationCompletion(Class window) {
+    RestoreRotationCompletion(window, "_finishedFirstHalfRotation:context:",
+        FirstHalfDoneName, (IMP)FinishedFirstHalfRotation);
+    RestoreRotationCompletion(window, "_finishedFullRotation:context:",
+        FullDoneName, (IMP)FinishedFullRotation);
+}
 } // namespace
 
 extern "C" bool LC32NativeLegacyRotationEnabled(void) {
@@ -1266,6 +1302,8 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
     return configuringLegacyWindow == self || [self lc32_windowOwnsInterfaceOrientationTransform];
 }
 + (void)load {
+    // Restores a method UIKit itself still calls; also for SDK 8+ guests.
+    InstallTwoStageRotationCompletion(self);
     if(!LC32NativeLegacyRotationEnabled()) return;
     Swizzle(self, @selector(setRootViewController:),
         @selector(lc32_rotationSetRootViewController:));

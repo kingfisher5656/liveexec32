@@ -76,8 +76,21 @@ static NSString *const LC32ShapeDetail =
     @"Automatic: LiveExec32's per-game rules. Original: the shape iOS gave "
     "this game (3:2, 16:9, or 375×667 for iOS 8+ games made for the iPhone "
     "6). 16:9: never 3:2, so a 320×568 screen even without an iPhone 5 launch "
-    "image, for engines that size themselves from the screen. Full Screen: no "
-    "black bars; some games draw for a fixed size and break.";
+    "image, for engines that size themselves from the screen. 4:3: the "
+    "iPad's shape; an iPhone-only game gets a 360×480 screen (fills a 4:3 "
+    "iPad; only for engines that size themselves from the screen), a game "
+    "with an iPad layout gets the 1024×768 iPad screen on an iPad. Full "
+    "Screen: no black bars; some games draw for a fixed size and break.";
+
+static NSString *const LC32IPadFooter =
+    @"Old iPad games (built before iOS 9) ran on a 1024×768 screen, which "
+    "iOS scaled up on larger iPads; on a 12.9-inch iPad it fills the screen "
+    "exactly. iPad-only games and games known to need it (9mm, Modern "
+    "Combat 4, Zuma's Revenge HD; Zen Garden on smaller iPads) get that "
+    "screen by default. This switch gives it to every iPad game; games "
+    "that scale to any screen size (Unity games such as Air Mail) can break "
+    "with it. One game can choose under Per-Game Settings: Screen Shape 4:3 "
+    "for the 1024×768 screen, Full Screen for this iPad's own.";
 
 #pragma mark - Choice list
 
@@ -163,7 +176,22 @@ static LC32SettingsSection *LC32Section(LC32SectionKind kind, NSString *title,
 
 /* The global page's rows; a game's page offers the same keys. */
 static NSArray<LC32SettingsSection *> *LC32GlobalSettingSections(void) {
-    return @[
+    NSMutableArray<LC32SettingsSection *> *sections = [NSMutableArray array];
+    if(UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+        [sections addObject:LC32Section(LC32SectionKindSettings, @"iPad",
+            LC32IPadFooter, @[
+            ({
+                LC32Setting *classic = LC32SwitchSetting(
+                    @"LC32_IPAD_CLASSIC_SCREEN",
+                    @"Classic iPad Screen for All Games",
+                    @"Every old iPad game sees the 1024×768 screen it was "
+                    "made for, scaled to fill this iPad.", NO, NO, @"1", nil);
+                classic.exactOn = YES;
+                classic;
+            }),
+        ])];
+    }
+    [sections addObjectsFromArray:@[
         LC32Section(LC32SectionKindSettings, @"Screen", LC32ScreenFooter, @[
             ({
                 LC32Setting *aspect = LC32SwitchSetting(@"LC32_ASPECT",
@@ -216,7 +244,8 @@ static NSArray<LC32SettingsSection *> *LC32GlobalSettingSections(void) {
                 @"Also writes crash reports to the LiveExec32 log.",
                 NO, YES, @"1", nil),
         ]),
-    ];
+    ]];
+    return sections;
 }
 
 /* A game's page: every row is a choice whose first option keeps the global
@@ -227,7 +256,8 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
         LC32Section(LC32SectionKindSettings, @"Screen", nil, @[
             LC32ChoiceSetting(@"LC32_ASPECT", @"Screen Shape", LC32ShapeDetail,
                 @[inherit, @[@"Automatic", @"auto"], @[@"Original", @"original"],
-                  @[@"16:9", @"wide"], @[@"Full Screen", @"fill"]]),
+                  @[@"16:9", @"wide"], @[@"4:3", @"4:3"],
+                  @[@"Full Screen", @"fill"]]),
             LC32ChoiceSetting(@"LC32_CANVAS_SCALE", @"Render Scale",
                 LC32ScaleDetail,
                 @[inherit, @[@"1× (cooler)", @"1"], @[@"2× (Retina)", @"2"],
@@ -264,6 +294,7 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
                   @[@"iPhone 5s (iPhone6,2)", @"iPhone6,2"],
                   @[@"iPhone 6 (iPhone7,2)", @"iPhone7,2"],
                   @[@"iPad 2 (iPad2,1)", @"iPad2,1"],
+                  @[@"iPad 3 (iPad3,1)", @"iPad3,1"],
                   @[@"iPad 4 (iPad3,4)", @"iPad3,4"],
                   @[@"iPad Air (iPad4,1)", @"iPad4,1"]]),
             LC32ChoiceSetting(@"LC32_TRAIT_LAYOUT_FIX",
@@ -290,7 +321,7 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
     if([key isEqualToString:@"LC32_ASPECT"]) {
         NSDictionary *names = @{@"auto": @"Automatic shape",
             @"original": @"Original shape", @"wide": @"16:9",
-            @"fill": @"Full screen"};
+            @"4:3": @"4:3", @"ipad": @"4:3", @"fill": @"Full screen"};
         return names[value] ?: [@"Shape " stringByAppendingString:value];
     }
     if([key isEqualToString:@"LC32_CANVAS_SCALE"])
@@ -573,8 +604,11 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
             "over the same variable in LiveExec32.env.";
     }
     NSString *location = getenv("LC_HOME_PATH") ?
-        @"LiveExec32.env in LiveContainer's folder (Files app: On My iPhone > "
-        "LiveContainer)" : _file.path;
+        (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad
+            ? @"LiveExec32.env in LiveContainer's folder (Files app: On My "
+                "iPad > LiveContainer)"
+            : @"LiveExec32.env in LiveContainer's folder (Files app: On My "
+                "iPhone > LiveContainer)") : _file.path;
     return [NSString stringWithFormat:
         @"Any LC32_ variable can be added here. Switch one off to keep it in "
         "the file without using it; swipe to delete.\n\n"

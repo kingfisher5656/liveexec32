@@ -294,6 +294,7 @@ extern "C" void LC32NoteHostTerminating(void);
 @end
 
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void);
+extern "C" bool LC32UIKitGuestKeepsStatusBarHidden(void);
 extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(UIWindow *);
 extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(UIWindow *);
 extern "C" bool LC32UIKitHostedStatusBarOrientationFollowsGuest(UIWindow *);
@@ -362,6 +363,9 @@ static std::atomic<long> LC32GuestRootlessStatusBarOrientation{0};
 @end
 
 extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
+// UIKit.mm: turn the game's window to a new side it set (see
+// LC32UIKitRootlessStatusBarOrientationFollowsGuest).
+extern "C" void LC32UIKitGuestStatusBarSideChanged(UIWindow *keyWindow);
 
 @interface UIApplication (LC32GuestStatusBarOrientation)
 - (UIInterfaceOrientation)lc32_guestStatusBarOrientation;
@@ -370,6 +374,8 @@ extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
                                  animated:(BOOL)animated;
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden animated:(BOOL)animated;
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden;
+- (void)lc32_guestSetStatusBarHidden:(BOOL)hidden
+                       withAnimation:(UIStatusBarAnimation)animation;
 - (UIWindow *)lc32_guestKeyWindow;
 @end
 
@@ -386,6 +392,9 @@ extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
         {@selector(lc32_guestSetStatusBarHidden:animated:), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(setStatusBarHidden:),
         {@selector(lc32_guestSetStatusBarHidden:), nullptr});
+    LC32RegisterHostSelectorHook(self,
+        @selector(setStatusBarHidden:withAnimation:),
+        {@selector(lc32_guestSetStatusBarHidden:withAnimation:), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(keyWindow),
         {@selector(lc32_guestKeyWindow), nullptr});
 }
@@ -414,10 +423,16 @@ extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
 
 // The game's landscape status bar would only appear as a portrait strip over
 // its sideways canvas, and showing it re-lays out the scaled game window (pause
-// menus toggle it). Keep it hidden while the game is shown that way.
+// menus toggle it). Keep it hidden while the game is shown that way, and for
+// an iPhone game on an iPad's phone canvas (LC32UIKitGuestKeepsStatusBarHidden).
+static bool LC32GuestStatusBarStaysHidden(void) {
+    return LC32UIKitPortraitHostedStatusBarOrientation() ||
+        LC32UIKitGuestKeepsStatusBarHidden();
+}
+
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden animated:(BOOL)animated {
     LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
-    if(LC32UIKitPortraitHostedStatusBarOrientation()) hidden = YES;
+    if(LC32GuestStatusBarStaysHidden()) hidden = YES;
     const SEL original = @selector(setStatusBarHidden:animated:);
     using SetHidden = void (*)(id, SEL, BOOL, BOOL);
     ((SetHidden)LC32NativeHostMethod(self, original))(
@@ -426,10 +441,20 @@ extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden {
     LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
-    if(LC32UIKitPortraitHostedStatusBarOrientation()) hidden = YES;
+    if(LC32GuestStatusBarStaysHidden()) hidden = YES;
     const SEL original = @selector(setStatusBarHidden:);
     using SetHidden = void (*)(id, SEL, BOOL);
     ((SetHidden)LC32NativeHostMethod(self, original))(self, original, hidden);
+}
+
+- (void)lc32_guestSetStatusBarHidden:(BOOL)hidden
+                       withAnimation:(UIStatusBarAnimation)animation {
+    LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
+    if(LC32GuestStatusBarStaysHidden()) hidden = YES;
+    const SEL original = @selector(setStatusBarHidden:withAnimation:);
+    using SetHidden = void (*)(id, SEL, BOOL, UIStatusBarAnimation);
+    ((SetHidden)LC32NativeHostMethod(self, original))(
+        self, original, hidden, animation);
 }
 
 static bool LC32GuestKeepStatusBarOrientationCosmetic(
@@ -456,6 +481,11 @@ static bool LC32GuestRootlessStatusBarGate(void) {
         (UIWindow *)LC32LoadGuestKeyWindow());
     LC32GuestRootlessStatusBarGateOpen.store(open);
     return open;
+}
+
+// UIKit.mm (window placement): the landscape side the game last set.
+extern "C" long LC32UIKitGuestRootlessStatusBarSide(void) {
+    return LC32GuestRootlessStatusBarOrientation.load();
 }
 
 // Portrait-hosted, the same game turns its own sideways picture (9mm): make
@@ -486,6 +516,11 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
             "(rootless window, reported back to the game)\n",
             (long)orientation);
     }
+    /* Off the main thread the gate may not be known yet; the refit asks it
+     * again on the main thread. */
+    if(previous != orientation)
+        LC32UIKitGuestStatusBarSideChanged(
+            (UIWindow *)LC32LoadGuestKeyWindow());
     LC32GuestSyncHostedStatusBarOrientation();
 }
 

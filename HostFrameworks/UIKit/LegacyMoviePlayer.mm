@@ -12,6 +12,16 @@ extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 /* UIKit.mm: the fixed portrait canvas window of a landscape phone game. */
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
 
+/* Where an embedded movie presenter's view was when its movie's dismissal
+ * started (see LC32NoteEmbeddedMoviePresenterDismissal). */
+@interface LC32EmbeddedPresenterHome : NSObject
+@property(nonatomic, weak) UIView *superview;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic) bool attached;
+@end
+@implementation LC32EmbeddedPresenterHome
+@end
+
 /*
  * On iPhone OS 3.2/4.x, -[MPMoviePlayerViewController initWithContentURL:]
  * started loading the movie by itself. Games such as Gameloft's Starfront
@@ -95,6 +105,7 @@ constexpr int LC32PresentRetryLimit = 40;            // 40 x 50 ms = 2 s
 constexpr int64_t LC32PresentRetryDelay = 50 * NSEC_PER_MSEC;
 const void *LC32EmbeddedPresenterGeometryKey =
     &LC32EmbeddedPresenterGeometryKey;
+const void *LC32EmbeddedPresenterHomeKey = &LC32EmbeddedPresenterHomeKey;
 
 struct LC32EmbeddedPresenterGeometry {
     CGRect bounds;
@@ -134,6 +145,8 @@ void LC32RecordEmbeddedPresenterGeometry(UIViewController *presenter) {
             !LC32ViewIsInTurnedFullScreenRootlessWindow(view))) {
         objc_setAssociatedObject(view, LC32EmbeddedPresenterGeometryKey, nil,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, LC32EmbeddedPresenterHomeKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
     const LC32EmbeddedPresenterGeometry geometry = {
@@ -148,6 +161,35 @@ void LC32RecordEmbeddedPresenterGeometry(UIViewController *presenter) {
         [NSValue valueWithBytes:&geometry
                        objCType:@encode(LC32EmbeddedPresenterGeometry)],
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, LC32EmbeddedPresenterHomeKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+/* The dismissal's -[UIWindowController transitionViewDidComplete:...]
+ * transplants the presenter's view into the transition view's superview.
+ * Starfront's presenter views sit in its EAGLView; on an iPad host that
+ * superview is the window, so after each movie a plain view landed above
+ * the EAGLView, turned for the scene, and took every touch: its next
+ * responder is the window, so nothing reached the game. iPhone OS's
+ * dismissal left an embedded presenter's view where it was when the
+ * dismissal started: put it back there. A view that was detached then is
+ * left to UIKit: its presentation takes some presenters' views out (Modern
+ * Combat 4's leaves its GameView) and the dismissal's transplant is what
+ * returns them. Returns whether the view is still attached. */
+bool LC32ReturnEmbeddedPresenterHome(UIView *view,
+                                     LC32EmbeddedPresenterHome *home) {
+    UIView *current = LC32NativeSuperview(view);
+    UIView *target = home.superview;
+    if(!home.attached || !target || current == target) return current != nil;
+    NSArray<UIView *> *subviews = LC32NativeCall<NSArray<UIView *> *>(
+        UIView.class, target, @selector(subviews));
+    const NSInteger index = (NSInteger)MIN(home.index, subviews.count);
+    LC32NativeCall<void>(UIView.class, target,
+                         @selector(insertSubview:atIndex:), view, index);
+    fprintf(stderr, "LC32: movie presenter view put back into %s after the "
+        "dismissal moved it to %s\n", object_getClassName(target),
+        current ? object_getClassName(current) : "nothing");
+    return true;
 }
 
 // An animated legacy transition still holds the view.
@@ -161,19 +203,78 @@ bool LC32ViewIsInTransitionView(UIView *view) {
     return false;
 }
 
+void LC32RestoreEmbeddedPresenterGeometry(UIView *view, bool finished);
+
+/* A record kept for a detached presenter view (see below) waits for UIKit's
+ * transplant. If none comes within 2 s (the view stays out, or the
+ * transition completed for a container of it), finish then: put a view
+ * moved somewhere else back, or drop the records of a view still out, so a
+ * later unrelated transition cannot apply them. One check per record, and
+ * only while that record is still the view's (the next movie's is not). */
+const void *LC32DetachedPresenterExpiryKey = &LC32DetachedPresenterExpiryKey;
+void LC32ExpireDetachedPresenterRecord(UIView *view) {
+    NSValue *record = objc_getAssociatedObject(
+        view, LC32EmbeddedPresenterGeometryKey);
+    if(!record || objc_getAssociatedObject(
+            view, LC32DetachedPresenterExpiryKey) == record) return;
+    objc_setAssociatedObject(view, LC32DetachedPresenterExpiryKey, record,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+            dispatch_get_main_queue(), ^{
+        UIView *view = weakView;
+        if(!view) return;
+        if(objc_getAssociatedObject(view, LC32DetachedPresenterExpiryKey) ==
+                record) {
+            objc_setAssociatedObject(view, LC32DetachedPresenterExpiryKey,
+                nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if(objc_getAssociatedObject(view, LC32EmbeddedPresenterGeometryKey) !=
+                record) return;
+        if(LC32NativeSuperview(view) && !LC32ViewIsInTransitionView(view)) {
+            LC32RestoreEmbeddedPresenterGeometry(view, true);
+            return;
+        }
+        objc_setAssociatedObject(view, LC32EmbeddedPresenterGeometryKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, LC32EmbeddedPresenterHomeKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
 void LC32RestoreEmbeddedPresenterGeometry(UIView *view, bool finished) {
     NSValue *saved = objc_getAssociatedObject(
         view, LC32EmbeddedPresenterGeometryKey);
     if(!saved) return;
+    LC32EmbeddedPresenterGeometry geometry;
+    [saved getValue:&geometry size:sizeof(geometry)];
     if(finished) {
+        LC32EmbeddedPresenterHome *home = objc_getAssociatedObject(
+            view, LC32EmbeddedPresenterHomeKey);
+        /* Attached when the dismissal started, detached now and in no
+         * transition view: the app took the view out (Starfront's DidFinish
+         * handler) before UIKit's transition moved it. That transition
+         * still transplants it into the window later; keep the record for
+         * transitionViewDidComplete (LC32RestoreMoviePresenterAfterTransition)
+         * instead of putting the view back now and losing it then. */
+        if(home && home.attached && geometry.dismissing &&
+                !geometry.fullScreenWindow && !LC32NativeSuperview(view) &&
+                !LC32ViewIsInTransitionView(view)) {
+            LC32ExpireDetachedPresenterRecord(view);
+            return;
+        }
         objc_setAssociatedObject(view, LC32EmbeddedPresenterGeometryKey, nil,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, LC32EmbeddedPresenterHomeKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // A full-screen renderer leaves the window under the movie itself.
+        if(home && geometry.dismissing && !geometry.fullScreenWindow &&
+                !LC32ViewIsInTransitionView(view) &&
+                !LC32ReturnEmbeddedPresenterHome(view, home)) return;
     }
     // The app may have made it a window root since; leave that to UIKit.
     if([LC32NativeSuperview(view) isKindOfClass:UIWindow.class] &&
             !LC32ViewIsInTurnedFullScreenRootlessWindow(view)) return;
-    LC32EmbeddedPresenterGeometry geometry;
-    [saved getValue:&geometry size:sizeof(geometry)];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     LC32NativeCall<void>(UIView.class, view, @selector(setTransform:),
@@ -1232,6 +1333,13 @@ const void *LC32PresentVerifyRetriesKey = &LC32PresentVerifyRetriesKey;
 const void *LC32MovieDismissedByAppKey = &LC32MovieDismissedByAppKey;
 __weak UIViewController *LC32LatestPresentedMovieController;
 
+/* Whether the latest movie controller is still being presented (its
+ * presentation animation has not completed). */
+extern "C" bool LC32UIKitMoviePresentationInProgress(void) {
+    UIViewController *controller = LC32LatestPresentedMovieController;
+    return controller && controller.isBeingPresented;
+}
+
 bool LC32ControllerChainInTransition(UIViewController *controller) {
     for(UIViewController *c = controller; c; c = c.presentingViewController) {
         if(c.transitionCoordinator || c.isBeingPresented ||
@@ -1700,6 +1808,30 @@ void LC32FinishEmbeddedPresenterRestore(UIView *view, int remaining) {
     LC32RestoreEmbeddedPresenterGeometry(view, true);
 }
 } // namespace
+
+/* LegacyAlerts.mm, before UIKit starts a dismissal: remember where the app
+ * keeps the embedded presenter's view now (see
+ * LC32ReturnEmbeddedPresenterHome). */
+extern "C" void LC32NoteEmbeddedMoviePresenterDismissal(
+        UIViewController *presenter) {
+    UIView *view = LC32NativeViewIfLoaded(presenter);
+    if(!view || !objc_getAssociatedObject(view,
+                LC32EmbeddedPresenterGeometryKey) ||
+            objc_getAssociatedObject(view, LC32EmbeddedPresenterHomeKey) ||
+            LC32ViewIsInTransitionView(view)) return;
+    LC32EmbeddedPresenterHome *home = [LC32EmbeddedPresenterHome new];
+    UIView *superview = LC32NativeSuperview(view);
+    home.attached = superview != nil;
+    home.superview = superview;
+    if(superview) {
+        NSArray<UIView *> *subviews = LC32NativeCall<NSArray<UIView *> *>(
+            UIView.class, superview, @selector(subviews));
+        const NSUInteger index = [subviews indexOfObjectIdenticalTo:view];
+        home.index = index == NSNotFound ? subviews.count : index;
+    }
+    objc_setAssociatedObject(view, LC32EmbeddedPresenterHomeKey, home,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 extern "C" void LC32RestoreEmbeddedMoviePresenter(
         UIViewController *presenter) {
