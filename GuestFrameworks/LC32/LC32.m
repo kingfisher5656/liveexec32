@@ -548,6 +548,80 @@ static void LC32OperationTraceObject(const char *event, id object,
     LC32OperationTraceObject((event), (object), (hostObject), \
                              __builtin_return_address(0))
 
+/* Guest-only holder (LC32GuestBuffer keeps NSObject's own ownership
+ * methods), so associating it never creates a host peer. It sits under a
+ * private association key and keeps one slot per selector, so it never
+ * collides with the app's own associations. Its retains/releases of kept
+ * results go through message sends, which reach the proxy's paired
+ * ownership implementation. */
+typedef struct {
+    SEL selector;
+    id result;
+} LC32BorrowedResultSlot;
+
+@interface LC32BorrowedResultHolder : LC32GuestBuffer {
+@public
+    LC32BorrowedResultSlot *_slots;
+    uint32_t _count;
+    uint32_t _slotCapacity;
+}
+@end
+
+@implementation LC32BorrowedResultHolder
+- (void)dealloc {
+    for(uint32_t i = 0; i < _count; i++) [_slots[i].result release];
+    free(_slots);
+    [super dealloc];
+}
+@end
+
+static const void *kLC32BorrowedResults = &kLC32BorrowedResults;
+
+id LC32KeepBorrowedResultWithOwner(id owner, SEL selector, id result) {
+    if(!owner || !selector || !result) return result;
+
+    id replaced = nil;
+    @synchronized(owner) {
+        LC32BorrowedResultHolder *holder =
+            objc_getAssociatedObject(owner, kLC32BorrowedResults);
+        if(!holder) {
+            holder = [LC32BorrowedResultHolder new];
+            objc_setAssociatedObject(owner, kLC32BorrowedResults, holder,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [holder release];
+        }
+
+        LC32BorrowedResultSlot *slot = NULL;
+        for(uint32_t i = 0; i < holder->_count; i++) {
+            if(holder->_slots[i].selector == selector) {
+                slot = &holder->_slots[i];
+                break;
+            }
+        }
+        if(slot && slot->result == result) return result;
+        if(!slot) {
+            if(holder->_count == holder->_slotCapacity) {
+                const uint32_t capacity = holder->_slotCapacity
+                    ? holder->_slotCapacity * 2 : 2;
+                LC32BorrowedResultSlot *grown = realloc(holder->_slots,
+                    capacity * sizeof(*grown));
+                if(!grown) return result;
+                holder->_slots = grown;
+                holder->_slotCapacity = capacity;
+            }
+            slot = &holder->_slots[holder->_count++];
+            slot->selector = selector;
+            slot->result = nil;
+        }
+        replaced = slot->result;
+        slot->result = [result retain];
+    }
+    /* A replaced result's final release may run native release callbacks;
+     * keep those outside the owner's monitor. */
+    [replaced release];
+    return result;
+}
+
 static const void *kLC32GuestBuffer = &kLC32GuestBuffer;
 
 void *LC32GetAssociatedGuestBuffer(id object, uint32_t requiredCapacity) {

@@ -29,6 +29,11 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
     /* Galaxy on Fire 2 HD: full screen, with its phone UI patch keeping the
      * HUD in a centred 16:9 box. */
     {"www.fishlabs.net.gof2hd", "LC32_ASPECT", "auto"},
+    /* Cut the Rope 2.6 (SDK 8.3) ships only 480 and 568 launch art, so iOS
+     * runs it in a 320x568 compatibility window on newer iPhones. Full
+     * screen, its menus keep a 320x480 box while the HUD and back button
+     * follow the screen edges, and levels draw in the top-left corner. */
+    {"com.chillingo.cuttherope", "LC32_ASPECT", "original"},
     /* Epic Zen Garden (Unreal Engine 4, 30 MB executable): startup code
      * alone overflows the default 32 MiB JIT cache several times. */
     {"com.epicgames.ZenGarden", "LC32_JIT_CACHE_MB", "64"},

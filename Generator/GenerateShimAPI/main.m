@@ -573,6 +573,23 @@ static BOOL LC32MethodReturnsOwnedResult(NSString *className,
            LC32SelectorIsInMethodFamily(method.selector, "mutableCopy");
 }
 
+/* CF results the SDK marks CF_RETURNS_RETAINED although their selectors are
+ * outside the Cocoa owned families (CIContext -createCGImage:..., NE
+ * -createInterface, SKTexture -CGImage). The caller releases them, so they
+ * must not be kept alive on the receiver's behalf. */
+static BOOL LC32MethodReturnsCFRetainedResult(NSString *className,
+                                              LC32ObjCMethod *method) {
+    NSString *selector = method.selectorString;
+    if([selector hasPrefix:@"create"]) {
+        const NSUInteger length = strlen("create");
+        if(selector.length == length) return YES;
+        const unichar next = [selector characterAtIndex:length];
+        if((next >= 'A' && next <= 'Z') || next == ':') return YES;
+    }
+    return [className isEqualToString:@"SKTexture"] &&
+           [selector isEqualToString:@"CGImage"];
+}
+
 static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
                                            LC32ObjCMethod *method) {
     /* NSNotFound is NSIntegerMax, not an all-ones value. Only these public
@@ -861,6 +878,16 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
         if(LC32MethodReturnsOwnedResult(self.className, self.method)) {
             return [NSString stringWithFormat:
                 @"return (__bridge %@)LC32HostToGuestOwnedObject(host_ret);",
+                self.returnType];
+        }
+        /* A borrowed CF result belongs to the receiver (UIColor owns its
+         * CGColor, CALayer its backgroundColor). Its guest proxy has no
+         * native lifetime pin, so keep it for the receiver's lifetime;
+         * legacy apps store such results without retaining them. */
+        if(self.method.isInstanceMethod &&
+           !LC32MethodReturnsCFRetainedResult(self.className, self.method)) {
+            return [NSString stringWithFormat:
+                @"return (__bridge %@)LC32KeepBorrowedResultWithOwner(self, _cmd, guest_ret);",
                 self.returnType];
         }
         return [NSString stringWithFormat:

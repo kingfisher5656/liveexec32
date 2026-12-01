@@ -692,8 +692,11 @@ compatibleWithTraitCollection:nil];
 - (CGImageRef)CGImage {
     pthread_once(&LC32UIImageCGImageOnce,
         LC32UIImageResolveCGImageSelector);
-    return (__bridge CGImageRef)LC32InvokeHostObjectSelector(
-        self.host_self, LC32UIImageCGImageSelector);
+    /* The CGImage belongs to the UIImage; apps keep it unretained while
+     * the image lives (e.g. from +imageNamed:'s cache). */
+    return (__bridge CGImageRef)LC32KeepBorrowedResultWithOwner(self, _cmd,
+        LC32InvokeHostObjectSelector(self.host_self,
+            LC32UIImageCGImageSelector));
 }
 
 @end

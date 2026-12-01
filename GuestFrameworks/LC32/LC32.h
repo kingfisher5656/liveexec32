@@ -213,6 +213,22 @@ id LC32InvokeHostObjectSelector(uint64_t object, uint64_t selector, ...)
  */
 #define LC32ReturnBorrowedGuestObject(object) (object)
 
+/*
+ * Keep a borrowed CF-typed result (CGColorRef, CGImageRef, ...) alive for as
+ * long as the guest object which returned it, keyed by `selector`.
+ *
+ * Native getters such as -[UIColor CGColor] and -[UIImage CGImage] return a
+ * CF object owned by the receiver; legacy apps store that pointer without
+ * retaining it while the receiver lives (often a singleton such as
+ * +[UIColor blackColor]). An opaque CF result's guest proxy, however, only
+ * receives an autoreleased guest reference (see guest_self in bridge.mm), so
+ * it would die at the next pool drain while its host object lives on. Tie the
+ * proxy to the receiver instead, as UIKit does. A later call replaces the
+ * kept result, so each (receiver, selector) pair holds at most one.
+ */
+id LC32KeepBorrowedResultWithOwner(id owner, SEL selector, id result)
+    NS_RETURNS_NOT_RETAINED;
+
 // Mark a selector whose +0 Objective-C result must be converted to a guest
 // proxy atomically with its host invocation.
 static inline uint64_t LC32HostSelectorReturningGuestObject(
