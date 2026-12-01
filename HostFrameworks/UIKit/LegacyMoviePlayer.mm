@@ -908,6 +908,81 @@ void LC32TurnMovieInGameCanvas(id player) {
         }];
 }
 
+/*
+ * Prince of Persia: Warrior Within (Gameloft, SDK 4.0) adds its
+ * MPMoviePlayerViewController's view straight to its rootless 320x480 game
+ * window and plays, without sizing that view or asking for full screen. The
+ * old controller's -loadView made a full-screen view; the current
+ * controller's view is the player's proxy view, which starts at 0x0. The
+ * Gameloft logo and the cutscenes then played as audio over a black screen
+ * (with the game's Skip button above it). Give such a never-sized view the
+ * game window, and in a landscape game's portrait canvas turn it like the
+ * full-screen movie the old framework showed (LC32TurnMovieInGameCanvas).
+ */
+const void *LC32MovieUnsizedFitKey = &LC32MovieUnsizedFitKey;
+
+void LC32FitUnsizedControllerMovie(id player, bool delayed) {
+    if(!player || LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            LC32MoviePlayerWasStopped(player) ||
+            objc_getAssociatedObject(player, LC32MoviePlayerFinishedKey) ||
+            !objc_getAssociatedObject(player,
+                LC32MoviePlayerOwnedByControllerKey) ||
+            objc_getAssociatedObject(player, LC32MovieFullscreenRequestedKey) ||
+            objc_getAssociatedObject(player, LC32MovieUnsizedFitKey) ||
+            ![player respondsToSelector:@selector(view)]) return;
+    // Later, a movie the app has stopped (any SDK) stays as it is.
+    if(delayed && (![player respondsToSelector:@selector(playbackState)] ||
+            ((NSInteger (*)(id, SEL))objc_msgSend)(
+                player, @selector(playbackState)) == 0 /* Stopped */)) return;
+    UIView *movieView = ((UIView *(*)(id, SEL))objc_msgSend)(
+        player, @selector(view));
+    UIWindow *window = movieView.window;
+    if(!window || [window isKindOfClass:LC32LegacyMovieOverlayWindow.class] ||
+            movieView.superview != window ||
+            window.subviews.firstObject == movieView) return;
+    // The app sized it itself.
+    const CGRect bounds = movieView.bounds;
+    if(bounds.size.width > 0.5 || bounds.size.height > 0.5) return;
+    // Only the view of a movie controller the app did not present.
+    UIResponder *owner = movieView.nextResponder;
+    if(![owner isKindOfClass:UIViewController.class] ||
+            ((UIViewController *)owner).presentingViewController) return;
+    objc_setAssociatedObject(player, LC32MovieUnsizedFitKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    const CGRect screen = window.bounds;
+    /* Turn only a movie without controls: the turn path drops controls and
+     * makes a tap end the movie, which the app did not ask for here. */
+    const bool noControls =
+        [player respondsToSelector:@selector(controlStyle)] &&
+        ((NSInteger (*)(id, SEL))objc_msgSend)(
+            player, @selector(controlStyle)) == 0 /* None */;
+    if(noControls && LC32GameCanvasMovieSide(window) &&
+            screen.size.height > screen.size.width) {
+        fprintf(stderr, "LC32: unsized movie controller view in the game "
+            "window; showing it full screen\n");
+        objc_setAssociatedObject(player, LC32MovieFullscreenRequestedKey, @YES,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(player, LC32MovieFullscreenWaitsKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LC32TurnMovieInGameCanvas(player);
+        /* The app never asked for full screen: don't let a later relayout
+         * (proxy containment hook, the delayed -play callback) forward one. */
+        objc_setAssociatedObject(player, LC32MovieFullscreenRequestedKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    movieView.frame = screen;
+    movieView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    if(movieView.backgroundColor == nil)
+        movieView.backgroundColor = UIColor.blackColor;
+    [CATransaction commit];
+    fprintf(stderr, "LC32: unsized movie controller view given the game "
+        "window (%.0fx%.0f)\n", screen.size.width, screen.size.height);
+}
+
 bool LC32KeepMovieInGameWindow(id player, BOOL fullscreen) {
     if(!player) return false;
     if(!fullscreen) {
@@ -955,6 +1030,7 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL))LC32OriginalMoviePlayerPlay)(self, cmd);
     if(NSThread.isMainThread) {
+        LC32FitUnsizedControllerMovie(self, false);
         LC32TurnMovieInGameCanvas(self);
         // Once, as the app starts it: never over a later stop or relayout.
         LC32FillGuestCanvasWithMovie(self);
@@ -962,6 +1038,7 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     __weak id weakPlayer = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, LC32StandaloneMovieDelay),
         dispatch_get_main_queue(), ^{
+            LC32FitUnsizedControllerMovie(weakPlayer, true);
             LC32TurnMovieInGameCanvas(weakPlayer);
             LC32ShowStandaloneMovie(weakPlayer);
         });
