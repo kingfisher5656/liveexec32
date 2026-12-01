@@ -11,6 +11,7 @@
 extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 /* UIKit.mm: the fixed portrait canvas window of a landscape phone game. */
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
+extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window);
 
 /* Where an embedded movie presenter's view was when its movie's dismissal
  * started (see LC32NoteEmbeddedMoviePresenterDismissal). */
@@ -679,6 +680,85 @@ bool LC32MovieFillsGameWindowInline(id player, UIView *movieView,
             0.9 * bounds.size.width * bounds.size.height;
 }
 
+/*
+ * A landscape game hosted through a canvas container (root controller in a
+ * fixed 480x320 phone canvas, e.g. Dungeon Defenders, SDK 4.2) draws upright
+ * into that canvas. Dungeon Defenders sizes its movie view from its EAGLView
+ * with width and height swapped (its EAGLView was the portrait 320x480 window
+ * on iPhone OS 4), adds it to that view and asks for full screen, which then
+ * showed it over the whole landscape screen. Current MediaPlayer leaves a
+ * view placed in the app's own hierarchy inline, so the movie played in a
+ * 320x480 box on one side of the 480x320 canvas. Only that exact shape is
+ * changed: a full-screen-requested movie, upright in the canvas, whose size
+ * is the canvas turned a quarter, inside a parent covering the canvas, gets
+ * the canvas (the guest's whole screen). The full-screen request itself still
+ * goes to MediaPlayer unchanged.
+ */
+const void *LC32MovieFullscreenAskedKey = &LC32MovieFullscreenAskedKey;
+// The app's own frame and the one given, to put back when it leaves.
+const void *LC32MovieCanvasFillKey = &LC32MovieCanvasFillKey;
+
+void LC32NoteMovieFullscreenRequest(id player, BOOL fullscreen) {
+    objc_setAssociatedObject(player, LC32MovieFullscreenAskedKey,
+        fullscreen ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if(fullscreen) return;
+    NSArray<NSValue *> *fill = objc_getAssociatedObject(player,
+        LC32MovieCanvasFillKey);
+    if(!fill) return;
+    objc_setAssociatedObject(player, LC32MovieCanvasFillKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *movieView = [player respondsToSelector:@selector(view)]
+        ? ((UIView *(*)(id, SEL))objc_msgSend)(player, @selector(view)) : nil;
+    if(movieView && CGRectEqualToRect(movieView.frame, fill[1].CGRectValue))
+        movieView.frame = fill[0].CGRectValue;
+}
+
+bool LC32ViewChainIsUpright(UIView *view, UIView *ancestor) {
+    for(UIView *v = view; v && v != ancestor; v = v.superview) {
+        const CGAffineTransform t = v.transform;
+        if(fabs(t.b) > 0.001 || fabs(t.c) > 0.001 || t.a <= 0 || t.d <= 0 ||
+                !CATransform3DIsIdentity(v.layer.sublayerTransform))
+            return false;
+    }
+    return true;
+}
+
+void LC32FillGuestCanvasWithMovie(id player) {
+    if(!player || LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            LC32MoviePlayerWasStopped(player) ||
+            !objc_getAssociatedObject(player, LC32MovieFullscreenAskedKey) ||
+            ![player respondsToSelector:@selector(view)]) return;
+    UIView *movieView = ((UIView *(*)(id, SEL))objc_msgSend)(
+        player, @selector(view));
+    UIWindow *window = movieView.window;
+    UIView *superview = movieView.superview;
+    UIView *canvas = window && !LC32GameCanvasMovieSide(window)
+        ? LC32GuestLandscapeCanvasView(window) : nil;
+    if(!canvas || !superview || ![movieView isDescendantOfView:canvas] ||
+            !LC32ViewChainIsUpright(movieView, canvas)) return;
+    const CGRect screen = canvas.bounds;
+    const CGRect shown = [movieView convertRect:movieView.bounds toView:canvas];
+    if(fabs(shown.size.width - screen.size.height) > 0.5 ||
+            fabs(shown.size.height - screen.size.width) > 0.5) return;
+    // Every view it sits in must cover the canvas, or a clip would remain.
+    for(UIView *v = superview; v && v != canvas; v = v.superview) {
+        const CGRect area = [v convertRect:v.bounds toView:canvas];
+        if(!CGRectContainsRect(CGRectInset(area, -0.5, -0.5), screen)) return;
+    }
+    const CGRect original = movieView.frame;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    movieView.frame = [canvas convertRect:screen toView:superview];
+    [CATransaction commit];
+    objc_setAssociatedObject(player, LC32MovieCanvasFillKey,
+        @[[NSValue valueWithCGRect:original],
+          [NSValue valueWithCGRect:movieView.frame]],
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    fprintf(stderr, "LC32: full-screen movie fills the game canvas "
+        "(%.0fx%.0f, was %.0fx%.0f)\n", screen.size.width, screen.size.height,
+        shown.size.width, shown.size.height);
+}
+
 void LC32TurnMovieInGameCanvas(id player) {
     if(!player || LC32MoviePlayerWasStopped(player) ||
             !objc_getAssociatedObject(player, LC32MovieFullscreenRequestedKey) ||
@@ -850,6 +930,7 @@ bool LC32KeepMovieInGameWindow(id player, BOOL fullscreen) {
 }
 
 void LC32LegacyMoviePlayerSetFullscreen(id self, SEL cmd, BOOL fullscreen) {
+    LC32NoteMovieFullscreenRequest(self, fullscreen);
     if(LC32KeepMovieInGameWindow(self, fullscreen)) return;
     ((void (*)(id, SEL, BOOL))LC32OriginalMoviePlayerSetFullscreen)(
         self, cmd, fullscreen);
@@ -857,6 +938,7 @@ void LC32LegacyMoviePlayerSetFullscreen(id self, SEL cmd, BOOL fullscreen) {
 
 void LC32LegacyMoviePlayerSetFullscreenAnimated(id self, SEL cmd,
                                                 BOOL fullscreen, BOOL animated) {
+    LC32NoteMovieFullscreenRequest(self, fullscreen);
     if(LC32KeepMovieInGameWindow(self, fullscreen)) return;
     ((void (*)(id, SEL, BOOL, BOOL))LC32OriginalMoviePlayerSetFullscreenAnimated)(
         self, cmd, fullscreen, animated);
@@ -872,7 +954,11 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     objc_setAssociatedObject(self, LC32MoviePlayerFinishedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL))LC32OriginalMoviePlayerPlay)(self, cmd);
-    if(NSThread.isMainThread) LC32TurnMovieInGameCanvas(self);
+    if(NSThread.isMainThread) {
+        LC32TurnMovieInGameCanvas(self);
+        // Once, as the app starts it: never over a later stop or relayout.
+        LC32FillGuestCanvasWithMovie(self);
+    }
     __weak id weakPlayer = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, LC32StandaloneMovieDelay),
         dispatch_get_main_queue(), ^{

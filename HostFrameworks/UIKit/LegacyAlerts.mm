@@ -112,6 +112,57 @@ BOOL BuiltinAnimatesAlert(id animator) {
 
 BOOL UseModernAlertPolicy(id, SEL) { return YES; }
 
+Class shimWindowClass;
+IMP shimWindowOwnLayout;
+
+// A guest kept in a portrait scene (fixed phone canvas turned to landscape,
+// e.g. Dungeon Defenders, Tapsonic) still reports a landscape interface
+// orientation. UIKit then turns the alert window's _UIWindowTransformLayer to
+// landscape (bounds 874x402) but leaves the window itself at the portrait
+// scene size (402x874), so the alert centres itself below the visible area.
+// Give the window its transform layer's turned size. Only an exact swap is
+// corrected; a window that already matches (landscape scenes) is untouched.
+void FitShimWindowToTransformLayer(UIWindow *window) {
+    static Class transformLayer = NSClassFromString(@"_UIWindowTransformLayer");
+    CALayer *container = window.layer.superlayer;
+    if(!transformLayer || ![container isKindOfClass:transformLayer] ||
+       !CGAffineTransformIsIdentity(window.transform)) return;
+    const CGSize target = container.bounds.size;
+    const CGSize current = window.bounds.size;
+    if(target.width > 0 && target.height > 0 && target.width != target.height &&
+       fabs(target.width - current.height) < 0.5 &&
+       fabs(target.height - current.width) < 0.5)
+        window.frame = (CGRect){CGPointZero, target};
+}
+
+void ShimWindowLayoutSubviews(UIWindow *self, SEL selector) {
+    FitShimWindowToTransformLayer(self);
+    // An inherited layoutSubviews is looked up at call time so later UIWindow
+    // hooks (LegacyIPadRootLayer's category, installed after this class's
+    // +load) still run for the alert window.
+    IMP next = shimWindowOwnLayout ?:
+        class_getMethodImplementation(class_getSuperclass(shimWindowClass), selector);
+    ((void (*)(id, SEL))next)(self, selector);
+}
+
+void InstallShimWindowFit(Class shimWindow) {
+    if(!shimWindow || !class_getSuperclass(shimWindow)) return;
+    SEL selector = @selector(layoutSubviews);
+    Method method = class_getInstanceMethod(shimWindow, selector);
+    if(!method) return;
+    // Keep the subclass's own IMP only if it really has one; class_replaceMethod
+    // otherwise adds an override to this subclass alone.
+    unsigned count = 0;
+    Method *own = class_copyMethodList(shimWindow, &count);
+    for(unsigned index = 0; index < count; index++)
+        if(method_getName(own[index]) == selector)
+            shimWindowOwnLayout = method_getImplementation(own[index]);
+    free(own);
+    shimWindowClass = shimWindow;
+    class_replaceMethod(shimWindow, selector, (IMP)ShimWindowLayoutSubviews,
+        method_getTypeEncoding(method));
+}
+
 void ResumeLegacyPresentation(UIViewController *self, SEL, UIViewController *presented,
                               int transition, void (^completion)(void)) {
     [self presentViewController:presented withTransition:transition completion:completion];
@@ -269,6 +320,7 @@ bool PrepareHooks(void) {
                object_getClass(NSClassFromString(@"_UIAlertControllerShimPresenterWindow")),
                "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase))
         Replace(shimWindowPolicy, (IMP)UseModernAlertPolicy);
+    InstallShimWindowFit(NSClassFromString(@"_UIAlertControllerShimPresenterWindow"));
     Replace(alertPolicy, (IMP)UseModernAlertPolicy);
     Replace(publicPresent, (IMP)Present);
     Replace(viewInit, (IMP)InitializeAlertView);

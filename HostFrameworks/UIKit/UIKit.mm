@@ -68,6 +68,7 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 - (void)fitGuestCanvasSiblings;
 - (BOOL)applyGuestRootFrame:(CGRect)frame;
 - (BOOL)isGuestContentView:(UIView *)view;
+- (UIView *)guestCanvasView;
 - (BOOL)restoreGuestContentView:(UIView *)view;
 - (void)refitAfterLockedPortraitGLRootProbe;
 @end
@@ -6243,6 +6244,20 @@ extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window) {
         LC32WindowHasGuestPortraitCanvasSize(LC32NativeViewLayer(window));
 }
 
+/* LegacyMoviePlayer.mm: the landscape phone canvas (the fixed 480x320 screen
+ * a landscape game draws into upright) of a canvas container window, or nil.
+ * A portrait canvas the game turns in its projection does not count. */
+extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window) {
+    LC32LegacyIPadContainerController *container =
+        window ? LC32LegacyContainerForWindow(window) : nil;
+    if(!container ||
+            !LC32GeometryModePreservesPhoneCanvas(container.geometryMode))
+        return nil;
+    UIView *canvas = container.guestCanvasView;
+    const CGSize size = canvas.bounds.size;
+    return size.width > size.height ? canvas : nil;
+}
+
 /* LegacyMoviePlayer.mm restores a movie presenter's view placed straight in
  * such a window, as it does for views embedded in a renderer. */
 extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view) {
@@ -7177,6 +7192,10 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     [self fitGuestContentForViewport:self.view.bounds
         hostOrientation:UIInterfaceOrientationUnknown];
     [self scheduleGuestLayout];
+}
+
+- (UIView *)guestCanvasView {
+    return _canvasView;
 }
 
 - (BOOL)isGuestContentView:(UIView *)view {

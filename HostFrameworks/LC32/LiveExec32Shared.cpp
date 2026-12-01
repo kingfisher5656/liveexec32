@@ -175,16 +175,25 @@ bool LC32ReadSegmentCommand(
             sectionBytes, commandSize) ||
             !LC32RangeFits(segment.fileoff,
                 segment.filesize, imageSize) ||
-            (segment.vmaddr & DYN_PAGE_MASK) != 0 ||
-            (segment.vmsize & DYN_PAGE_MASK) != 0 ||
-            !LC32RangeFits(segment.vmaddr, segment.vmsize,
+            (segment.vmaddr & DYN_PAGE_MASK) != 0) {
+        return false;
+    }
+    /*
+     * Old ld64 (Xcode 4.x era, e.g. Dungeon Defenders' UDKGame) leaves the
+     * final __LINKEDIT vmsize unaligned (0x4a27a0).  Real dyld rounds every
+     * segment's vmsize up to a page, so do the same instead of rejecting.
+     */
+    uint32_t roundedVMSize = 0;
+    if(segment.filesize > segment.vmsize ||
+            !LC32RoundUpGuestPage(segment.vmsize, &roundedVMSize) ||
+            !LC32RangeFits(segment.vmaddr, roundedVMSize,
                 UINT64_C(1) << 32)) {
         return false;
     }
+    segment.vmsize = roundedVMSize;
 
     uint32_t rounded = 0;
-    if(segment.filesize > segment.vmsize ||
-            !LC32RoundUpGuestPage(segment.filesize, &rounded) ||
+    if(!LC32RoundUpGuestPage(segment.filesize, &rounded) ||
             rounded > segment.vmsize) {
         return false;
     }
