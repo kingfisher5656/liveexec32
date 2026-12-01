@@ -34,6 +34,10 @@ struct LC32GameProfile {
      * to turn and resize that root (as iOS 6+ does for every such root; see
      * LC32LegacyPhoneCanvasGeometryMode). Gives it the landscape canvas. */
     bool landscapeGLRoot;
+    /* The app's -[MPMoviePlayerController stop] must deliver
+     * MPMoviePlayerPlaybackDidFinishNotification before it returns, as the
+     * old framework did; current MediaPlayer posts nothing for it. */
+    bool movieStopPostsFinish;
 };
 
 inline const LC32GameProfile *LC32CurrentGameProfile() {
@@ -48,6 +52,16 @@ inline const LC32GameProfile *LC32CurrentGameProfile() {
          * drawn with a 480x320 projection; the portrait canvas showed its
          * menu sideways and squeezed. */
         { "com.idsoftware.ragehd", nullptr, 0, 0, false, true },
+        /* Prince of Persia Classic (iPhone, SDK 5.0): cocos2d EAGLView root
+         * of a landscape-only RootViewController, drawn unturned at 480x320;
+         * the portrait canvas showed its menu sideways or cropped. Its
+         * cutscene Skip only sends -stop and relies on the DidFinish that
+         * -stop posted to go on (a black screen otherwise). */
+        { "UBI-050-WW", nullptr, 0, 0, false, true, true },
+        /* Prince of Persia Classic HD (iPad): the same cutscene Skip. Its
+         * cocos2d-x always calls enableRetinaDisplay(true), but the bundle
+         * has no -hd art, so at 2x every sprite drew at half size. */
+        { "UBI-048-WW", nullptr, 1.0, 0, false, false, true },
     };
     static const LC32GameProfile none = {};
     static std::atomic<const LC32GameProfile *> cached{nullptr};
@@ -140,4 +154,13 @@ inline bool LC32GameProfileLandscapeGLRoot() {
         return forced[0] == '1';
     const LC32GameProfile *profile = LC32CurrentGameProfile();
     return profile && profile->landscapeGLRoot;
+}
+
+/* LC32_MOVIE_STOP_FINISH=1 tries the synchronous DidFinish on another game;
+ * =0 turns it off. */
+inline bool LC32GameProfileMovieStopPostsFinish() {
+    if(const char *forced = getenv("LC32_MOVIE_STOP_FINISH"))
+        return forced[0] == '1';
+    const LC32GameProfile *profile = LC32CurrentGameProfile();
+    return profile && profile->movieStopPostsFinish;
 }

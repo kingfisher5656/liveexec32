@@ -448,6 +448,39 @@ public:
         return LC32UIKitIPadScreenIsClassicHeight() &&
             !LC32UIKitGuestGetsClassicIPadScreen();
     }
+    /*
+     * A fix spread over several words must apply to all of them or none:
+     * each entry checks only its own neighbours, so a debugger breakpoint
+     * in one of them would leave a mix of patched and shipped halfwords.
+     * These compare the whole shipped span (every entry's before..after).
+     */
+    static bool GuestCodeSpanMatches(u32 address, const u32 *words,
+                                     size_t count) {
+        for (size_t index = 0; index < count; ++index) {
+            u32 word = 0;
+            if (!read_guest_memory_with_permissions(
+                    address + 4 * static_cast<u32>(index), &word,
+                    sizeof(word), PROT_EXEC) || word != words[index])
+                return false;
+        }
+        return true;
+    }
+    /* Prince of Persia Classic fullPathFromRelativePath, shipped (iPhone). */
+    static bool PrinceOfPersiaClassicPathCodeIntact() {
+        static const u32 shipped[] = {
+            0x466fb580, 0x9002b083, 0xf72f9802, 0xf7fffff5,
+            0x9000fe73, 0x90019800, 0xb0039801};
+        return GuestCodeSpanMatches(0x110d3498, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
+    /* The same function in Prince of Persia Classic HD (iPad). */
+    static bool PrinceOfPersiaClassicHDPathCodeIntact() {
+        static const u32 shipped[] = {
+            0x466fb580, 0x9002b083, 0xf7299802, 0xf7fff969,
+            0x9000fe73, 0x90019800, 0xb0039801};
+        return GuestCodeSpanMatches(0x110dab7c, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -565,6 +598,59 @@ public:
             {0x0058ea4c, 0xf07b4621, 0x2003ce42, 0xed9fe6cc, 0x2000ce42,
              "Zen Garden shows its iPad launch image upright",
              ZenGardenNativeIPadSplash},
+            /*
+             * Prince of Persia Classic 2.0.1 (iPhone UBI-050-WW at 0xd3498,
+             * iPad HD UBI-048-WW at 0xdab7c; Thumb): cocos2d-x
+             * CCFileUtils::fullPathFromRelativePath first passes every path
+             * through getDataFolderName, which replaces EVERY "Data/" with
+             * "Data_iPhone/" ("Data_iPad/"). cocos2d sends absolute paths
+             * through it again (a sprite sheet's texture, built from the
+             * resolved .plist path), and under LiveContainer the bundle
+             * lives in .../Containers/Data/Application/<uuid>/Documents/
+             * Applications/, so that becomes Containers/Data_iPhone/...: the
+             * texture never opens, the menu's button sheet gets no frames,
+             * and MainMenuLayer asserts pFrame != NULL right after the logo.
+             * (Real iOS keeps bundles under /var/containers/Bundle/, with no
+             * "Data/".) Rewrite only relative paths; the bundle has no
+             * "Data/" folder of its own:
+             *   cbz r0, 1f; ldrb r1, [r0]; cmp r1, #'/'; it ne;
+             *   blne getDataFolderName; 1: bl <resolve>
+             * then the shipped epilogue (str/ldr r0, add sp, pop). While the
+             * function's code is unchanged, all five words apply together or
+             * not at all (*PathCodeIntact). A breakpoint set and removed
+             * inside it can leave blocks translated either way cached
+             * together (debugger only).
+             */
+            {0x110d349c, 0x466fb580, 0x9002b083, 0xf72f9802, 0xb120b083,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a0, 0x9002b083, 0xf72f9802, 0xf7fffff5, 0x292f7801,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a4, 0xf72f9802, 0xf7fffff5, 0x9000fe73, 0xf72fbf18,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34a8, 0xf7fffff5, 0x9000fe73, 0x90019800, 0xf7fffff3,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110d34ac, 0x9000fe73, 0x90019800, 0xb0039801, 0x9001fe71,
+             "Prince of Persia Classic keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicPathCodeIntact},
+            {0x110dab80, 0x466fb580, 0x9002b083, 0xf7299802, 0xb120b083,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab84, 0x9002b083, 0xf7299802, 0xf7fff969, 0x292f7801,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab88, 0xf7299802, 0xf7fff969, 0x9000fe73, 0xf729bf18,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab8c, 0xf7fff969, 0x9000fe73, 0x90019800, 0xf7fff967,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
+            {0x110dab90, 0x9000fe73, 0x90019800, 0xb0039801, 0x9001fe71,
+             "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
+             PrinceOfPersiaClassicHDPathCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

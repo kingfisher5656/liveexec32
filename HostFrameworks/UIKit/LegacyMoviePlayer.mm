@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include "LiveExec32Shared.h"
+#include "../../include/LC32GameProfile.h"
 
 /* UIKit.mm: a renderer straight in a turned full-screen rootless window. */
 extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
@@ -341,13 +342,37 @@ void LC32StopMoviePlayerNatively(id player) {
         ((void (*)(id, SEL))objc_msgSend)(avPlayer, @selector(pause));
 }
 
+void LC32PostMovieDidFinish(id player, NSInteger reason);
+
 void LC32LegacyMoviePlayerStop(id self, SEL cmd) {
+    /* The old framework's -stop posted DidFinish before returning. Prince of
+     * Persia Classic's cutscene Skip sends only -stop, unregisters its
+     * observer right after it and goes on from that DidFinish. A movie that
+     * already finished (or a nested -stop from a DidFinish observer) posts
+     * nothing again. Per-game (LC32GameProfile), since other games are
+     * tuned to current MediaPlayer's silent -stop. */
+    const bool postFinish = LC32GameProfileMovieStopPostsFinish() &&
+        !objc_getAssociatedObject(self, LC32MoviePlayerFinishedKey);
     LC32RemoveMovieOverlay(self);
     LC32StopMoviePlayerNatively(self);
+    bool replayed = false;
+    if(postFinish &&
+            !objc_getAssociatedObject(self, LC32MoviePlayerFinishedKey)) {
+        fprintf(stderr, "LC32: movie -stop posts DidFinish (old framework)\n");
+        /* Finished before any observer runs: one that stops the movie again
+         * must not get a second DidFinish. -play clears it for a replay. */
+        objc_setAssociatedObject(self, LC32MoviePlayerFinishedKey, @YES,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LC32PostMovieDidFinish(self, 0 /* MPMovieFinishReasonPlaybackEnded */);
+        /* An observer that started the movie again owns a new playback;
+         * keep its own DidFinish (the helper marks old-SDK players stopped). */
+        replayed = !objc_getAssociatedObject(self, LC32MoviePlayerFinishedKey);
+        if(replayed) LC32SetMoviePlayerStopped(self, false);
+    }
     // iOS 5 MediaPlayer started posting DidFinish after -stop; keep that for
     // guests built against it. (The guest SDK is not known yet when the hooks
     // are installed.)
-    if(LC32GetGuestExecutableSDKVersion() < 0x50000) {
+    if(!replayed && LC32GetGuestExecutableSDKVersion() < 0x50000) {
         LC32SetMoviePlayerStopped(self, true);
     }
     /* Current MediaPlayer posts nothing for an app's -stop, so a movie
@@ -1323,6 +1348,11 @@ void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
         UIResponder *responder = superview.nextResponder;
         while(responder && ![responder isKindOfClass:UIViewController.class])
             responder = responder.nextResponder;
+        /* A movie view added straight to a window (Prince of Persia Classic
+         * HD's main-menu loop, under its EAGLView) has no controller in its
+         * responder chain: the window's chain goes to the scene and app. */
+        if(!responder && [superview isKindOfClass:UIWindow.class])
+            responder = ((UIWindow *)superview).rootViewController;
         if(responder) {
             ((void (*)(id, SEL, id))objc_msgSend)(player,
                 @selector(setHostingViewController:), responder);

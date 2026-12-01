@@ -8375,6 +8375,9 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
     u32 guest_argv = r3;
     NSString *principalClassName = (id)Dynarmic_current_user_callbacks()->MemoryRead64(sp);
     NSString *delegateClassName = (id)Dynarmic_current_user_callbacks()->MemoryRead64(sp += 8);
+    /* An app class sharing a native class's name is bridged under an alias. */
+    principalClassName = LC32HostClassNameForGuestClassName(principalClassName);
+    delegateClassName = LC32HostClassNameForGuestClassName(delegateClassName);
 
     NSLog(@"UIApplicationMain(%d, 0x%x, %@, %@)\n", argc, guest_argv, principalClassName, delegateClassName);
 #if LC32_UIKIT_COMPATIBILITY

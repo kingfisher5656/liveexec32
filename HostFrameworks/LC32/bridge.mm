@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <new>
 #include <optional>
 #include <pthread.h>
@@ -2400,9 +2401,14 @@ static id LC32AllocateGuestClassMirror(Class cls) {
     return object;
 }
 
+static Class LC32HostClassForGuestNamedClass(Class nativeClass,
+                                             const char *name,
+                                             u32 guestClass);
+
 u64 LC32GetHostObject(u32 guest_self, u32 guest_className, bool returnClass) {
     DynarmicHostString host_className(guest_className);
-    Class cls = objc_getClass(host_className.hostPtr);
+    Class cls = LC32HostClassForGuestNamedClass(
+        objc_getClass(host_className.hostPtr), host_className.hostPtr, 0);
     if(returnClass) {
         [(id)cls setGuest_self:guest_self];
         return (u64)cls;
@@ -6299,16 +6305,102 @@ u32 guest_objc_getClass(const char *name) {
     return result.first->second;
 }
 
+static Class LC32PublishGuestMirrorClass(u32 guest_outClass,
+                                         const char *name);
+
 Class guest_objc_getClass_retHostClass(const char *name) {
     // Get the guest class pointer
     u32 guest_outClass = guest_objc_getClass(name);
     if(!guest_outClass) return nil;
+    return LC32PublishGuestMirrorClass(guest_outClass, name);
+}
 
+/*
+ * Guest and native classes pair by name. An old app may define a class under
+ * a name that a later iOS gave to an unrelated native class: Prince of Persia
+ * Classic's GCController is its Game Center UIViewController, while
+ * GameController.framework's GCController is an NSObject. The guest object
+ * would then be bridged as the native class (-setWantsFullScreenLayout:
+ * unrecognized at launch). Classes of the guest system frameworks are shims
+ * for the native classes of the same name and must keep pairing with them;
+ * only a class loaded from the app's own images gets a separate native mirror
+ * under a prefixed name. Results are cached per native class.
+ */
+static constexpr char LC32GuestAppClassAliasPrefix[] = "LC32GuestApp_";
+
+static bool LC32GuestClassComesFromApp(u32 guestClass, std::string &image) {
+    static std::atomic<u32> cache{0};
+    const u32 function = LC32CachedGuestSymbol(cache, "class_getImageName");
+    if(!function) return false;
+    u32 args[] = {guestClass};
+    const u32 guestPath = LC32InvokeGuestC(
+        function, false, sizeof(args) / sizeof(*args), args);
+    if(!guestPath) return false;
+    DynarmicHostString path(guestPath);
+    if(!path.hostPtr) return false;
+    image = path.hostPtr;
+    return image.find("/System/Library/") == std::string::npos &&
+        image.find("/usr/lib/") == std::string::npos;
+}
+
+static Class LC32HostClassForGuestNamedClass(Class nativeClass,
+                                             const char *name,
+                                             u32 guestClass) {
+    if(!nativeClass || !name || [(id)nativeClass isGuestClass])
+        return nativeClass;
+
+    static std::shared_mutex mutex;
+    static auto *resolved = new std::unordered_map<Class, Class>;
+    {
+        std::shared_lock<std::shared_mutex> lock(mutex);
+        const auto found = resolved->find(nativeClass);
+        if(found != resolved->end()) return found->second;
+    }
+
+    if(!guestClass) guestClass = guest_objc_getClass(name);
+    // Without a guest class (or a guest thread to ask) nothing is decided.
+    if(!guestClass) return nativeClass;
+
+    Class result = nativeClass;
+    std::string image;
+    if(LC32GuestClassComesFromApp(guestClass, image)) {
+        const std::string alias =
+            std::string(LC32GuestAppClassAliasPrefix) + name;
+        if(Class mirror = LC32PublishGuestMirrorClass(
+                guestClass, alias.c_str())) {
+            fprintf(stderr,
+                "LC32: app class %s (%s) shares its name with a native "
+                "class; bridged as %s\n",
+                name, image.c_str(), alias.c_str());
+            result = mirror;
+        }
+    }
+
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    return resolved->emplace(nativeClass, result).first->second;
+}
+
+/* For guest class names that native code resolves itself (the principal and
+ * delegate class names UIApplicationMain receives). */
+NSString *LC32HostClassNameForGuestClassName(NSString *name) {
+    if(!name) return nil;
+    const char *guestName = name.UTF8String;
+    Class nativeClass = objc_getClass(guestName);
+    Class hostClass = LC32HostClassForGuestNamedClass(
+        nativeClass, guestName, 0);
+    return hostClass && hostClass != nativeClass
+        ? @(class_getName(hostClass)) : name;
+}
+
+static Class LC32PublishGuestMirrorClass(u32 guest_outClass,
+                                         const char *name) {
     // Now that we will be recursively resolving subclass
     Class subclass;
     u32 guest_superclass = guest_class_getSuperclass(guest_outClass);
     DynarmicHostString superclassName(guest_class_getName(guest_superclass));
-    subclass = objc_getClass(superclassName.hostPtr);
+    subclass = LC32HostClassForGuestNamedClass(
+        objc_getClass(superclassName.hostPtr), superclassName.hostPtr,
+        guest_superclass);
     if(!subclass) return nil;
 
     /* allocateClassPair does not reserve the name until registerClassPair.
@@ -7628,7 +7720,21 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
         ptr = guest_objc_getClass("NSData");
     } else {
         while(matchedHostClass != Nil) {
-            ptr = guest_objc_getClass(class_getName(matchedHostClass));
+            const char *matchedName = class_getName(matchedHostClass);
+            /* An aliased app class is not registered in the guest under
+             * its native name; its mirror holds the guest class itself. */
+            if(strncmp(matchedName, LC32GuestAppClassAliasPrefix,
+                    sizeof(LC32GuestAppClassAliasPrefix) - 1) == 0 &&
+                    [(id)matchedHostClass isGuestClass]) {
+                ptr = [(id)matchedHostClass guest_selfOrNull];
+                if(ptr) break;
+            }
+            ptr = guest_objc_getClass(matchedName);
+            /* An app class that only shares the native class's name is not
+             * its guest counterpart; keep looking at the superclasses. */
+            if(ptr && LC32HostClassForGuestNamedClass(
+                    matchedHostClass, matchedName, ptr) != matchedHostClass)
+                ptr = 0;
             if(ptr) break;
             matchedHostClass = class_getSuperclass(matchedHostClass);
         }

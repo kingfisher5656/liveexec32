@@ -118,6 +118,7 @@ u32 guest_protocol_getName(u32 guest_ivar);
 u32 guest_sel_registerName(const char *host_name);
 u32 guest_objc_getClass(const char *name);
 Class guest_objc_getClass_retHostClass(const char *name);
+NSString *LC32HostClassNameForGuestClassName(NSString *name);
 u64 guest_objc_msgSend(int argc, u32 *args);
 BOOL host_hook_getClass(const char *name, Class *outClass);
 // Shared host/guest policy: native pre-iOS-8 processes use UIKit's compositor.
