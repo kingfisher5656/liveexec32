@@ -371,8 +371,13 @@ static void test_exception_ports(void) {
                 kr == KERN_NOT_SUPPORTED && intact);
         }
         report("exception-set-unsupported", task_set_exception_ports(
+            mach_task_self(), EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION,
+            port, EXCEPTION_DEFAULT, ARM_THREAD_STATE) == KERN_NOT_SUPPORTED);
+        /* Mono's signal forwarder (mini-darwin.c) asserts this exact
+         * registration succeeds; it is accepted but never delivered to. */
+        report("exception-set-mono-forwarder", task_set_exception_ports(
             mach_task_self(), EXC_MASK_BAD_ACCESS, port, EXCEPTION_DEFAULT,
-            ARM_THREAD_STATE) == KERN_NOT_SUPPORTED);
+            ARM_THREAD_STATE) == KERN_SUCCESS);
         thread_t thread = mach_thread_self();
         mach_msg_type_number_t count = EXC_TYPES_COUNT;
         report("thread-exception-get-unsupported", thread_get_exception_ports(

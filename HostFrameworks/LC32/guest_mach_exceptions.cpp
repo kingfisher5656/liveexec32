@@ -3,6 +3,8 @@
 #include <mach/mach.h>
 #include <mach/mig_errors.h>
 #include <mach/ndr.h>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -25,6 +27,22 @@ struct __attribute__((packed, aligned(4))) ExceptionQuery32 {
 static_assert(sizeof(ExceptionPortRequest32) == 60);
 static_assert(sizeof(ExceptionQuery32) == 36);
 static_assert(sizeof(mig_reply_error_t) == 36);
+
+// Mono's Darwin runtime (Unity iPhone 1.x, e.g. Ravensword) runs
+//   g_assert(task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS,
+//            port, EXCEPTION_DEFAULT, MACHINE_THREAD_STATE) == KERN_SUCCESS)
+// in macosx_register_exception_handler (mini-darwin.c). Its handler,
+// catch_exception_raise, only answers KERN_FAILURE so the kernel turns each
+// fault into the BSD signal Mono really handles. Never delivering anything to
+// that port is therefore what the guest expects, so this exact registration
+// is accepted (nothing is forwarded to the host task). Crash reporters use
+// wider masks, other behaviors or swap/get, and still get KERN_NOT_SUPPORTED.
+bool IsMonoSignalForwarderRegistration(const ExceptionPortRequest32 &request) {
+    return request.head.msgh_id == 3413 &&
+        request.mask == EXC_MASK_BAD_ACCESS &&
+        request.behavior == EXCEPTION_DEFAULT &&
+        request.flavor == ARM_THREAD_STATE;
+}
 }
 
 bool HandleGuestExceptionPortMessage(
@@ -44,6 +62,7 @@ bool HandleGuestExceptionPortMessage(
         return true;
     }
     bool valid = message->msgh_size == sendSize;
+    bool monoForwarder = false;
     if(query) {
         valid &= sendSize == sizeof(ExceptionQuery32) &&
             !(requestBits & MACH_MSGH_BITS_COMPLEX);
@@ -62,6 +81,12 @@ bool HandleGuestExceptionPortMessage(
                 request.port.type == MACH_MSG_PORT_DESCRIPTOR &&
                 request.port.disposition == MACH_MSG_TYPE_COPY_SEND &&
                 !std::memcmp(&request.ndr, &NDR_record, sizeof(NDR_record));
+            // Like the kernel, only a name that holds a send right can be
+            // registered (guest port names are host names in this task).
+            mach_port_type_t type = 0;
+            monoForwarder = valid && IsMonoSignalForwarderRegistration(request) &&
+                mach_port_type(mach_task_self(), request.port.name, &type) == KERN_SUCCESS &&
+                (type & MACH_PORT_TYPE_SEND);
         }
     }
 
@@ -73,7 +98,14 @@ bool HandleGuestExceptionPortMessage(
     reply.RetCode = !valid ? MIG_BAD_ARGUMENTS :
         (!MACH_PORT_VALID(message->msgh_remote_port) ||
          (!thread && message->msgh_remote_port != mach_task_self())) ? KERN_INVALID_ARGUMENT :
-        KERN_NOT_SUPPORTED;
+        monoForwarder ? KERN_SUCCESS : KERN_NOT_SUPPORTED;
+    if(reply.RetCode == KERN_SUCCESS) {
+        static std::atomic<bool> logged{false};
+        if(!logged.exchange(true, std::memory_order_relaxed)) {
+            printf("LC32: accepted Mono's task_set_exception_ports(EXC_MASK_BAD_ACCESS) "
+                "forwarder without delivery (faults stay signals)\n");
+        }
+    }
     // Do not forward to task/thread_{set,swap}_exception_ports: an ARM32 crash
     // reporter cannot receive/interpret the emulator host's ARM64 exceptions.
     // A truthful failure lets optional reporters abandon registration instead

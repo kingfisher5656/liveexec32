@@ -22,11 +22,11 @@ int main() {
     mach_port_t port = MACH_PORT_NULL;
     if(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) ||
        mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND)) return 1;
-    for(unsigned variant = 0; variant < 12; ++variant) {
+    for(unsigned variant = 0; variant < 15; ++variant) {
         alignas(4) unsigned char buffer[96];
         std::memset(buffer, 0xa5, sizeof(buffer));
         Request request = {};
-        request.head.msgh_id = variant == 1 ? 3413 : 3415;
+        request.head.msgh_id = (variant == 1 || variant >= 12) ? 3413 : 3415;
         request.head.msgh_size = sizeof(request);
         request.head.msgh_remote_port = mach_task_self();
         request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX;
@@ -51,6 +51,12 @@ int main() {
             case 9: request.head.msgh_remote_port = port; expected = KERN_INVALID_ARGUMENT; break;
             case 10: receiveSize = 24; break;
             case 11: request.head.msgh_id = 99999; break;
+            // Only Mono's exact BAD_ACCESS/DEFAULT/thread-state forwarder is
+            // accepted; wider or different crash-reporter registrations are not.
+            case 1: expected = KERN_SUCCESS; break;
+            case 12: request.mask |= EXC_MASK_BAD_INSTRUCTION; break;
+            case 13: request.behavior = EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES; break;
+            case 14: request.flavor = ARM_EXCEPTION_STATE; break;
         }
         request.head.msgh_size = sendSize;
         std::memcpy(buffer, &request, sizeof(request));
@@ -68,9 +74,10 @@ int main() {
                 !std::memcmp(&reply->NDR, &NDR_record, sizeof(NDR_record));
         const size_t written = variant == 11 ? 0 : variant == 10 ? 24 : 36;
         passed &= !std::memcmp(buffer + written, before + written, sizeof(buffer) - written);
-        static const char *names[] = {"swap-unsupported","set-unsupported","short-request",
+        static const char *names[] = {"swap-unsupported","set-mono-forwarder-accepted","short-request",
             "long-request","not-complex","descriptor-count","descriptor-type",
-            "descriptor-disposition","ndr","foreign-target","short-reply","unrelated-id"};
+            "descriptor-disposition","ndr","foreign-target","short-reply","unrelated-id",
+            "set-wider-mask-unsupported","set-mach-codes-unsupported","set-other-flavor-unsupported"};
         check(names[variant], passed);
     }
     struct {mach_msg_header_t head; NDR_record_t ndr; uint32_t mask;} query = {};
@@ -103,6 +110,30 @@ int main() {
         check(id == 3613 ? "thread-set-unsupported" :
               id == 3614 ? "thread-get-unsupported" : "thread-swap-unsupported",
               handled && result == MACH_MSG_SUCCESS && reply.RetCode == KERN_NOT_SUPPORTED);
+    }
+    {
+        // The Mono signature with a receive-only name is not accepted.
+        mach_port_t receiveOnly = MACH_PORT_NULL;
+        if(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &receiveOnly)) return 1;
+        Request request = {};
+        request.head.msgh_id = 3413;
+        request.head.msgh_size = sizeof(request);
+        request.head.msgh_remote_port = mach_task_self();
+        request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+        request.body.msgh_descriptor_count = 1;
+        request.port.name = receiveOnly;
+        request.port.type = MACH_MSG_PORT_DESCRIPTOR;
+        request.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+        request.ndr = NDR_record;
+        request.mask = EXC_MASK_BAD_ACCESS;
+        request.behavior = EXCEPTION_DEFAULT;
+        request.flavor = ARM_THREAD_STATE;
+        handled = HandleGuestExceptionPortMessage(&request.head, sizeof(request),
+            sizeof(request), request.head.msgh_bits, &result);
+        std::memcpy(&reply, &request, sizeof(reply));
+        check("set-mono-receive-only-unsupported", handled &&
+            result == MACH_MSG_SUCCESS && reply.RetCode == KERN_NOT_SUPPORTED);
+        mach_port_mod_refs(mach_task_self(), receiveOnly, MACH_PORT_RIGHT_RECEIVE, -1);
     }
     mach_port_urefs_t refs = 0;
     check("send-right-not-consumed", mach_port_get_refs(mach_task_self(), port,
