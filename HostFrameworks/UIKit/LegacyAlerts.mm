@@ -32,6 +32,7 @@ struct NativeMethod {
 NativeMethod alertPolicy, publicPresent, modernPresent, viewInit, viewHosting;
 NativeMethod windowPolicy, publicDismiss, privateDismiss, finishDismiss, finishDismissWithController;
 NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
+NativeMethod textEffectsSceneBounds;
 
 void *CodeAddress(void *address) {
 #if __has_feature(ptrauth_calls)
@@ -72,8 +73,9 @@ void Replace(const NativeMethod &entry, IMP replacement) {
 }
 
 // UIKit's policy helper tail-calls this UIWindow class method. Select a modern
-// branch only in the exact original native method currently handling an alert.
-// Other policy reads, including window rotation/layout, retain the real SDK.
+// branch only in the exact original native method currently handling an alert
+// or -[UITextEffectsWindow _sceneBounds]. Other policy reads, including game
+// window rotation/layout, retain the real SDK.
 thread_local void *policyCaller;
 struct PolicyScope {
     void *previous = policyCaller;
@@ -111,6 +113,11 @@ BOOL BuiltinAnimatesAlert(id animator) {
 }
 
 BOOL UseModernAlertPolicy(id, SEL) { return YES; }
+
+CGRect TextEffectsSceneBounds(id self, SEL selector) {
+    PolicyScope scope(YES, textEffectsSceneBounds);
+    return ((CGRect (*)(id, SEL))textEffectsSceneBounds.original)(self, selector);
+}
 
 Class shimWindowClass;
 IMP shimWindowOwnLayout;
@@ -269,10 +276,7 @@ void AnimateBuiltin(id self, SEL selector, id context) {
     ((void (*)(id, SEL, id))builtinAnimator.original)(self, selector, context);
 }
 
-bool PrepareHooks(void) {
-    Dl_info image = {};
-    if(!dladdr((__bridge const void *)UIViewController.class, &image)) return false;
-    void *nativeImage = image.dli_fbase;
+bool PrepareAlertHooks(void *nativeImage) {
     Class controller = UIViewController.class;
     Class alertView = NSClassFromString(@"_UIAlertControllerPhoneTVMacView");
     Class animator = NSClassFromString(@"_UIAlertControllerAnimatedTransitioning");
@@ -282,7 +286,6 @@ bool PrepareHooks(void) {
        !Prepare(modernPresent, controller, "_presentViewController:animated:completion:", "v", {"@", "B", "@?"}, nativeImage) ||
        !Prepare(viewInit, alertView, "initWithFrame:", "@", {@encode(CGRect)}, nativeImage) ||
        !Prepare(viewHosting, alertView, "_setHostsLayoutEngine:", "v", {"B"}, nativeImage) ||
-       !Prepare(windowPolicy, object_getClass(UIWindow.class), "_transformLayerRotationsAreEnabled", "B", {}, nativeImage) ||
        !Prepare(publicDismiss, controller, "dismissViewControllerWithTransition:completion:", "v", {"i", "@?"}, nativeImage) ||
        !Prepare(privateDismiss, controller, "_dismissViewControllerWithTransition:from:completion:", "v", {"i", "@", "@?"}, nativeImage) ||
        !Prepare(finishDismiss, controller, "_didFinishDismissTransition", "v", {}, nativeImage) ||
@@ -305,33 +308,62 @@ bool PrepareHooks(void) {
     // This missing-selector repair does not depend on the alert-specific
     // presentation/layout hooks being available on this UIKit release.
     RestoreDelayedPresentation();
-    // Presentation, layout and dismissal are a matched native flow. Install
-    // nothing if this UIKit version (or an earlier hook) lacks a prerequisite.
-    if(!PrepareHooks()) return;
-    // UIAlertView presents through a native, separate window. The modern
-    // presentation controller lays out in window coordinates, so that window
-    // must rotate its backing rather than only its root controller's view.
-    // Override the subclass policy, leaving every game window's SDK policy
-    // unchanged. UIKit supplies the geometry and touch-coordinate conversion.
-    NativeMethod shimWindowPolicy = {};
     Dl_info nativeImage = {};
-    dladdr((__bridge const void *)UIViewController.class, &nativeImage);
-    if(Prepare(shimWindowPolicy,
-               object_getClass(NSClassFromString(@"_UIAlertControllerShimPresenterWindow")),
-               "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase))
-        Replace(shimWindowPolicy, (IMP)UseModernAlertPolicy);
-    InstallShimWindowFit(NSClassFromString(@"_UIAlertControllerShimPresenterWindow"));
-    Replace(alertPolicy, (IMP)UseModernAlertPolicy);
-    Replace(publicPresent, (IMP)Present);
-    Replace(viewInit, (IMP)InitializeAlertView);
+    if(!dladdr((__bridge const void *)UIViewController.class, &nativeImage)) return;
+    if(!Prepare(windowPolicy, object_getClass(UIWindow.class),
+                "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase))
+        return;
+    // Keyboard windows (UITextEffectsWindow and its UIRemoteKeyboardWindow
+    // subclass) lay out UIInputSetContainerView with modern Auto Layout
+    // constraints. Under a pre-iOS-8 SDK, legacy view-transform rotation keeps
+    // the window portrait and rotates the container, and Auto Layout then
+    // resets the container's bounds back to the portrait window size — leaving
+    // a portrait keyboard clipped off the bottom of a landscape screen. Enable
+    // transform-layer rotation on UITextEffectsWindow's hierarchy (leaving
+    // game windows on the legacy SDK policy) and let -[UITextEffectsWindow
+    // _sceneBounds] take its modern oriented-bounds branch when not in
+    // windowing mode so its root constraints match the landscape scene.
+    // Prepare both hooks before replacing either so we never half-install.
+    Class textEffectsWindow = NSClassFromString(@"UITextEffectsWindow");
+    NativeMethod textEffectsPolicy = {};
+    bool installKeyboard =
+        Prepare(textEffectsPolicy, object_getClass(textEffectsWindow),
+                "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase) &&
+        Prepare(textEffectsSceneBounds, textEffectsWindow, "_sceneBounds",
+                @encode(CGRect), {}, nativeImage.dli_fbase);
+    // Presentation, layout and dismissal are a matched native flow. Install
+    // alert hooks only if this UIKit version (or an earlier hook) has every
+    // prerequisite, independent of the keyboard hooks above.
+    bool installAlerts = PrepareAlertHooks(nativeImage.dli_fbase);
+    if(!installKeyboard && !installAlerts) return;
+    if(installKeyboard) {
+        Replace(textEffectsPolicy, (IMP)UseModernAlertPolicy);
+        Replace(textEffectsSceneBounds, (IMP)TextEffectsSceneBounds);
+    }
+    if(installAlerts) {
+        // UIAlertView presents through a native, separate window. The modern
+        // presentation controller lays out in window coordinates, so that window
+        // must rotate its backing rather than only its root controller's view.
+        // Override the subclass policy, leaving every game window's SDK policy
+        // unchanged. UIKit supplies the geometry and touch-coordinate conversion.
+        NativeMethod shimWindowPolicy = {};
+        if(Prepare(shimWindowPolicy,
+                   object_getClass(NSClassFromString(@"_UIAlertControllerShimPresenterWindow")),
+                   "_transformLayerRotationsAreEnabled", "B", {}, nativeImage.dli_fbase))
+            Replace(shimWindowPolicy, (IMP)UseModernAlertPolicy);
+        InstallShimWindowFit(NSClassFromString(@"_UIAlertControllerShimPresenterWindow"));
+        Replace(alertPolicy, (IMP)UseModernAlertPolicy);
+        Replace(publicPresent, (IMP)Present);
+        Replace(viewInit, (IMP)InitializeAlertView);
+        Replace(publicDismiss, (IMP)Dismiss);
+        Replace(privateDismiss, (IMP)DismissFrom);
+        Replace(finishDismiss, (IMP)FinishDismiss);
+        if(finishDismissWithController.method)
+            Replace(finishDismissWithController, (IMP)FinishDismissWithController);
+        Replace(alertAnimator, (IMP)AnimateAlert);
+        Replace(builtinDuration, (IMP)BuiltinDuration);
+        Replace(builtinAnimator, (IMP)AnimateBuiltin);
+    }
     Replace(windowPolicy, (IMP)TransformPolicy);
-    Replace(publicDismiss, (IMP)Dismiss);
-    Replace(privateDismiss, (IMP)DismissFrom);
-    Replace(finishDismiss, (IMP)FinishDismiss);
-    if(finishDismissWithController.method)
-        Replace(finishDismissWithController, (IMP)FinishDismissWithController);
-    Replace(alertAnimator, (IMP)AnimateAlert);
-    Replace(builtinDuration, (IMP)BuiltinDuration);
-    Replace(builtinAnimator, (IMP)AnimateBuiltin);
 }
 @end

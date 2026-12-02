@@ -481,6 +481,23 @@ public:
         return GuestCodeSpanMatches(0x110dab7c, shipped,
             sizeof(shipped) / sizeof(shipped[0]));
     }
+    /* PvZ2 (Chinese 1.0.3) Wwise CAkSrcAAC async task base ctor + both callers. */
+    static bool PvZ2AsyncAACTaskCodeIntact() {
+        static const u32 baseCtor[] = {
+            0x91033008, 0xe8842102, 0x46280003, 0xece8f291};
+        static const u32 baseExCaller[] = {
+            0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0x5090f64c, 0x002ef2c0,
+            0x68004478, 0x60303008, 0x676663f4, 0x7c2168e0};
+        static const u32 hwDecCaller[] = {
+            0x25024606, 0x4630b1d6, 0xff94f7fd, 0x40a4f24b, 0x002ef2c0,
+            0x68004478, 0x60303008, 0xf8c463f4, 0x68e06094};
+        return GuestCodeSpanMatches(0x112d77d8, baseCtor,
+                sizeof(baseCtor) / sizeof(baseCtor[0])) &&
+            GuestCodeSpanMatches(0x112d7f68, baseExCaller,
+                sizeof(baseExCaller) / sizeof(baseExCaller[0])) &&
+            GuestCodeSpanMatches(0x112d987c, hwDecCaller,
+                sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -651,6 +668,76 @@ public:
             {0x110dab90, 0x9000fe73, 0x90019800, 0xb0039801, 0x9001fe71,
              "Prince of Persia Classic HD keeps absolute paths out of Data/ rewriting",
              PrinceOfPersiaClassicHDPathCodeIntact},
+            /*
+             * Plants vs. Zombies 2 Chinese 1.0.3 (Thumb, PIE at 0x11004000):
+             * Wwise's CAkSrcAAC async header-decode task base constructor
+             * (0x2d77b0) installs the abstract base vtable (vtable[0] ==
+             * __cxa_pure_virtual), appends `this` to the global queue and
+             * calls semaphore_signal + pthread_mutex_unlock BEFORE returning
+             * to its only two callers (CAkSrcAAC<CAkSrcBaseEx> at 0x2d7f70 and
+             * CAkSrcAAC<CAkSrcFileBaseHWDecoder> at 0x2d9884), which install
+             * the derived vtable and owner pointer immediately afterward.
+             * Under JIT compilation (cold return block) and multi-core host
+             * scheduling, the worker thread (0x2d7990) wakes and invokes
+             * vtable[0] before the caller writes the derived vptr -> SIGABRT
+             * (__cxa_pure_virtual) as soon as gameplay audio starts.
+             *
+             * Initialize the derived vtable ([r6]) and owner ([r6, #0x3c])
+             * BEFORE calling 0x2d77b0 in both callers (adjusting each
+             * PC-relative movw offset by +6 and the BL offset by -18), and
+             * change 0x2d77de "stm.w r4, {r0, r1}" to "str.w r1, [r4, #4]" so
+             * the base ctor writes result=2 without clobbering the derived
+             * vtable. All 3 spans are checked together so all 16 words apply
+             * atomically or not at all.
+             */
+            {0x112d77dc, 0x91033008, 0xe8842102, 0x46280003, 0xf8c42102,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d77e0, 0xe8842102, 0x46280003, 0xece8f291, 0x46281004,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f6c, 0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0xf64cb1ce,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f70, 0x4630b1ce, 0xfc1ef7ff, 0x5090f64c, 0xf2c05096,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f74, 0xfc1ef7ff, 0x5090f64c, 0x002ef2c0, 0x4478002e,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f78, 0x5090f64c, 0x002ef2c0, 0x68004478, 0x30086800,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f7c, 0x002ef2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f80, 0x68004478, 0x60303008, 0x676663f4, 0xf7ff4630,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d7f84, 0x60303008, 0x676663f4, 0x7c2168e0, 0x6766fc15,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9880, 0x25024606, 0x4630b1d6, 0xff94f7fd, 0xf24bb1d6,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9884, 0x4630b1d6, 0xff94f7fd, 0x40a4f24b, 0xf2c040aa,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9888, 0xff94f7fd, 0x40a4f24b, 0x002ef2c0, 0x4478002e,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d988c, 0x40a4f24b, 0x002ef2c0, 0x68004478, 0x30086800,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9890, 0x002ef2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9894, 0x68004478, 0x60303008, 0xf8c463f4, 0xf7fd4630,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
+            {0x112d9898, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
+             "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2AsyncAACTaskCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

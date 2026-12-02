@@ -2860,10 +2860,21 @@ static bool LC32IsClassicIPadWindowClientView(UIView *view, CGSize windowSize) {
             fabs(bounds.height - windowSize.width) < epsilon);
 }
 
+/* UIKit's own keyboard windows (UITextEffectsWindow and its
+ * UIRemoteKeyboardWindow subclass) lay the keyboard out for the real
+ * screen. Once the app has touched one it has a guest wrapper too, and
+ * fitting it as a classic screen (PvZ2's name prompt) scaled it and held
+ * its UIInputSetContainerView at 1024x768: the keyboard never showed. */
+static bool LC32IsKeyboardWindow(UIWindow *window) {
+    static Class textEffects = NSClassFromString(@"UITextEffectsWindow");
+    return textEffects && [window isKindOfClass:textEffects];
+}
+
 static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
     if(!window || !window.guest_selfOrNull ||
             !LC32GuestUsesClassicIPadScreen() ||
-            LC32GetGuestExecutableSDKVersion() >= 0x80000) return false;
+            LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            LC32IsKeyboardWindow(window)) return false;
     CALayer *layer = LC32NativeViewLayer(window);
     if(!layer || LC32ObjectUsesGuestClass(layer)) return false;
     UIViewController *root = LC32NativeWindowRootViewController(window);
