@@ -39,6 +39,7 @@ struct LC32RotationBuildVersion { uint32_t platform, version; };
 extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window);
+extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
 extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     UIWindow *window, UIViewController *client, void (^rotate)(void));
@@ -1237,6 +1238,9 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         [self lc32_setRotatableClient:client toOrientation:orientation
             updateStatusBar:updateStatusBar duration:duration force:force isRotating:rotating];
     });
+    /* UIKit just sized and turned the client's view for the native window;
+     * a classic iPad screen holds it at 768x1024 (UIKit.mm). */
+    LC32UIKitFitClassicIPadWindow(self);
 }
 - (void)lc32_configureRootLayer:(CALayer *)root sceneTransformLayer:(CALayer *)scene
         transformLayer:(CALayer *)transform {

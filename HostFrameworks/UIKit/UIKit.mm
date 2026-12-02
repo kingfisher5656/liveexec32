@@ -2790,14 +2790,18 @@ static bool LC32TransformIsQuarterTurn(CGAffineTransform transform);
 /* The canvas size this fit gave a root view, so leaving the fit can return
  * that view to the window's size unless something else resized it since. */
 const void *LC32ClassicIPadRootCanvasKey = &LC32ClassicIPadRootCanvasKey;
-static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize) {
+/* `resized`: a held window client view (LC32IsClassicIPadWindowClientView)
+ * whose own autoresizing already applied the window's size change to its
+ * canvas size; it goes back to the window's size all the same. */
+static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize,
+                                           bool resized = false) {
     NSValue *canvas = objc_getAssociatedObject(view,
         LC32ClassicIPadRootCanvasKey);
     if(!canvas) return;
     objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if(!CGSizeEqualToSize(LC32NativeViewBounds(view).size,
-                          canvas.CGSizeValue)) return;
+    if(!resized && !CGSizeEqualToSize(LC32NativeViewBounds(view).size,
+                                      canvas.CGSizeValue)) return;
     /* Swapped axes (any translation aside) keep the window's swapped size. */
     const CGAffineTransform turn = LC32NativeViewTransform(view);
     const bool swapped = fabs(turn.a) < 0.01 && fabs(turn.d) < 0.01 &&
@@ -2810,6 +2814,52 @@ static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize) {
     fprintf(stderr, "LC32: classic iPad root view %s back to %.0fx%.0f\n",
         object_getClassName(view), size.width, size.height);
 }
+/* A view controller's view that the app added straight to a rootless
+ * window (N.O.V.A. 2 HD's MPMoviePlayerViewController view). UIKit makes
+ * that controller the window's rotation client and turns its view for the
+ * scene-sized window (and the view's autoresizing grows it with the
+ * window), so in the scaled classic screen the movie would cover 1.33x the
+ * screen, off centre. Such a view, sized by UIKit to the window (or held
+ * by this fit already), keeps the classic screen like a root view. */
+static bool LC32IsClassicIPadWindowClientView(UIView *view, CGSize windowSize) {
+    using ObjectGetter = id (*)(id, SEL);
+    static ObjectGetter nextResponder = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    static ObjectGetter presenting = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIViewController.class,
+            @selector(presentingViewController)));
+    id owner = view ? nextResponder(view, @selector(nextResponder)) : nil;
+    if(!owner || !LC32ClassIsUIViewController(object_getClass(owner)) ||
+            [owner isKindOfClass:LC32LegacyWindowRootController.class] ||
+            [owner isKindOfClass:LC32LegacyIPadContainerController.class] ||
+            presenting(owner, @selector(presentingViewController))) {
+        return false;
+    }
+    const CGAffineTransform turn = LC32NativeViewTransform(view);
+    if(!LC32TransformIsQuarterTurn(turn) &&
+            !LC32TransformNearlyEquals(turn, CGAffineTransformIdentity)) {
+        return false;
+    }
+    const CGSize bounds = LC32NativeViewBounds(view).size;
+    constexpr CGFloat epsilon = 0.5;
+    /* Held already: only while it keeps the canvas size (either way round);
+     * a size the app gave it since is the app's. */
+    if(NSValue *held = objc_getAssociatedObject(view,
+            LC32ClassicIPadRootCanvasKey)) {
+        const CGSize canvas = held.CGSizeValue;
+        if((fabs(bounds.width - canvas.width) < epsilon &&
+                fabs(bounds.height - canvas.height) < epsilon) ||
+           (fabs(bounds.width - canvas.height) < epsilon &&
+                fabs(bounds.height - canvas.width) < epsilon)) {
+            return true;
+        }
+    }
+    return (fabs(bounds.width - windowSize.width) < epsilon &&
+            fabs(bounds.height - windowSize.height) < epsilon) ||
+           (fabs(bounds.width - windowSize.height) < epsilon &&
+            fabs(bounds.height - windowSize.width) < epsilon);
+}
+
 static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
     if(!window || !window.guest_selfOrNull ||
             !LC32GuestUsesClassicIPadScreen() ||
@@ -2885,26 +2935,39 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
             layer.bounds.origin.y + layer.anchorPoint.y * size.height,
         };
         const CGPoint canvasMid = CGPointMake(384, 512);
-        if(rootView) {
-            const CGSize canvas = rootQuarter ? CGSizeMake(1024, 768)
-                                              : CGSizeMake(768, 1024);
-            if(!CGSizeEqualToSize(LC32NativeViewBounds(rootView).size,
+        auto holdCanvas = [&](UIView *view, bool quarter) {
+            const CGSize canvas = quarter ? CGSizeMake(1024, 768)
+                                          : CGSizeMake(768, 1024);
+            if(!CGSizeEqualToSize(LC32NativeViewBounds(view).size,
                                   canvas)) {
-                LC32NativeSetViewBounds(rootView,
+                LC32NativeSetViewBounds(view,
                     CGRectMake(0, 0, canvas.width, canvas.height));
                 fprintf(stderr, "LC32: classic iPad root view %s kept at "
                     "%.0fx%.0f in window %.0fx%.0f\n",
-                    object_getClassName(rootView), canvas.width,
+                    object_getClassName(view), canvas.width,
                     canvas.height, size.width, size.height);
             }
             /* Upright or quarter-turned, its frame is then the canvas. */
-            if(!CGPointEqualToPoint(LC32NativeViewCenter(rootView),
-                                    canvasMid)) {
-                LC32NativeSetViewCenter(rootView, canvasMid);
+            if(!CGPointEqualToPoint(LC32NativeViewCenter(view), canvasMid)) {
+                LC32NativeSetViewCenter(view, canvasMid);
             }
-            objc_setAssociatedObject(rootView, LC32ClassicIPadRootCanvasKey,
+            objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey,
                 [NSValue valueWithCGSize:canvas],
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        };
+        if(rootView) holdCanvas(rootView, rootQuarter);
+        if(rootless) {
+            for(UIView *child in LC32NativeViewSubviews(window)) {
+                if(!LC32IsClassicIPadWindowClientView(child, size)) {
+                    /* The app resized a held view: it is the app's again. */
+                    objc_setAssociatedObject(child,
+                        LC32ClassicIPadRootCanvasKey, nil,
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    continue;
+                }
+                holdCanvas(child, LC32TransformIsQuarterTurn(
+                    LC32NativeViewTransform(child)));
+            }
         }
         CGAffineTransform affine = CGAffineTransformScale(
             CGAffineTransformMakeRotation(extra), scale, scale);
@@ -2917,6 +2980,12 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
         LC32WatchDeviceRotationForDiagnostics(window);
     }
     if(!wanted && directRoot) LC32RestoreClassicIPadRootView(directRoot, size);
+    if(!wanted && rootless && applied) {
+        for(UIView *child in LC32NativeViewSubviews(window)) {
+            if(child == directRoot) continue;
+            LC32RestoreClassicIPadRootView(child, size, true);
+        }
+    }
     if(!wanted && !applied) return false;
     if(wanted) LC32ClearRootlessIPadParentTurn(window);
     if(!CATransform3DEqualToTransform(layer.sublayerTransform, target)) {

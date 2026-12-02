@@ -26,6 +26,7 @@ extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void) { return false; }
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *) {
     return false;
 }
+extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *) {}
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void) {
     return 0;
 }

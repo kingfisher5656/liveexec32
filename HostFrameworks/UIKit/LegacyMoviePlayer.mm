@@ -13,6 +13,7 @@ extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 /* UIKit.mm: the fixed portrait canvas window of a landscape phone game. */
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
 extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window);
+extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 
 /* Where an embedded movie presenter's view was when its movie's dismissal
  * started (see LC32NoteEmbeddedMoviePresenterDismissal). */
@@ -1004,8 +1005,11 @@ void LC32FitUnsizedControllerMovie(id player, bool delayed) {
     if(movieView.backgroundColor == nil)
         movieView.backgroundColor = UIColor.blackColor;
     [CATransaction commit];
+    /* A scaled classic iPad screen holds it at 768x1024 instead. */
+    LC32UIKitFitClassicIPadWindow(window);
+    const CGSize given = movieView.bounds.size;
     fprintf(stderr, "LC32: unsized movie controller view given the game "
-        "window (%.0fx%.0f)\n", screen.size.width, screen.size.height);
+        "window (%.0fx%.0f)\n", given.width, given.height);
 }
 
 bool LC32KeepMovieInGameWindow(id player, BOOL fullscreen) {
