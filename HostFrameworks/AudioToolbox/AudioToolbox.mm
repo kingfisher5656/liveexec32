@@ -2367,12 +2367,16 @@ OSStatus PublishAudioFile(
     return kAudio_ParamError;
 }
 
-// armv7 packs SInt64 at 4-byte alignment: AudioFramePacketTranslation is 20
-// bytes there and 24 natively.
+// armv7 packs SInt64 and double at 4-byte alignment:
+// AudioFramePacketTranslation is 20 bytes there (24 natively), and
+// AudioFormatListItem is 44 bytes there (48 natively).
 constexpr u32 kGuestFramePacketTranslationSize = 20;
+constexpr u32 kGuestFormatListItemSize = 44;
 static_assert(sizeof(AudioFramePacketTranslation) == 24);
 static_assert(sizeof(AudioBytePacketTranslation) == 24);
 static_assert(sizeof(AudioPacketRollDistanceTranslation) == 16);
+static_assert(sizeof(AudioFormatListItem) == 48);
+static_assert(offsetof(AudioFormatListItem, mChannelLayoutTag) == 40);
 
 bool IsFramePacketTranslationProperty(AudioFilePropertyID property) {
     return property == kAudioFilePropertyFrameToPacket ||
@@ -2419,24 +2423,95 @@ OSStatus DispatchAudioFileFramePacketTranslation(
     return noErr;
 }
 
+OSStatus DispatchAudioFileFormatList(
+        const LC32AudioToolboxCall &call,
+        const std::shared_ptr<AudioFileEntry> &entry) {
+    u32 requestedSize = 0;
+    if(!ReadGuestU32(SlotU32(call, 2), requestedSize) ||
+       requestedSize > kMaximumPropertyBytes ||
+       !SlotU32(call, 3) ||
+       uint64_t{SlotU32(call, 3)} + requestedSize > uint64_t{UINT32_MAX} + 1) {
+        return kAudio_ParamError;
+    }
+    const u32 requestedCount = requestedSize / kGuestFormatListItemSize;
+
+    UInt32 infoSize = 0;
+    u32 maxNativeSize = 0;
+    UInt32 returnedSize = 0;
+    std::vector<uint8_t> bytes;
+    OSStatus status;
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        if(!entry->file) return kAudio_ParamError;
+        status = AudioFileGetPropertyInfo(entry->file,
+            kAudioFilePropertyFormatList, &infoSize, nullptr);
+        if(status != noErr) return status;
+        if(infoSize % sizeof(AudioFormatListItem))
+            return kAudioFileBadPropertySizeError;
+        if(infoSize > kMaximumPropertyBytes) return kAudio_ParamError;
+        if(infoSize && requestedCount == 0)
+            return kAudioFileBadPropertySizeError;
+        maxNativeSize = static_cast<u32>(std::min<uint64_t>(
+            uint64_t{requestedCount} * sizeof(AudioFormatListItem), infoSize));
+        bytes.resize(maxNativeSize ? maxNativeSize : 1);
+        returnedSize = maxNativeSize;
+        status = AudioFileGetProperty(entry->file,
+            kAudioFilePropertyFormatList, &returnedSize, bytes.data());
+    }
+    if(status != noErr) return status;
+    if(returnedSize > maxNativeSize ||
+       returnedSize % sizeof(AudioFormatListItem)) {
+        return kAudioFileBadPropertySizeError;
+    }
+    const u32 guestSize = (returnedSize /
+        static_cast<u32>(sizeof(AudioFormatListItem))) *
+        kGuestFormatListItemSize;
+    if(!WriteGuestU32(SlotU32(call, 2), guestSize)) return kAudio_ParamError;
+    for(u32 source = 0, dest = 0; source < returnedSize;
+        source += sizeof(AudioFormatListItem),
+        dest += kGuestFormatListItemSize) {
+        if(!WriteGuestBytes(SlotU32(call, 3) + dest,
+                kGuestFormatListItemSize, bytes.data() + source)) {
+            return kAudio_ParamError;
+        }
+    }
+    return noErr;
+}
+
 OSStatus DispatchAudioFileGetPropertyInfo(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 4)) return kAudio_ParamError;
     auto entry = FindAudioFile(SlotU32(call, 0));
     if(!entry) return kAudio_ParamError;
 
+    const AudioFilePropertyID property = SlotU32(call, 1);
     UInt32 dataSize = 0;
     UInt32 isWritable = 0;
     OSStatus status;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         if(!entry->file) return kAudio_ParamError;
-        status = AudioFileGetPropertyInfo(entry->file, SlotU32(call, 1),
+        status = AudioFileGetPropertyInfo(entry->file, property,
             &dataSize, &isWritable);
     }
+    // Modern AudioFileObject::GetPropertyInfo converts a 0-byte channel layout
+    // (MP4/M4A without a 'chan' box) into kAudioFileBadPropertySizeError
+    // ('!siz') because size < sizeof(AudioChannelLayout header). Legacy iOS
+    // returned noErr with size 0, and Wwise's CAkSrcAAC aborts AAC decoding
+    // whenever this query returns an error, silencing all music.
+    if(property == kAudioFilePropertyChannelLayout &&
+       status == kAudioFileBadPropertySizeError && dataSize == 0) {
+        status = noErr;
+    }
     if(status != noErr) return status;
-    if(IsFramePacketTranslationProperty(SlotU32(call, 1)))
+    if(IsFramePacketTranslationProperty(property)) {
         dataSize = kGuestFramePacketTranslationSize;
+    } else if(property == kAudioFilePropertyFormatList) {
+        if(dataSize % sizeof(AudioFormatListItem))
+            return kAudioFileBadPropertySizeError;
+        dataSize = (dataSize / static_cast<u32>(sizeof(AudioFormatListItem))) *
+            kGuestFormatListItemSize;
+    }
     if((SlotU32(call, 2) &&
             !WriteGuestU32(SlotU32(call, 2), dataSize)) ||
        (SlotU32(call, 3) &&
@@ -2453,6 +2528,8 @@ OSStatus DispatchAudioFileGetProperty(
     if(!entry) return kAudio_ParamError;
     if(IsFramePacketTranslationProperty(SlotU32(call, 1)))
         return DispatchAudioFileFramePacketTranslation(call, entry);
+    if(SlotU32(call, 1) == kAudioFilePropertyFormatList)
+        return DispatchAudioFileFormatList(call, entry);
 
     u32 requestedSize = 0;
     if(!ReadGuestU32(SlotU32(call, 2), requestedSize) ||
