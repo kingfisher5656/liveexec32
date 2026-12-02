@@ -385,6 +385,8 @@ LC32ClassicScreenGeometry LC32CaptureGuestScreenGeometry(UIScreen *screen) {
 @interface UIWindow (LC32GuestScreenMetrics)
 - (CGRect)lc32_guestWindowFrame;
 - (CGRect)lc32_guestWindowBounds;
+- (CGPoint)lc32_guestWindowCenter;
+- (CGPoint)lc32_nativeWindowCenterForGuestCenter:(CGPoint)center;
 @end
 
 static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
@@ -428,6 +430,43 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
     CGRect guest;
     return LC32GuestFullScreenWindowRect(self, bounds, &guest) ? guest : bounds;
 }
+
+/* On the classic iPad screen a full-screen window's content is the 768x1024
+ * canvas, scaled about the window's centre (UIKit.mm). Gameloft's MoviePlayer
+ * (Gangstar Rio) sizes its movie view from the screen and centres it on
+ * mainWindow.center; the window's native centre put the logo movie off to
+ * one side. Guest and native centres of such a window differ by a fixed
+ * offset, half the native size minus half the guest size, so that the
+ * getter and the guest's -setCenter: (ModernPhoneCanvas.mm) are inverses:
+ * an untouched window reads as the canvas centre, and moves by the amount
+ * the game asked for. */
+static bool LC32ClassicIPadWindowCenterOffset(UIWindow *window,
+                                              CGPoint *offset) {
+    if(!LC32UIKitClassicIPadScreen(nullptr, nullptr)) return false;
+    using RectGetter = CGRect (*)(id, SEL);
+    const CGRect frame = ((RectGetter)LC32NativeHostMethod(window,
+        @selector(frame)))(window, @selector(frame));
+    CGRect guest;
+    if(!LC32GuestFullScreenWindowRect(window, frame, &guest)) return false;
+    *offset = CGPointMake((frame.size.width - guest.size.width) * 0.5,
+                          (frame.size.height - guest.size.height) * 0.5);
+    return true;
+}
+
+- (CGPoint)lc32_guestWindowCenter {
+    using PointGetter = CGPoint (*)(id, SEL);
+    const CGPoint center = ((PointGetter)LC32NativeHostMethod(self,
+        @selector(center)))(self, @selector(center));
+    CGPoint offset;
+    if(!LC32ClassicIPadWindowCenterOffset(self, &offset)) return center;
+    return CGPointMake(center.x - offset.x, center.y - offset.y);
+}
+
+- (CGPoint)lc32_nativeWindowCenterForGuestCenter:(CGPoint)center {
+    CGPoint offset;
+    if(!LC32ClassicIPadWindowCenterOffset(self, &offset)) return center;
+    return CGPointMake(center.x + offset.x, center.y + offset.y);
+}
 @end
 
 @interface LC32GuestScreenMetricsHooks : NSObject
@@ -453,6 +492,8 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
         {@selector(lc32_guestWindowFrame), nullptr});
     LC32RegisterHostSelectorHook(objc_getClass("UIWindow"), @selector(bounds),
         {@selector(lc32_guestWindowBounds), nullptr});
+    // -center is hooked by ModernPhoneCanvas.mm, which asks
+    // -lc32_guestWindowCenter for the classic iPad screen.
     Class mode = objc_getClass("UIScreenMode");
     hasApplicationModeSize = class_getInstanceMethod(mode, @selector(_sizeWithLevel:)) != nullptr;
     LC32RegisterHostSelectorHook(mode, @selector(size),

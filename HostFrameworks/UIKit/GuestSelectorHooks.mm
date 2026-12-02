@@ -668,15 +668,47 @@ static void LC32ScheduleGuestDeviceOrientationRecheck(void) {
 + (void)load {
     LC32RegisterHostSelectorHook(UIDevice.class, @selector(orientation),
         {@selector(lc32_guestOrientation), nullptr});
+    LC32RegisterHostSelectorHook(UIDevice.class,
+        @selector(beginGeneratingDeviceOrientationNotifications),
+        {@selector(lc32_guestBeginGeneratingDeviceOrientationNotifications),
+         nullptr});
 }
 @end
 
 @interface UIDevice (LC32GuestDeviceOrientation)
 - (UIDeviceOrientation)lc32_guestOrientation;
+- (void)lc32_guestBeginGeneratingDeviceOrientationNotifications;
 @end
 @implementation UIDevice (LC32GuestDeviceOrientation)
 - (UIDeviceOrientation)lc32_guestOrientation {
     return LC32GuestDeviceOrientation(self, @selector(orientation));
+}
+
+/*
+ * iPhone OS started a process with the device orientation unknown, so the
+ * first reading after -beginGeneratingDeviceOrientationNotifications arrived
+ * as a UIDeviceOrientationDidChangeNotification. Games took their landscape
+ * side from it. Gangstar Rio's glf input turns gameplay and cutscene touches
+ * only by the side such a notification gave it; current iOS already knows the
+ * orientation when the game starts and posts nothing until the device turns,
+ * so on the Retina iPad screen its cutscene Skip button never received a
+ * turned touch. Post that first notification once for pre-iOS-8 guests.
+ */
+- (void)lc32_guestBeginGeneratingDeviceOrientationNotifications {
+    const SEL original = @selector(beginGeneratingDeviceOrientationNotifications);
+    ((void (*)(id, SEL))LC32NativeHostMethod(self, original))(self, original);
+    if(LC32GetGuestExecutableSDKVersion() >= 0x80000) return;
+    static std::atomic<bool> posted{false};
+    if(posted.exchange(true)) return;
+    /* After the caller has also registered its observer (usually next). */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+            dispatch_get_main_queue(), ^{
+        fprintf(stderr, "LC32: first device orientation notification "
+            "posted for the guest\n");
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:UIDeviceOrientationDidChangeNotification
+            object:UIDevice.currentDevice];
+    });
 }
 @end
 

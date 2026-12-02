@@ -2647,6 +2647,41 @@ bool LC32WindowIsRootlessIPadCanvas(UIWindow *window) {
             CGAffineTransformIdentity);
 }
 
+/* LegacyRotation.mm: a rootless guest window on the classic iPad screen keeps
+ * the portrait bounds of an iPhone OS window in every orientation, and only
+ * UIKit's root-layer turn shows it in a landscape scene. UIKit turns a window
+ * that does not own its interface orientation only during an orientation
+ * transaction (the launch); once the app's client orientation has followed
+ * the device through portrait and back, it lays the layers out unturned for
+ * the landscape scene, and Gangstar Rio's portrait canvas showed sideways on
+ * one side of the screen. Such a window owns its orientation, as on iPhone OS. */
+extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window) {
+    if(!window || !window.guest_selfOrNull ||
+            LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            !LC32GuestUsesClassicIPadScreen()) return false;
+    UIViewController *root = LC32NativeWindowRootViewController(window);
+    if(root && ![root isKindOfClass:LC32LegacyWindowRootController.class])
+        return false;
+    CALayer *layer = LC32NativeViewLayer(window);
+    if(!layer || LC32ObjectUsesGuestClass(layer)) return false;
+    /* Only the window UIKit sized to the portrait scene (the one
+     * LC32FitClassicIPadSceneWindow scales). A 768x1024 canvas window
+     * (Asphalt 6 HD's nib window) is placed by LC32FitRootlessIPadWindow
+     * from UIKit's own layout and stays as it was. */
+    const CGSize size = layer.bounds.size;
+    const CGRect scene = LC32WindowSceneBounds(window);
+    const CGFloat sceneShort = MIN(scene.size.width, scene.size.height);
+    const CGFloat sceneLong = MAX(scene.size.width, scene.size.height);
+    constexpr CGFloat epsilon = 0.5;
+    return size.height > size.width &&
+        fabs(size.width - sceneShort) < epsilon &&
+        fabs(size.height - sceneLong) < epsilon &&
+        !(fabs(size.width - 768) < epsilon &&
+          fabs(size.height - 1024) < epsilon) &&
+        LC32TransformNearlyEquals(LC32NativeViewTransform(window),
+            CGAffineTransformIdentity);
+}
+
 /* A controller presented over such a window (Asphalt's intro movie, shown
  * from a controller whose view is embedded in the EAGLView) is laid out by
  * UIKit's legacy window-controller transition from the phone scene, so it

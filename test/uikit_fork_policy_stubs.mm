@@ -23,6 +23,9 @@ extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     if(rotate) rotate();
 }
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void) { return false; }
+extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *) {
+    return false;
+}
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void) {
     return 0;
 }

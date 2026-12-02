@@ -38,6 +38,7 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 struct LC32RotationBuildVersion { uint32_t platform, version; };
 extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
+extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
 extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     UIWindow *window, UIViewController *client, void (^rotate)(void));
@@ -1244,7 +1245,16 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
     // A fixed portrait phone canvas must keep its 320x480 window afterwards.
     LC32RefitPortraitPhoneCanvasWindowLater(self);
     if(!ControllerForWindow(self, true)) {
-        [self lc32_configureRootLayer:root sceneTransformLayer:scene transformLayer:transform];
+        // A rootless classic-iPad window owns its orientation (UIKit.mm).
+        UIWindow *previous = configuringLegacyWindow;
+        if(LC32UIKitClassicIPadWindowOwnsOrientation(self))
+            configuringLegacyWindow = self;
+        @try {
+            [self lc32_configureRootLayer:root sceneTransformLayer:scene
+                transformLayer:transform];
+        } @finally {
+            configuringLegacyWindow = previous;
+        }
         return;
     }
     // The pre-iOS-8 compositor rotates the client in portrait window space.

@@ -16,6 +16,7 @@
  */
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import "../LC32/bridge.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LC32NativeViewGeometry.h"
@@ -533,6 +534,14 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
             guest.size.width, guest.size.height));
         LC32UIKitFitModernCanvasWindow(self);
     } else {
+        // The classic iPad screen's guest centre back in the window's
+        // superview (GuestScreenMetrics.mm).
+        static const SEL classic =
+            sel_registerName("lc32_nativeWindowCenterForGuestCenter:");
+        if([self respondsToSelector:classic]) {
+            center = ((CGPoint (*)(id, SEL, CGPoint))objc_msgSend)(
+                self, classic, center);
+        }
         using Setter = void (*)(id, SEL, CGPoint);
         ((Setter)LC32NativeHostMethod(self, @selector(setCenter:)))(
             self, @selector(setCenter:), center);
@@ -560,6 +569,11 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
     CGRect frame;
     if(LC32UIKitModernCanvasWindowFrame(self, &frame)) {
         return CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    }
+    // The classic iPad screen's window centre (GuestScreenMetrics.mm).
+    static const SEL classic = sel_registerName("lc32_guestWindowCenter");
+    if([self respondsToSelector:classic]) {
+        return ((CGPoint (*)(id, SEL))objc_msgSend)(self, classic);
     }
     using Getter = CGPoint (*)(id, SEL);
     return ((Getter)LC32NativeHostMethod(self, @selector(center)))(
