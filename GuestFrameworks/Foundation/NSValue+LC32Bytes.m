@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <LC32FloatStructs.h>
+#include <LC32PODType.h>
 
 /*
  * Raw NSValue storage is ABI-dependent.  In particular, SEL is four bytes in
@@ -181,8 +182,40 @@ static const LC32ValueLayout LC32ValueLayouts[] = {
         .hostToGuest = LC32Guest4Floats,
     },
     {
+        .guestEncoding = "{CGVector=ff}",
+        .hostEncoding = "{CGVector=dd}",
+        .guestSize = 8,
+        .hostSize = 16,
+        .guestToHost = LC32Host2Floats,
+        .hostToGuest = LC32Guest2Floats,
+    },
+    {
+        .guestEncoding = "{CGAffineTransform=ffffff}",
+        .hostEncoding = "{CGAffineTransform=dddddd}",
+        .guestSize = 24,
+        .hostSize = 48,
+        .guestToHost = LC32Host6Floats,
+        .hostToGuest = LC32Guest6Floats,
+    },
+    {
+        .guestEncoding = "{UIOffset=ff}",
+        .hostEncoding = "{UIOffset=dd}",
+        .guestSize = 8,
+        .hostSize = 16,
+        .guestToHost = LC32Host2Floats,
+        .hostToGuest = LC32Guest2Floats,
+    },
+    {
         .guestEncoding = "{UIEdgeInsets=ffff}",
         .hostEncoding = "{UIEdgeInsets=dddd}",
+        .guestSize = 16,
+        .hostSize = 32,
+        .guestToHost = LC32Host4Floats,
+        .hostToGuest = LC32Guest4Floats,
+    },
+    {
+        .guestEncoding = "{NSEdgeInsets=ffff}",
+        .hostEncoding = "{NSEdgeInsets=dddd}",
         .guestSize = 16,
         .hostSize = 32,
         .guestToHost = LC32Host4Floats,
@@ -214,12 +247,37 @@ static const LC32ValueLayout LC32ValueLayouts[] = {
     },
 };
 
+static BOOL LC32StripQuotedFieldNames(const char *encoding,
+                                      char *buffer, size_t bufferSize) {
+    if(!encoding || !buffer || !bufferSize) return NO;
+    size_t out = 0;
+    for(const char *p = encoding; *p; ++p) {
+        if(*p == '"') {
+            ++p;
+            while(*p && *p != '"') ++p;
+            if(*p != '"') return NO;
+            continue;
+        }
+        if(out + 1 >= bufferSize) return NO;
+        buffer[out++] = *p;
+    }
+    buffer[out] = '\0';
+    return YES;
+}
+
 static const LC32ValueLayout *LC32ValueLayoutForEncoding(
         const char *unqualifiedType) {
     if(!unqualifiedType || !*unqualifiedType) return NULL;
+    char normalized[128];
+    const char *lookup = unqualifiedType;
+    if(unqualifiedType[0] == '{' && unqualifiedType[1] != '?' &&
+       LC32StripQuotedFieldNames(unqualifiedType, normalized,
+                                 sizeof(normalized))) {
+        lookup = normalized;
+    }
     for(size_t i = 0; i < sizeof(LC32ValueLayouts) /
             sizeof(LC32ValueLayouts[0]); i++) {
-        if(strcmp(unqualifiedType, LC32ValueLayouts[i].guestEncoding) == 0) {
+        if(strcmp(lookup, LC32ValueLayouts[i].guestEncoding) == 0) {
             return &LC32ValueLayouts[i];
         }
     }
@@ -233,13 +291,110 @@ static const LC32ValueLayout *LC32ValueLayoutForEncoding(
 static const LC32ValueLayout *LC32ValueLayoutForHostEncoding(
         const char *hostEncoding) {
     if(!hostEncoding || !*hostEncoding) return NULL;
+    char normalized[128];
+    const char *lookup = hostEncoding;
+    if(hostEncoding[0] == '{' && hostEncoding[1] != '?' &&
+       LC32StripQuotedFieldNames(hostEncoding, normalized,
+                                 sizeof(normalized))) {
+        lookup = normalized;
+    }
     for(size_t i = 0; i < sizeof(LC32ValueLayouts) /
             sizeof(LC32ValueLayouts[0]); i++) {
-        if(strcmp(hostEncoding, LC32ValueLayouts[i].hostEncoding) == 0) {
+        if(strcmp(lookup, LC32ValueLayouts[i].hostEncoding) == 0) {
             return &LC32ValueLayouts[i];
         }
     }
     return NULL;
+}
+
+/* Named framework structs whose field widths change between ARM32 and ARM64
+ * (CGFloat float->double, NSUInteger 32->64) must only go through explicit
+ * adapters in LC32ValueLayouts, never the raw POD fallback (even when nested).
+ * Anonymous structs (e.g. {?=ii}, {?=ff}) cannot distinguish typedefs in
+ * @encode; guest-created anonymous POD structs are stored for guest round-trip
+ * use (and are never guessed on host-created NSValues). */
+static BOOL LC32IsABIDivergentStructTag(const char *tag, size_t length) {
+    static const char *const kDivergentTags[] = {
+        "CGPoint",
+        "CGSize",
+        "CGRect",
+        "CGVector",
+        "CGAffineTransform",
+        "UIOffset",
+        "UIEdgeInsets",
+        "NSEdgeInsets",
+        "CATransform3D",
+        "_NSRange",
+        "NSRange",
+        "vImageChannelDescription",
+        "vImageTransferFunction",
+    };
+    for(size_t i = 0; i < sizeof(kDivergentTags) / sizeof(kDivergentTags[0]); ++i) {
+        if(strlen(kDivergentTags[i]) == length &&
+           strncmp(tag, kDivergentTags[i], length) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL LC32ContainsABIDivergentStructTag(const char *encoding) {
+    for(const char *p = encoding; *p; ++p) {
+        if(*p == '"') {
+            ++p;
+            while(*p && *p != '"') ++p;
+            if(!*p) return YES;
+            continue;
+        }
+        if(*p == '{') {
+            const char *tagStart = p + 1;
+            const char *tagEnd = tagStart;
+            while(*tagEnd && *tagEnd != '=' && *tagEnd != '}') ++tagEnd;
+            if(LC32IsABIDivergentStructTag(tagStart,
+                                           (size_t)(tagEnd - tagStart))) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+/* Generic numeric POD structs not in LC32ValueLayouts (e.g. app/SDK structs
+ * such as AdColony's {?=ii}).  ARM32 aligns 64-bit scalars to 4 bytes while
+ * ARM64 aligns them to 8 bytes, so repack fields using LC32PODStructType on
+ * both ABIs and reject structs exceeding the indirect bridge limit. */
+static BOOL LC32ParsePODValueStruct(const char *unqualifiedType,
+                                    LC32PODType *guestPod,
+                                    LC32PODType *hostPod) {
+    if(!unqualifiedType || *unqualifiedType != '{') return NO;
+    if(LC32ContainsABIDivergentStructTag(unqualifiedType)) return NO;
+    LC32PODType guestLayout, hostLayout;
+    if(!LC32PODStructType(unqualifiedType, 0, &guestLayout) ||
+       !LC32PODStructType(unqualifiedType, 1, &hostLayout)) {
+        return NO;
+    }
+    if(!guestLayout.size || !hostLayout.size ||
+       guestLayout.count != hostLayout.count ||
+       hostLayout.size > LC32_HOST_SIZED_INDIRECT_MAX_SIZE) {
+        return NO;
+    }
+    if(guestPod) *guestPod = guestLayout;
+    if(hostPod) *hostPod = hostLayout;
+    return YES;
+}
+
+static void LC32CopyPODFields(const LC32PODType *sourceLayout,
+                              const void *source,
+                              const LC32PODType *destinationLayout,
+                              void *destination) {
+    memset(destination, 0, destinationLayout->size);
+    for(unsigned i = 0; i < sourceLayout->count; ++i) {
+        const unsigned fieldSize =
+            LC32PODScalarSize(sourceLayout->fields[i].kind);
+        memcpy((char *)destination + destinationLayout->fields[i].offset,
+               (const char *)source + sourceLayout->fields[i].offset,
+               fieldSize);
+    }
 }
 
 /* Native Darwin keeps these scalar widths identical to ARM32 except for
@@ -480,17 +635,27 @@ static id LC32InstallGuestValueStorage(id value, const void *bytes,
     } else {
         const LC32ValueLayout *layout =
             LC32ValueLayoutForEncoding(unqualifiedType);
-        if(!layout) {
+        LC32PODType guestPod, hostPod;
+        if(layout) {
+            hostValueStorage = malloc(layout->hostSize);
+            if(!hostValueStorage) return nil;
+            layout->guestToHost(bytes, hostValueStorage);
+            guestValueSize = layout->guestSize;
+            hostValueSize = layout->hostSize;
+            hostEncoding = layout->hostEncoding;
+        } else if(LC32ParsePODValueStruct(unqualifiedType,
+                                          &guestPod, &hostPod)) {
+            hostValueStorage = calloc(1, hostPod.size);
+            if(!hostValueStorage) return nil;
+            LC32CopyPODFields(&guestPod, bytes, &hostPod, hostValueStorage);
+            guestValueSize = guestPod.size;
+            hostValueSize = hostPod.size;
+            hostEncoding = unqualifiedType;
+        } else {
             LC32RejectUnsupportedValueType(
                 "valueWithBytes:objCType:", type);
             return nil;
         }
-        hostValueStorage = malloc(layout->hostSize);
-        if(!hostValueStorage) return nil;
-        layout->guestToHost(bytes, hostValueStorage);
-        guestValueSize = layout->guestSize;
-        hostValueSize = layout->hostSize;
-        hostEncoding = layout->hostEncoding;
     }
 
     static uint64_t hostCommand __attribute__((aligned(8)));
@@ -589,7 +754,8 @@ static id LC32InstallGuestValueStorage(id value, const void *bytes,
         return;
     }
     const uint32_t hostSize = storage->_hostCapacity;
-    if(!hostSize || hostSize > LC32_HOST_SIZED_INDIRECT_MAX_SIZE) {
+    if(!hostSize || hostSize > LC32_HOST_SIZED_INDIRECT_MAX_SIZE ||
+       (layout && hostSize != layout->hostSize)) {
         [storage release];
         LC32RejectUnsupportedValueType("getValue:", type);
         return;

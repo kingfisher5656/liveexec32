@@ -162,6 +162,147 @@ static int CheckNonretainedObjectValues(void) {
     return failed;
 }
 
+@interface NSValue (LC32TestAffine)
+- (CGAffineTransform)CGAffineTransformValue;
+@end
+
+static int CheckPODStructValues(void) {
+    int failed = 0;
+
+    // 1. ABI-identical anonymous struct {?=ii} (AdColony rate limiter).
+    typedef struct { int32_t count; int32_t interval; } RatePair;
+    _Static_assert(sizeof(RatePair) == 8, "unexpected ARM32 RatePair size");
+    const RatePair expectedRate = { 42, -7 };
+    NSValue *rateValue = [NSValue valueWithBytes:&expectedRate
+                                        objCType:@encode(RatePair)];
+    failed += Check("nsvalue-pod-pair-create", rateValue != nil);
+    if(rateValue) {
+        struct {
+            uint32_t before;
+            RatePair rate;
+            uint32_t after;
+        } outRate = { UINT32_C(0x11223344), {0, 0}, UINT32_C(0x55667788) };
+        [rateValue getValue:&outRate.rate];
+        failed += Check("nsvalue-pod-pair-round-trip",
+            outRate.rate.count == expectedRate.count &&
+            outRate.rate.interval == expectedRate.interval);
+        failed += Check("nsvalue-pod-pair-write-width",
+            outRate.before == UINT32_C(0x11223344) &&
+            outRate.after == UINT32_C(0x55667788));
+        failed += Check("nsvalue-pod-pair-type",
+            !strcmp(rateValue.objCType, @encode(RatePair)));
+
+        RatePair hostOut = {0, 0};
+        LC32HostSizedIndirectDescriptor desc;
+        LC32InitializeHostSizedIndirectDescriptor(&desc, &hostOut, sizeof(hostOut));
+        LC32InvokeHostSelector(rateValue.host_self,
+            LC32GetHostSelector(@selector(getValue:)),
+            LC32HostSizedIndirectArgument(&desc), (uint64_t)0);
+        failed += Check("nsvalue-pod-pair-host-layout",
+            hostOut.count == expectedRate.count &&
+            hostOut.interval == expectedRate.interval);
+    }
+
+    // 2. Alignment-divergent POD struct {?=iq}: 12 bytes on ARM32, 16 on ARM64.
+    typedef struct { int32_t tag; int64_t stamp; } PaddedStamp;
+    _Static_assert(sizeof(PaddedStamp) == 12, "unexpected ARM32 PaddedStamp size");
+    const PaddedStamp expectedStamp = { 0x13572468, INT64_C(0x1122334455667788) };
+    NSValue *stampValue = [NSValue valueWithBytes:&expectedStamp
+                                         objCType:@encode(PaddedStamp)];
+    failed += Check("nsvalue-pod-padded-create", stampValue != nil);
+    if(stampValue) {
+        struct {
+            uint32_t before;
+            PaddedStamp stamp;
+            uint32_t after;
+        } outStamp = { UINT32_C(0xaaaaaaaa), {0, 0}, UINT32_C(0xbbbbbbbb) };
+        [stampValue getValue:&outStamp.stamp];
+        failed += Check("nsvalue-pod-padded-guest-round-trip",
+            outStamp.stamp.tag == expectedStamp.tag &&
+            outStamp.stamp.stamp == expectedStamp.stamp);
+        failed += Check("nsvalue-pod-padded-guest-write-width",
+            outStamp.before == UINT32_C(0xaaaaaaaa) &&
+            outStamp.after == UINT32_C(0xbbbbbbbb));
+
+        struct {
+            int32_t tag;
+            uint32_t pad;
+            int64_t stamp;
+        } hostStamp = { 0, UINT32_C(0xdeadbeef), 0 };
+        _Static_assert(sizeof(hostStamp) == 16, "unexpected ARM64 PaddedStamp size");
+        LC32HostSizedIndirectDescriptor desc;
+        LC32InitializeHostSizedIndirectDescriptor(&desc, &hostStamp, sizeof(hostStamp));
+        LC32InvokeHostSelector(stampValue.host_self,
+            LC32GetHostSelector(@selector(getValue:)),
+            LC32HostSizedIndirectArgument(&desc), (uint64_t)0);
+        failed += Check("nsvalue-pod-padded-host-layout",
+            hostStamp.tag == expectedStamp.tag &&
+            hostStamp.pad == 0 &&
+            hostStamp.stamp == expectedStamp.stamp);
+
+        // Container + copy round-trip preserves guest storage and equality.
+        NSDictionary *dict = [NSDictionary dictionaryWithObject:stampValue forKey:rateValue];
+        NSValue *fetched = [dict objectForKey:rateValue];
+        NSValue *copied = [fetched copy];
+        memset(&outStamp.stamp, 0, sizeof(outStamp.stamp));
+        [copied getValue:&outStamp.stamp];
+        failed += Check("nsvalue-pod-padded-container-copy",
+            fetched == stampValue &&
+            [copied isEqualToValue:stampValue] &&
+            outStamp.stamp.tag == expectedStamp.tag &&
+            outStamp.stamp.stamp == expectedStamp.stamp &&
+            outStamp.before == UINT32_C(0xaaaaaaaa) &&
+            outStamp.after == UINT32_C(0xbbbbbbbb));
+        [copied release];
+    }
+
+    // 3. CGAffineTransform must still widen to host double[6], not raw POD.
+    const CGAffineTransform expectedAffine = { 1.5f, -2.25f, 3.75f, -4.5f, 5.125f, -6.875f };
+    NSValue *affineValue = [NSValue valueWithBytes:&expectedAffine
+                                          objCType:@encode(CGAffineTransform)];
+    failed += Check("nsvalue-affine-create", affineValue != nil);
+    if(affineValue) {
+        double hostAffine[6] = {0};
+        LC32HostSizedIndirectDescriptor desc;
+        LC32InitializeHostSizedIndirectDescriptor(&desc, hostAffine, sizeof(hostAffine));
+        LC32InvokeHostSelector(affineValue.host_self,
+            LC32GetHostSelector(@selector(getValue:)),
+            LC32HostSizedIndirectArgument(&desc), (uint64_t)0);
+        failed += Check("nsvalue-affine-host-widened",
+            hostAffine[0] == 1.5 && hostAffine[1] == -2.25 &&
+            hostAffine[2] == 3.75 && hostAffine[3] == -4.5 &&
+            hostAffine[4] == 5.125 && hostAffine[5] == -6.875);
+        CGAffineTransform outAffine = [affineValue CGAffineTransformValue];
+        failed += Check("nsvalue-affine-accessor",
+            !memcmp(&outAffine, &expectedAffine, sizeof(expectedAffine)));
+
+        // Native-created quoted CGAffineTransform must narrow via named-struct lookup.
+        const uint64_t quotedType = LC32GuestToHostCString(
+            "{CGAffineTransform=\"a\"d\"b\"d\"c\"d\"d\"d\"tx\"d\"ty\"d}", 0);
+        NSValue *nativeQuotedAffine = LC32InvokeHostObjectSelector(
+            [(id)[NSValue class] host_self],
+            LC32GetHostSelector(@selector(valueWithBytes:objCType:)),
+            LC32HostSizedIndirectArgument(&desc), quotedType, (uint64_t)0);
+        LC32GuestToHostCStringFree(quotedType);
+        failed += Check("nsvalue-affine-quoted-native-create", nativeQuotedAffine != nil);
+        if(nativeQuotedAffine) {
+            struct {
+                uint32_t before;
+                CGAffineTransform transform;
+                uint32_t after;
+            } quotedOut = { UINT32_C(0x12345678), {0}, UINT32_C(0x87654321) };
+            failed += Check("nsvalue-affine-quoted-native-type",
+                !strcmp(nativeQuotedAffine.objCType, @encode(CGAffineTransform)));
+            [nativeQuotedAffine getValue:&quotedOut.transform];
+            failed += Check("nsvalue-affine-quoted-native-narrow",
+                !memcmp(&quotedOut.transform, &expectedAffine, sizeof(expectedAffine)) &&
+                quotedOut.before == UINT32_C(0x12345678) &&
+                quotedOut.after == UINT32_C(0x87654321));
+        }
+    }
+    return failed;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -227,9 +368,10 @@ int main(void) {
     const int nonretainedFailures = CheckNonretainedObjectValues();
     const int mediaFailures = CheckMediaTimeValue(&range.start, sizeof(range.start), @encode(CMTime)) +
         CheckMediaTimeValue(&range, sizeof(range), @encode(CMTimeRange));
+    const int podFailures = CheckPODStructValues();
     [pool drain];
     return !(selectorPassed && canaryPassed && typePassed &&
              pointerPassed && pointerBytesPassed &&
              pointerCanaryPassed && pointerTypePassed && !transformFailures &&
-             !mediaFailures && !nonretainedFailures);
+             !mediaFailures && !nonretainedFailures && !podFailures);
 }
