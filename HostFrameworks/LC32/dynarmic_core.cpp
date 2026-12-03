@@ -1172,11 +1172,10 @@ kern_return_t Dynarmic_vm_remap(u32 *address, u32 size, u32 mask,
     // Unaligned extraction and shared executable aliases need separate support.
     // copy=TRUE is implemented below as a private snapshot.
     // Like XNU without VM_FLAGS_RETURN_DATA_ADDR, an unaligned source is
-    // truncated to its page and the returned address stays page-aligned
-    // (objc passes its Thumb trampoline pointer, which has bit 0 set).
-    if(u64(size) > UINT32_MAX - (source & DYN_PAGE_MASK))
-        return KERN_INVALID_ARGUMENT;
-    size += source & DYN_PAGE_MASK;
+    // truncated to its page, size is rounded up independently (without adding
+    // the sub-page source offset), and the returned address stays page-aligned
+    // (objc passes its Thumb trampoline pointer, which has bit 0 set, with
+    // size == 0x4000 into a 0x4000 fixed hole).
     source &= ~u32(DYN_PAGE_MASK);
     const u64 alignment = u64(mask) | DYN_PAGE_MASK;
     const bool anywhere = (flags & VM_FLAGS_ANYWHERE) != 0;

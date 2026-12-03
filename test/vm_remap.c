@@ -139,6 +139,53 @@ static void protection_and_holes(void) {
         VM_INHERIT_COPY) == KERN_SUCCESS && !(target & (vm_page_size - 1)) &&
         *(uint8_t *)(uintptr_t)target == 0x93, "unaligned-source-truncated");
     vm_deallocate(mach_task_self(), target, vm_page_size);
+    /* Without VM_FLAGS_RETURN_DATA_ADDR, an unaligned source must not inflate
+     * a page-multiple size by an extra page (mirrors libobjc's Thumb
+     * trampoline vm_remap into a fixed hole bounded by an adjacent mapping). */
+    vm_address_t bounded = 0;
+    if(vm_allocate(mach_task_self(), &bounded, vm_page_size * 3, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
+        *(uint8_t *)(uintptr_t)bounded = 0x41;
+        *(uint8_t *)(uintptr_t)(bounded + vm_page_size * 2) = 0x52;
+        CHECK(vm_deallocate(mach_task_self(), bounded + vm_page_size, vm_page_size) == KERN_SUCCESS,
+            "unaligned-bounded-hole");
+        target = bounded + vm_page_size;
+        CHECK(vm_remap(mach_task_self(), &target, vm_page_size, 0,
+            VM_FLAGS_FIXED, mach_task_self(), source + 1, TRUE, &current, &maximum,
+            VM_INHERIT_NONE) == KERN_SUCCESS && target == bounded + vm_page_size &&
+            current == VM_PROT_READ && *(uint8_t *)(uintptr_t)target == 0x93 &&
+            *(uint8_t *)(uintptr_t)(bounded + vm_page_size * 2) == 0x52,
+            "unaligned-source-copy-exact-pages");
+        vm_deallocate(mach_task_self(), target, vm_page_size);
+        target = bounded + vm_page_size;
+        CHECK(vm_remap(mach_task_self(), &target, vm_page_size, 0,
+            VM_FLAGS_FIXED, mach_task_self(), source + vm_page_size - 1, FALSE, &current, &maximum,
+            VM_INHERIT_COPY) == KERN_SUCCESS && target == bounded + vm_page_size &&
+            current == VM_PROT_READ && *(uint8_t *)(uintptr_t)target == 0x93 &&
+            *(uint8_t *)(uintptr_t)(bounded + vm_page_size * 2) == 0x52,
+            "unaligned-source-alias-exact-pages");
+        vm_deallocate(mach_task_self(), target, vm_page_size);
+        /* Also test a 2-page mapped source (like libobjc __TEXT where the
+         * page after __a1a2_tramphead is mapped) so any extra-page inflation
+         * hits destination KERN_NO_SPACE rather than source KERN_INVALID_ADDRESS. */
+        vm_address_t wideSource = 0;
+        if(vm_allocate(mach_task_self(), &wideSource, vm_page_size * 2, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
+            *(uint8_t *)(uintptr_t)wideSource = 0x64;
+            *(uint8_t *)(uintptr_t)(wideSource + vm_page_size) = 0x75;
+            target = bounded + vm_page_size;
+            CHECK(vm_remap(mach_task_self(), &target, vm_page_size, 0,
+                VM_FLAGS_FIXED, mach_task_self(), wideSource + 1, TRUE, &current, &maximum,
+                VM_INHERIT_NONE) == KERN_SUCCESS && target == bounded + vm_page_size &&
+                *(uint8_t *)(uintptr_t)target == 0x64 &&
+                *(uint8_t *)(uintptr_t)(bounded + vm_page_size * 2) == 0x52,
+                "unaligned-wide-source-bounded-target");
+            vm_deallocate(mach_task_self(), wideSource, vm_page_size * 2);
+        } else {
+            CHECK(0, "unaligned-wide-source-allocate");
+        }
+        vm_deallocate(mach_task_self(), bounded, vm_page_size * 3);
+    } else {
+        CHECK(0, "unaligned-bounded-allocate");
+    }
 #endif
     vm_deallocate(mach_task_self(), source, vm_page_size);
 }
