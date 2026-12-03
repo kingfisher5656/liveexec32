@@ -370,16 +370,139 @@ struct PooledNativeGuestJit {
 static std::mutex pooledNativeGuestJitMutex;
 static PooledNativeGuestJit pooledNativeGuestJits[MaxNativeGuestProcessors];
 static constexpr size_t PrewarmedNativeGuestJits = 12;
+static constexpr size_t DedicatedWorkqueueJits =
+    MaxNativeGuestWorkqueueWorkers + 1;  // 4 ordinary + event manager
+static constexpr size_t FirstDedicatedWorkqueueId =
+    MaxNativeGuestProcessors - DedicatedWorkqueueJits;
+static_assert(FirstDedicatedWorkqueueId > PrewarmedNativeGuestJits,
+    "dedicated workqueue IDs must not overlap prewarmed pthread IDs");
+static std::atomic<size_t> dedicatedWorkqueueJitsReady{0};
+
+static std::mutex jit26TracedMonitorMutex;
+static pthread_t jit26TracedMonitorThread = {};
+static bool jit26TracedMonitorStarted = false;
+
+static double NativeJitElapsedSeconds() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+static bool NativeGuestJitUsesDualMapping() {
+    const char *dual = getenv("DYNARMIC_DUAL_MAPPED");
+    return dual != nullptr
+        ? dual[0] != '\0' && strcmp(dual, "0") != 0
+        : oaknut::detail::RequiresDualMapping();
+}
+
+static bool NativeGuestJitsNeedDebuggerPrepare() {
+    // Only dual-mapped code blocks on iOS 26+ TXM execute JIT26PrepareRegion.
+    return NativeGuestThreadsEnabled() &&
+        NativeGuestJitUsesDualMapping() &&
+        oaknut::detail::UsesJIT26PrepareRegion();
+}
+
+static bool NativeGuestWorkqueuePartitionOverride() {
+    const char *value = getenv("LC32_JIT_WQ_PARTITION");
+    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+static bool NativeGuestWorkqueuePartitionEnabled() {
+    return NativeGuestThreadsEnabled() &&
+        (NativeGuestJitsNeedDebuggerPrepare() ||
+         NativeGuestWorkqueuePartitionOverride());
+}
+
+static int HostProcessTraced() {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info = {};
+    size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 ||
+            size < sizeof(info)) {
+        return -1;
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0 ? 1 : 0;
+}
+
+static double HostProcessFootprintMB() {
+    task_vm_info_data_t vm = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+            reinterpret_cast<task_info_t>(&vm), &count) != KERN_SUCCESS) {
+        return -1.0;
+    }
+    return static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0);
+}
+
+static void *RunJit26TracedMonitor(void *) {
+    int lastTraced = HostProcessTraced();
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(nativeLifecycleMutex);
+            nativeLifecycleCondition.wait_for(
+                lock, std::chrono::seconds(5), [] {
+                    return nativeLifecycleState != NativeLifecycleState::Running ||
+                        nativeShutdownRequested.load(std::memory_order_acquire);
+                });
+            if (nativeLifecycleState != NativeLifecycleState::Running ||
+                    nativeShutdownRequested.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+        const int traced = HostProcessTraced();
+        if (traced != lastTraced) {
+            fprintf(stderr,
+                "LC32: host traced changed %d -> %d footprint=%.0f MB t=%.1fs\n",
+                lastTraced, traced, HostProcessFootprintMB(),
+                NativeJitElapsedSeconds());
+            lastTraced = traced;
+        }
+    }
+    return nullptr;
+}
+
+void StartJit26TracedMonitorIfNeeded() {
+    if (!NativeGuestJitsNeedDebuggerPrepare()) {
+        return;
+    }
+    (void)NativeJitElapsedSeconds();
+    std::lock_guard<std::mutex> lock(jit26TracedMonitorMutex);
+    if (jit26TracedMonitorStarted) {
+        return;
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, RunJit26TracedMonitor, nullptr) == 0) {
+        jit26TracedMonitorThread = thread;
+        jit26TracedMonitorStarted = true;
+    }
+}
+
+void StopJit26TracedMonitor() {
+    pthread_t thread = {};
+    bool started = false;
+    {
+        std::lock_guard<std::mutex> lock(jit26TracedMonitorMutex);
+        started = jit26TracedMonitorStarted;
+        thread = jit26TracedMonitorThread;
+        jit26TracedMonitorStarted = false;
+    }
+    if (started) {
+        (void)pthread_join(thread, nullptr);
+    }
+}
 
 static bool BuildNativeGuestJitParts(
-        size_t processorId, PooledNativeGuestJit &parts);
+        size_t processorId, size_t codeCacheSize,
+        PooledNativeGuestJit &parts, bool isPrewarm);
 
 // A separate cache is required for every JIT. Keep the per-pthread footprint
 // well below Dynarmic's 128 MiB default. 16 MiB thrashed on Modern Combat 4's
 // game thread: the hot code did not fit, so the cache filled and was cleared
 // every few seconds of play on device, each clear a visible hitch while
 // everything was recompiled. 32 MiB held it with no clears during play.
-// Untouched cache pages cost no memory. LC32_JIT_CACHE_MB (4-128; e.g. from
+// Prepared regions on TXM devices are resident (iOS 26/27 StikDebug and
+// iOS 17-18 TXM touch every page when preparing a region), so each worker JIT
+// costs its full cache size in footprint. LC32_JIT_CACHE_MB (4-128; e.g. from
 // LiveExec32.env) overrides it.
 static size_t NativeGuestJitCacheSize() {
     size_t size = 32 * 1024 * 1024;
@@ -389,6 +512,10 @@ static size_t NativeGuestJitCacheSize() {
             size = static_cast<size_t>(value) * 1024 * 1024;
     }
     return size;
+}
+
+static size_t DedicatedWorkqueueJitCacheSize() {
+    return std::min(NativeGuestJitCacheSize(), size_t{16} << 20);
 }
 
 /*
@@ -404,14 +531,13 @@ static size_t NativeGuestJitCacheSize() {
 void ReserveNativeGuestJitAddressSpace() {
     static std::once_flag once;
     std::call_once(once, [] {
+        (void)NativeJitElapsedSeconds();
         // Only worker JITs take slots, and only dual-mapped code blocks use
         // them (oaknut::ConfigurableCodeBlock makes the same choice).
-        const char *dual = getenv("DYNARMIC_DUAL_MAPPED");
-        const bool dualMapped = dual != nullptr
-            ? dual[0] != '\0' && strcmp(dual, "0") != 0
-            : oaknut::detail::RequiresDualMapping();
-        if (!NativeGuestThreadsEnabled() || !dualMapped) return;
-        long slots = oaknut::detail::UsesJIT26PrepareRegion() ? 32 : 0;
+        if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
+            return;
+        }
+        long slots = oaknut::detail::UsesJIT26PrepareRegion() ? 40 : 0;
         if (const char *value = getenv("LC32_JIT_LOW_SLOTS")) {
             slots = std::clamp<long>(strtol(value, nullptr, 10), 0,
                 static_cast<long>(MaxNativeGuestProcessors));
@@ -425,6 +551,27 @@ void ReserveNativeGuestJitAddressSpace() {
             "(%zu MiB each) below 64 GiB\n",
             reserved, slots, size >> 20);
     });
+}
+
+static size_t DedicatedWorkqueuePrewarmTarget() {
+    size_t count = DedicatedWorkqueueJits;
+    if (const char *value = getenv("LC32_JIT_WQ_PREWARM")) {
+        const long parsed = strtol(value, nullptr, 10);
+        count = static_cast<size_t>(std::clamp<long>(
+            parsed, 0, static_cast<long>(DedicatedWorkqueueJits)));
+    }
+    return count;
+}
+
+size_t NativeGuestWorkqueueOrdinaryLimit() {
+    const size_t ready =
+        dedicatedWorkqueueJitsReady.load(std::memory_order_acquire);
+    if (ready >= 2 && ready < DedicatedWorkqueueJits) {
+        // Reserve the last ready dedicated slot exclusively for the singleton
+        // event manager so blocked ordinary workers cannot starve timers.
+        return std::min(MaxNativeGuestWorkqueueWorkers, ready - 1);
+    }
+    return MaxNativeGuestWorkqueueWorkers;
 }
 
 static bool TakePooledNativeGuestJit(
@@ -448,27 +595,108 @@ static bool PoolNativeGuestJit(
     return true;
 }
 
-static void PrewarmNativeGuestJits(size_t firstProcessorId) {
+static void PrewarmNativeGuestJits() {
     static std::once_flag once;
-    std::call_once(once, [firstProcessorId] {
-        for (size_t id = 1;
-                id <= PrewarmedNativeGuestJits &&
-                    id < MaxNativeGuestProcessors;
-                ++id) {
-            if (id == firstProcessorId) continue;
-            PooledNativeGuestJit parts;
-            if (!BuildNativeGuestJitParts(id, parts)) break;
-            if (!PoolNativeGuestJit(id, parts)) {
-                delete parts.cpsr;
-                delete parts.jit;
-                DestroyDynarmicCallbacks32(parts.callbacks);
+    std::call_once(once, [] {
+        const bool needPthreadPrewarm = NativeGuestJitsNeedDebuggerPrepare();
+        const bool needWorkqueuePrewarm = NativeGuestWorkqueuePartitionEnabled();
+        if (!needPthreadPrewarm && !needWorkqueuePrewarm) {
+            return;
+        }
+
+        const size_t workqueueTarget =
+            needWorkqueuePrewarm ? DedicatedWorkqueuePrewarmTarget() : 0;
+        const size_t pthreadTarget =
+            needPthreadPrewarm ? PrewarmedNativeGuestJits : 0;
+        const size_t plannedRegions = workqueueTarget + pthreadTarget;
+        if (plannedRegions > 0) {
+            fprintf(stderr,
+                "LC32: prewarming %zu JIT26 regions, traced=%d\n",
+                plannedRegions, HostProcessTraced());
+        }
+
+        size_t pthreadBuilt = 0;
+        size_t workqueueBuilt = 0;
+        const size_t pthreadCacheSize = NativeGuestJitCacheSize();
+        const size_t workqueueCacheSize = DedicatedWorkqueueJitCacheSize();
+
+        // Prewarm the small dedicated workqueue set first so tight memory
+        // never starves the 5 workqueue slots behind the larger pthread set.
+        if (needWorkqueuePrewarm) {
+            for (size_t i = 0; i < workqueueTarget; ++i) {
+                const size_t id = FirstDedicatedWorkqueueId + i;
+                PooledNativeGuestJit parts;
+                if (!BuildNativeGuestJitParts(
+                        id, workqueueCacheSize, parts, /*isPrewarm=*/true)) {
+                    break;
+                }
+                if (!PoolNativeGuestJit(id, parts)) {
+                    delete parts.cpsr;
+                    delete parts.jit;
+                    DestroyDynarmicCallbacks32(parts.callbacks);
+                    continue;
+                }
+                ++workqueueBuilt;
             }
+            dedicatedWorkqueueJitsReady.store(
+                workqueueBuilt, std::memory_order_release);
+        }
+
+        if (needPthreadPrewarm) {
+            for (size_t id = 1;
+                    id <= pthreadTarget &&
+                        id < FirstDedicatedWorkqueueId;
+                    ++id) {
+                PooledNativeGuestJit parts;
+                if (!BuildNativeGuestJitParts(
+                        id, pthreadCacheSize, parts, /*isPrewarm=*/true)) {
+                    break;
+                }
+                if (!PoolNativeGuestJit(id, parts)) {
+                    delete parts.cpsr;
+                    delete parts.jit;
+                    DestroyDynarmicCallbacks32(parts.callbacks);
+                    continue;
+                }
+                ++pthreadBuilt;
+            }
+        }
+
+        fprintf(stderr,
+            "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
+            pthreadBuilt, workqueueBuilt,
+            (pthreadBuilt * pthreadCacheSize +
+             workqueueBuilt * workqueueCacheSize) >> 20);
+        if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
+            fprintf(stderr,
+                "LC32: warning: only %zu dedicated workqueue JIT(s) prewarmed; "
+                "falling back to on-demand workqueue JIT creation\n",
+                workqueueBuilt);
+        } else if (needWorkqueuePrewarm &&
+                workqueueBuilt < DedicatedWorkqueueJits) {
+            fprintf(stderr,
+                "LC32: warning: only %zu of %zu dedicated workqueue JITs prewarmed "
+                "(%zu ordinary + 1 event manager)\n",
+                workqueueBuilt, DedicatedWorkqueueJits, workqueueBuilt - 1);
         }
     });
 }
 
+void PrewarmNativeGuestJitsIfNeeded() {
+    if (NativeGuestWorkqueuePartitionEnabled()) {
+        PrewarmNativeGuestJits();
+    }
+}
+
 static bool BuildNativeGuestJitParts(
-        size_t processorId, PooledNativeGuestJit &parts) {
+        size_t processorId, size_t codeCacheSize,
+        PooledNativeGuestJit &parts, bool isPrewarm) {
+    if (!isPrewarm && NativeGuestJitsNeedDebuggerPrepare()) {
+        fprintf(stderr,
+            "LC32: fresh worker JIT id=%zu size=%zu MiB traced=%d t=%.1fs\n",
+            processorId, codeCacheSize >> 20, HostProcessTraced(),
+            NativeJitElapsedSeconds());
+    }
     parts.callbacks =
         CreateDynarmicCallbacks32(sharedHandle.memory);
 
@@ -484,7 +712,7 @@ static bool BuildNativeGuestJitParts(
     config.define_unpredictable_behaviour = true;
     LC32ApplyFastFP(config);
     LC32ApplyJitOptimizations(config);
-    config.code_cache_size = NativeGuestJitCacheSize();
+    config.code_cache_size = codeCacheSize;
 
     DynarmicCallbacks32SetPageTable(
         parts.callbacks,
@@ -529,20 +757,25 @@ static bool BuildNativeGuestJitParts(
 }
 
 static NativeGuestJit *CreateNativeGuestJit(
-        const context32 &initial, size_t processorId) {
+        const context32 &initial, size_t processorId,
+        size_t codeCacheSize, bool allowFreshBuild) {
+    PrewarmNativeGuestJits();
+
     auto *runtime = new NativeGuestJit();
     runtime->processorId = processorId;
     PooledNativeGuestJit parts;
     if (TakePooledNativeGuestJit(processorId, parts)) {
         parts.jit->Reset();
-    } else if (!BuildNativeGuestJitParts(processorId, parts)) {
+        parts.jit->ClearCache();
+    } else if (!allowFreshBuild ||
+            !BuildNativeGuestJitParts(
+                processorId, codeCacheSize, parts, /*isPrewarm=*/false)) {
         delete runtime;
         return nullptr;
     }
     runtime->jit = parts.jit;
     runtime->cpsr = parts.cpsr;
     runtime->callbacks = parts.callbacks;
-    PrewarmNativeGuestJits(processorId);
 
     DynarmicCallbacks32BindJit(
         runtime->callbacks, runtime->jit,
@@ -553,7 +786,9 @@ static NativeGuestJit *CreateNativeGuestJit(
     // Fresh threads arrive with a zeroed context.
     runtime->jit->SetFpscr(initial.fpscr != 0
         ? initial.fpscr : LC32GuestInitialFpscr());
-    DynarmicCallbacks32CP15(runtime->callbacks)->uro = initial.uro;
+    auto cp15 = DynarmicCallbacks32CP15(runtime->callbacks);
+    cp15->uro = initial.uro;
+    cp15->uprw = 0;
     runtime->jit->ClearExclusiveState();
     RegisterGuestVmEpochParticipant(
         &runtime->vmEpochParticipant);
@@ -591,10 +826,14 @@ void DestroyNativeGuestJit(
         &runtime->vmEpochParticipant);
     // Pool before the id is released, so its next owner finds this JIT.
     // bsdthread_terminate leaves a level-triggered Exit halt set after Run()
-    // returned; clear every halt or the next thread stops immediately.
+    // returned; clear non-invalidation halts so the next thread does not stop
+    // immediately while preserving any CacheInvalidation queued before removal.
     if (runtime->jit != nullptr) {
         runtime->jit->ClearExclusiveState();
-        runtime->jit->ClearHalt(static_cast<Dynarmic::HaltReason>(~u32{0}));
+        constexpr u32 nonInvalidationHalts =
+            ~static_cast<u32>(Dynarmic::HaltReason::CacheInvalidation);
+        runtime->jit->ClearHalt(
+            static_cast<Dynarmic::HaltReason>(nonInvalidationHalts));
     }
     if (runtime->jit == nullptr || !PoolNativeGuestJit(runtime->processorId,
             PooledNativeGuestJit{runtime->jit, runtime->cpsr,
@@ -687,6 +926,8 @@ static void *RunNativeGuestThread(void *opaque) {
 
     u32 retirementFreeAddress = 0;
     u32 retirementFreeSize = 0;
+    const bool isWorkqueueWorker = runtime->workqueue;
+    bool pumpAfterExit = false;
     {
         /*
          * Unlike NSThread and libdispatch workers, a raw host pthread has no
@@ -822,16 +1063,11 @@ static void *RunNativeGuestThread(void *opaque) {
          * deferred-release queue instead.
         */
         threadHandle = {};
-        if (runtime->workqueue &&
-                !nativeShutdownRequested.load(
-                    std::memory_order_acquire) &&
-                !guestProcessExitRequested.load(
-                    std::memory_order_acquire)) {
-            /* The registry no longer counts this worker. Fill the newly
-             * available bounded slot before publishing runtime->exited; a
-             * pump must never reap and pthread_join its own host thread. */
-            (void)PumpGuestWorkqueue();
-        }
+        pumpAfterExit = isWorkqueueWorker &&
+            !nativeShutdownRequested.load(
+                std::memory_order_acquire) &&
+            !guestProcessExitRequested.load(
+                std::memory_order_acquire);
     }
 
     /*
@@ -895,7 +1131,28 @@ static void *RunNativeGuestThread(void *opaque) {
             runtime->joinSemaphore = MACH_PORT_NULL;
             runtime->hostThreadCreated = false;
             DestroyNativeGuestJit(runtime);
+            const bool shouldPump = pumpAfterExit &&
+                !nativeShutdownRequested.load(
+                    std::memory_order_acquire) &&
+                !guestProcessExitRequested.load(
+                    std::memory_order_acquire);
+            if (shouldPump) {
+                ++nativeDetachedPumpsInFlight;
+            }
+            lifecycleLock.unlock();
             signalJoinSemaphore(joinSemaphore, debuggerId);
+            if (shouldPump) {
+                /* This worker has already pooled its JIT and cleared its
+                 * processor ID, and Dynarmic_nativeDestroy waits for
+                 * nativeDetachedPumpsInFlight to reach zero before teardown. */
+                (void)PumpGuestWorkqueue();
+                {
+                    std::lock_guard<std::mutex> doneLock(
+                        nativeLifecycleMutex);
+                    --nativeDetachedPumpsInFlight;
+                }
+                nativeLifecycleCondition.notify_all();
+            }
             return nullptr;
         }
         fprintf(stderr,
@@ -921,7 +1178,6 @@ static void *RunNativeGuestThread(void *opaque) {
 
 bool StartNativeGuestWorkqueueWorker(
         const GuestWorkqueueJob &job) {
-    EnsureGuestThreadRegistry();
     if (!NativeGuestThreadsEnabled() ||
             guest_bsdthread_wqthread_start == 0 ||
             guest_bsdthread_pthread_size <= 0 ||
@@ -939,9 +1195,42 @@ bool StartNativeGuestWorkqueueWorker(
                 std::memory_order_acquire)) {
         return false;
     }
+    EnsureGuestThreadRegistry();
     /* Joining an exited peer here both releases its code cache and makes its
      * processor ID available before this worker reserves another one. */
     ReapExitedNativeGuestJits();
+
+    const bool partitioned = NativeGuestWorkqueuePartitionEnabled();
+    if (partitioned) {
+        PrewarmNativeGuestJits();
+    }
+    const size_t dedicatedReady = partitioned
+        ? dedicatedWorkqueueJitsReady.load(std::memory_order_acquire)
+        : 0;
+    const bool useDedicatedReadyPool = partitioned && dedicatedReady >= 2;
+    const bool isEventManagerJob =
+        job.hasDelivery && job.delivery.eventManager;
+    // Never build a fresh JIT on a dedicated workqueue miss once at least two
+    // dedicated JITs prewarmed (ordinary + reserved event manager); requeue
+    // and wait for a ready slot to retire. Fall back to on-demand creation if
+    // 0 or 1 dedicated JITs prewarmed.
+    const bool allowFreshBuild = !useDedicatedReadyPool;
+    const size_t codeCacheSize = partitioned
+        ? DedicatedWorkqueueJitCacheSize()
+        : NativeGuestJitCacheSize();
+    size_t firstId = partitioned ? FirstDedicatedWorkqueueId : 1;
+    size_t endId = MaxNativeGuestProcessors;
+    if (useDedicatedReadyPool) {
+        const size_t managerId =
+            FirstDedicatedWorkqueueId + dedicatedReady - 1;
+        if (isEventManagerJob) {
+            firstId = managerId;
+            endId = managerId + 1;
+        } else {
+            firstId = FirstDedicatedWorkqueueId;
+            endId = managerId;
+        }
+    }
 
     gdb_thread_id_t debuggerId = 0;
     size_t processorId = 0;
@@ -956,8 +1245,8 @@ bool StartNativeGuestWorkqueueWorker(
                 break;
             }
         }
-        for (size_t candidate = 1;
-                candidate < MaxNativeGuestProcessors;
+        for (size_t candidate = firstId;
+                candidate < endId;
                 ++candidate) {
             const uint64_t bit = uint64_t{1} << candidate;
             if ((guestProcessorIdsInUse & bit) == 0) {
@@ -1094,7 +1383,8 @@ bool StartNativeGuestWorkqueueWorker(
     initial.uro = pthreadAddress + guest_bsdthread_tsd_offset;
 
     NativeGuestJit *runtime =
-        CreateNativeGuestJit(initial, processorId);
+        CreateNativeGuestJit(
+            initial, processorId, codeCacheSize, allowFreshBuild);
     if (runtime == nullptr) {
         releasePort();
         releaseAllocation();
@@ -1266,8 +1556,11 @@ u32 GuestBsdthreadCreate(
         thread.debuggerId =
             guestNextDebuggerThreadId++;
         if (NativeGuestThreadsEnabled()) {
+            const size_t pthreadEndId = NativeGuestWorkqueuePartitionEnabled()
+                ? FirstDedicatedWorkqueueId
+                : MaxNativeGuestProcessors;
             for (size_t candidate = 1;
-                    candidate < MaxNativeGuestProcessors;
+                    candidate < pthreadEndId;
                     ++candidate) {
                 const uint64_t bit =
                     uint64_t{1} << candidate;
@@ -1343,7 +1636,8 @@ u32 GuestBsdthreadCreate(
     if (NativeGuestThreadsEnabled()) {
         NativeGuestJit *runtime =
             CreateNativeGuestJit(
-                thread.saved, processorId);
+                thread.saved, processorId,
+                NativeGuestJitCacheSize(), /*allowFreshBuild=*/true);
         if (runtime == nullptr) {
             {
                 std::lock_guard<std::recursive_mutex> lock(

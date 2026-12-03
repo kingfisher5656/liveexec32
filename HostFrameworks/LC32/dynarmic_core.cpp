@@ -300,8 +300,10 @@ bool Dynarmic_nativeInitialize() {
             &mainGuestVmParticipant);
     }
     ReserveNativeGuestJitAddressSpace();
+    PrewarmNativeGuestJitsIfNeeded();
     nativeLifecycleState =
         NativeLifecycleState::Running;
+    StartJit26TracedMonitorIfNeeded();
     lifecycleLock.unlock();
     nativeLifecycleCondition.notify_all();
     return true;
@@ -369,7 +371,12 @@ void Dynarmic_nativeDestroy() {
             NativeLifecycleState::ShuttingDown;
         nativeShutdownRequested.store(
             true, std::memory_order_release);
+        nativeLifecycleCondition.notify_all();
+        nativeLifecycleCondition.wait(lock, [] {
+            return nativeDetachedPumpsInFlight == 0;
+        });
     }
+    StopJit26TracedMonitor();
     // Disable native run-loop delivery after publishing shutdown, before
     // destroying the guest JIT and its callback address space.
     LC32RemoveGuestMainQueueSource();

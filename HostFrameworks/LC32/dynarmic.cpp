@@ -67,6 +67,7 @@ std::mutex nativeLifecycleMutex;
 std::condition_variable nativeLifecycleCondition;
 NativeLifecycleState nativeLifecycleState =
     NativeLifecycleState::Uninitialized;
+size_t nativeDetachedPumpsInFlight = 0;
 
 static std::mutex guestVmEpochMutex;
 static uint64_t guestVmEpoch = 1;

@@ -35,7 +35,8 @@ GuestWorkqueuePumpResult PumpGuestWorkqueue() {
                     ++ordinaryWorkers;
                 }
             }
-            const bool allowOrdinary = ordinaryWorkers < MaxNativeGuestWorkqueueWorkers;
+            const bool allowOrdinary =
+                ordinaryWorkers < NativeGuestWorkqueueOrdinaryLimit();
             const bool allowEventManager = !eventManagerActive;
             if (!allowOrdinary && !allowEventManager) {
                 break;

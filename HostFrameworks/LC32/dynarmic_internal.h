@@ -274,6 +274,7 @@ extern thread_local std::string pendingGuestCrashMessage;
 extern std::mutex nativeLifecycleMutex;
 extern std::condition_variable nativeLifecycleCondition;
 extern NativeLifecycleState nativeLifecycleState;
+extern size_t nativeDetachedPumpsInFlight;
 extern GuestVmEpochParticipant mainGuestVmParticipant;
 extern thread_local GuestStopRequest currentGuestStopRequest;
 extern std::mutex debuggerMachCallsMutex;
@@ -696,6 +697,10 @@ void ScheduleMainGuestWorkqueueTransition();
 void DestroyNativeGuestJit(NativeGuestJit *runtime);
 void JoinNativeGuestJit(NativeGuestJit *runtime);
 void ReserveNativeGuestJitAddressSpace();
+void PrewarmNativeGuestJitsIfNeeded();
+void StartJit26TracedMonitorIfNeeded();
+void StopJit26TracedMonitor();
+size_t NativeGuestWorkqueueOrdinaryLimit();
 bool StartNativeGuestWorkqueueWorker(const GuestWorkqueueJob &job);
 
 u32 GuestBsdthreadCreate(
