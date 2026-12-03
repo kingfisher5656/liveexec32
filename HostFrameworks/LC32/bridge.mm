@@ -132,7 +132,9 @@ static void LC32ObjCRetainWithoutARC(id object) {
 }
 
 @interface LC32ObjCMethodResolver : NSObject
-+ (void)registerClass:(Class)cls;
++ (void)registerClass:(Class)cls
+           guestClass:(u32)guestClass
+       guestMetaClass:(u32)guestMetaClass;
 @end
 
 static void LC32PinGuestObjectToHost(id hostObject, u32 guestObject,
@@ -6346,7 +6348,9 @@ static bool LC32GuestClassComesFromApp(u32 guestClass, std::string &image) {
 static Class LC32HostClassForGuestNamedClass(Class nativeClass,
                                              const char *name,
                                              u32 guestClass) {
-    if(!nativeClass || !name || [(id)nativeClass isGuestClass])
+    if(!nativeClass || !name ||
+            ((NSNumber *)objc_getAssociatedObject(
+                (id)nativeClass, kGuestClass)).boolValue)
         return nativeClass;
 
     static std::shared_mutex mutex;
@@ -6423,15 +6427,30 @@ static Class LC32PublishGuestMirrorClass(u32 guest_outClass,
      * mapping to freed storage.
      */
     LC32InstallGuestMirrorReferenceCounting(outClass);
-    // set class to class
-    [(id)outClass setGuest_self:guest_outClass];
-    // set metaclass to metaclass
-    [(id)object_getClass(outClass) setGuest_self:guest_object_getClass(guest_outClass)];
+    Class metaClass = object_getClass(outClass);
+    const u32 guest_metaClass = guest_object_getClass(guest_outClass);
+    /*
+     * Attach bridge metadata via the C runtime without sending ObjC messages
+     * to the unregistered class pair. Messaging outClass before
+     * objc_registerClassPair realizes and initializes it prematurely, before
+     * its guest_self, isGuestClass, methods, and registration are ready.
+     */
+    objc_setAssociatedObject((id)outClass, kGuestSelf, @(guest_outClass),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LC32OperationTraceLiveObject("reverse-map-set", (id)outClass, guest_outClass);
+    objc_setAssociatedObject((id)metaClass, kGuestSelf, @(guest_metaClass),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LC32OperationTraceLiveObject(
+        "reverse-map-set", (id)metaClass, guest_metaClass);
+    objc_setAssociatedObject((id)outClass, kGuestClass, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject((id)metaClass, kGuestClass, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // resolve methods and register a dynamic resolver
-    [LC32ObjCMethodResolver registerClass:outClass];
+    [LC32ObjCMethodResolver registerClass:outClass
+                               guestClass:guest_outClass
+                           guestMetaClass:guest_metaClass];
     LC32UIKitPrepareGuestClass(outClass);
-    [outClass setGuestClass:YES];
-    [(id)object_getClass(outClass) setGuestClass:YES];
     // Publish only after all bridge metadata is ready.
     objc_registerClassPair(outClass);
     return outClass;
@@ -8233,15 +8252,21 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
     LC32RegisterGuestSelectorMapping(
         sel, host_method_32.method_name);
 
-    // The Objective-C runtime calls these lifecycle hooks as id (*)(id) and
-    // void (*)(id), without a selector argument. Installing the generic
-    // (id, SEL, ...) trampoline therefore interprets garbage in x1 as _cmd.
-    // Guest C++ ivars belong to the guest object and are already managed by
-    // the guest runtime, so forwarding would also construct/destruct twice.
+    // The Objective-C runtime calls .cxx_construct/.cxx_destruct as
+    // id (*)(id) / void (*)(id), without a selector argument, and guest C++
+    // ivars/dealloc belong to the guest runtime. Likewise, guest libobjc
+    // already invokes +load at image load and +initialize on first guest use;
+    // forwarding host +initialize back to guest double-runs it (breaking
+    // once-per-class invariants and deadlocking if guest libobjc is already
+    // initializing the class or if host initializes the mirror on a foreign
+    // thread). Native superclasses still run their own host +initialize.
     const char *selectorName = sel_getName(sel);
     if(!strcmp(selectorName, ".cxx_construct") ||
             !strcmp(selectorName, ".cxx_destruct") ||
-            !strcmp(selectorName, "dealloc")) {
+            !strcmp(selectorName, "dealloc") ||
+            (class_isMetaClass(cls) &&
+             (!strcmp(selectorName, "initialize") ||
+              !strcmp(selectorName, "load")))) {
         return NO;
     }
 
@@ -8452,7 +8477,9 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
     }
 }
 
-+ (void)registerClass:(Class)clsObject {
++ (void)registerClass:(Class)clsObject
+           guestClass:(u32)guestClass
+       guestMetaClass:(u32)guestMetaClass {
     u32 count;
     u32 list;
 
@@ -8461,29 +8488,26 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
                              (id)clsObject, OBJC_ASSOCIATION_ASSIGN);
     [self addMethod:class_getClassMethod(self, @selector(resolveClassMethod:)) toClass:cls];
     [self addMethod:class_getClassMethod(self, @selector(resolveInstanceMethod:)) toClass:cls];
-    /* Do not message the metaclass object to pre-resolve -init. That bypasses
-     * the resolver just installed above and depends on NSObject's root
-     * fallback, which the independent NSProxy hierarchy does not inherit.
-     * Declared methods are installed eagerly below before class publication. */
-    [cls setGuestClass:YES];
+    /* Do not message the unregistered class or metaclass here; declared
+     * methods are installed eagerly below before objc_registerClassPair. */
 
     // FIXME: can't call free on copied lists
     // Register protocols
-    list = guest_class_copyProtocolList([clsObject guest_self], &count);
+    list = guest_class_copyProtocolList(guestClass, &count);
     for(int i = 0; i < count; i++, list += sizeof(u32)) {
         [self addGuestProtocol:Dynarmic_current_user_callbacks()->MemoryRead32(list) toClass:clsObject];
     }
     //if(list) guest_free(list);
 
     // Register class methods. Pass metaclass (cls) here!
-    list = guest_class_copyMethodList([cls guest_self], &count);
+    list = guest_class_copyMethodList(guestMetaClass, &count);
     for(int i = 0; i < count; i++, list += sizeof(u32)) {
         [self addGuestMethod:Dynarmic_current_user_callbacks()->MemoryRead32(list) selector:nil toClass:cls];
     }
     //if(list) guest_free(list);
 
     // Register instance methods
-    list = guest_class_copyMethodList([clsObject guest_self], &count);
+    list = guest_class_copyMethodList(guestClass, &count);
     for(int i = 0; i < count; i++, list += sizeof(u32)) {
         [self addGuestMethod:Dynarmic_current_user_callbacks()->MemoryRead32(list) selector:nil toClass:clsObject];
     }
@@ -8492,7 +8516,7 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
     // Add synthetic ivar setters only after real guest methods. They are a
     // fallback for nib/KVC assignment when the binary has no setter; adding
     // them first would shadow an app's retaining property implementation.
-    list = guest_class_copyIvarList([clsObject guest_self], &count);
+    list = guest_class_copyIvarList(guestClass, &count);
     for(int i = 0; i < count; i++, list += sizeof(u32)) {
         [self addGuestIvar:Dynarmic_current_user_callbacks()->MemoryRead32(list) toClass:clsObject];
     }

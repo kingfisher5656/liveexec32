@@ -498,6 +498,23 @@ public:
             GuestCodeSpanMatches(0x112d987c, hwDecCaller,
                 sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
     }
+    /* PvZ2 (International 3.0.1) Wwise CAkSrcAAC async task base ctor + both callers. */
+    static bool PvZ2_301AsyncAACTaskCodeIntact() {
+        static const u32 baseCtor[] = {
+            0x91033008, 0xe8842102, 0x46280003, 0xee9ef362};
+        static const u32 baseExCaller[] = {
+            0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0x2034f246, 0x0043f2c0,
+            0x68004478, 0x60303008, 0x676663f4, 0x7c2168e0};
+        static const u32 hwDecCaller[] = {
+            0x25024606, 0x4630b1d6, 0xff94f7fd, 0x104cf644, 0x0043f2c0,
+            0x68004478, 0x60303008, 0xf8c463f4, 0x68e06094};
+        return GuestCodeSpanMatches(0x1146e228, baseCtor,
+                sizeof(baseCtor) / sizeof(baseCtor[0])) &&
+            GuestCodeSpanMatches(0x1146e9b8, baseExCaller,
+                sizeof(baseExCaller) / sizeof(baseExCaller[0])) &&
+            GuestCodeSpanMatches(0x114702cc, hwDecCaller,
+                sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -738,6 +755,61 @@ public:
             {0x112d9898, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
              "PvZ2 Wwise AAC task keeps derived vtable before enqueuing",
              PvZ2AsyncAACTaskCodeIntact},
+            /*
+             * Plants vs. Zombies 2 International 3.0.1 (Thumb, PIE at
+             * 0x11004000): the exact same Wwise CAkSrcAAC async header-decode
+             * task constructor race as Chinese 1.0.3 (base ctor 0x46e200,
+             * callers CAkSrcAAC<CAkSrcBaseEx> at 0x46e9be and
+             * CAkSrcAAC<CAkSrcFileBaseHWDecoder> at 0x4702d2).
+             */
+            {0x1146e22c, 0x91033008, 0xe8842102, 0x46280003, 0xf8c42102,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e230, 0xe8842102, 0x46280003, 0xee9ef362, 0x46281004,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9bc, 0x25024606, 0x4630b1ce, 0xfc1ef7ff, 0xf246b1ce,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c0, 0x4630b1ce, 0xfc1ef7ff, 0x2034f246, 0xf2c0203a,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c4, 0xfc1ef7ff, 0x2034f246, 0x0043f2c0, 0x44780043,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9c8, 0x2034f246, 0x0043f2c0, 0x68004478, 0x30086800,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9cc, 0x0043f2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9d0, 0x68004478, 0x60303008, 0x676663f4, 0xf7ff4630,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x1146e9d4, 0x60303008, 0x676663f4, 0x7c2168e0, 0x6766fc15,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d0, 0x25024606, 0x4630b1d6, 0xff94f7fd, 0xf644b1d6,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d4, 0x4630b1d6, 0xff94f7fd, 0x104cf644, 0xf2c01052,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702d8, 0xff94f7fd, 0x104cf644, 0x0043f2c0, 0x44780043,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702dc, 0x104cf644, 0x0043f2c0, 0x68004478, 0x30086800,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e0, 0x0043f2c0, 0x68004478, 0x60303008, 0x63f46030,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e4, 0x68004478, 0x60303008, 0xf8c463f4, 0xf7fd4630,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
+            {0x114702e8, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
+             "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
+             PvZ2_301AsyncAACTaskCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
