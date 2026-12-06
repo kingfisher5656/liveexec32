@@ -46,7 +46,9 @@ extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation side);
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void);
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *window);
+extern "C" void LC32RefitPortraitPhoneCanvasWindowNow(UIWindow *window);
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *window);
+extern "C" bool LC32UIKitFixedPortraitPhoneCanvasSize(CGSize *size);
 extern "C" bool LC32UIKitPortraitCanvasTurnsController(
     UIWindow *window, UIViewController *controller);
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window);
@@ -371,6 +373,11 @@ BOOL QueryRotation(UIWindow *window, UIViewController *controller,
         @selector(shouldAutorotateToInterfaceOrientation:), orientation);
 }
 
+UIInterfaceOrientation WindowOrientation(UIWindow *window) {
+    return ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window,
+        sel_registerName("interfaceOrientation"));
+}
+
 void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
         bool initialOnly) {
     if(!pthread_main_np() || !startupFinished) return;
@@ -378,14 +385,21 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
     if(!controller || !(OrientationBit(orientation) & DeclaredOrientations())) return;
     UIView *view = NativeView(controller);
     if(!view || NativeWindow(view) != window) return;
+    LC32LegacyRotationState *state = WindowState(window);
+    const bool initializing = state.initializedController != controller;
+    const bool legacyPolicy = UsesLegacyRotationPolicy(object_getClass(controller));
+    // Repeated device notifications for the window's current orientation are
+    // not layout requests. Skip backing reconfiguration too when no legacy
+    // policy callback needs to observe the sensor return (avoids stretching a
+    // fixed portrait canvas window on portrait returns after landscape).
+    if(!initialOnly && !initializing && !legacyPolicy &&
+            WindowOrientation(window) == orientation) return;
     // Synchronize the portrait window extent before a guest rotation callback
     // sizes its renderer from UIScreen. Resizing afterwards applies the same
     // scene-size delta a second time through the view's autoresizing mask.
     ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
     if(!LC32NativeLegacyRotationCanCallGuest()) return;
     if(NativePresented(controller)) return;
-    LC32LegacyRotationState *state = WindowState(window);
-    const bool initializing = state.initializedController != controller;
     if(initialOnly && !initializing) return;
     // A full-screen renderer turns after its first frame (UIKit.mm).
     if(!NativeRoot(window) &&
@@ -464,6 +478,10 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
             SEL current = sel_registerName("interfaceOrientation");
             const bool sameOrientation =
                 ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window, current) == orientation;
+            // Repeated device notifications are not layout requests; a forced
+            // same-orientation update on an already-initialized root re-lays
+            // out its client view unnecessarily.
+            if(sameOrientation && !initializing) return;
             bool initialSync = initializing && RegisteredClass(object_getClass(controller)) &&
                 sameOrientation;
             if(initialSync) {
@@ -487,11 +505,6 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
     } @finally {
         activeRequest = request.previous;
     }
-}
-
-UIInterfaceOrientation WindowOrientation(UIWindow *window) {
-    return ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window,
-        sel_registerName("interfaceOrientation"));
 }
 
 bool WindowIsRotating(UIWindow *window) {
@@ -1095,6 +1108,7 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
     CGRect frame = [self lc32_applicationFrameForInterfaceOrientation:orientation
         usingStatusbarHeight:height ignoreStatusBar:ignore || UIApplication.sharedApplication.statusBarHidden];
     LC32ClassicScreenGeometry saved;
+    CGSize portraitCanvas;
     if(LC32GetClassicScreenGeometry(self, &saved)) {
         // Legacy controller rotation derives its renderer size and center
         // from this screen query, not UIWindow.bounds. Retain UIKit's insets
@@ -1102,6 +1116,26 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
         CGRect native = self.bounds;
         frame.size.width += saved.bounds.size.width - native.size.width;
         frame.size.height += saved.bounds.size.height - native.size.height;
+    } else if(self == UIScreen.mainScreen &&
+            LC32UIKitFixedPortraitPhoneCanvasSize(&portraitCanvas)) {
+        // A fixed portrait phone canvas scales the guest window itself to the
+        // scene (320x480 or 320x568). Size legacy rotation clients to that
+        // logical canvas instead of the physical screen so a root EAGLView
+        // never briefly allocates a full-screen renderbuffer during layout.
+        const CGRect native = self.bounds;
+        const CGFloat nativeShort = MIN(native.size.width, native.size.height);
+        const CGFloat nativeLong = MAX(native.size.width, native.size.height);
+        const bool landscapeFrame = frame.size.width > frame.size.height;
+        const CGFloat targetWidth = landscapeFrame ? portraitCanvas.height : portraitCanvas.width;
+        const CGFloat targetHeight = landscapeFrame ? portraitCanvas.width : portraitCanvas.height;
+        const CGFloat nativeWidth = landscapeFrame ? nativeLong : nativeShort;
+        const CGFloat nativeHeight = landscapeFrame ? nativeShort : nativeLong;
+        const CGFloat adjustedWidth = frame.size.width + (targetWidth - nativeWidth);
+        const CGFloat adjustedHeight = frame.size.height + (targetHeight - nativeHeight);
+        if(adjustedWidth > 0 && adjustedHeight > 0) {
+            frame.size.width = adjustedWidth;
+            frame.size.height = adjustedHeight;
+        }
     }
     return frame;
 }
@@ -1259,6 +1293,7 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         } @finally {
             configuringLegacyWindow = previous;
         }
+        LC32RefitPortraitPhoneCanvasWindowNow(self);
         return;
     }
     // The pre-iOS-8 compositor rotates the client in portrait window space.
@@ -1308,6 +1343,7 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
     } @finally {
         configuringLegacyWindow = previous;
     }
+    LC32RefitPortraitPhoneCanvasWindowNow(self);
 }
 - (BOOL)lc32_windowOwnsInterfaceOrientation {
     return configuringLegacyWindow == self || [self lc32_windowOwnsInterfaceOrientation];

@@ -4394,8 +4394,13 @@ static void LC32FitPortraitPhoneCanvasRootView(UIWindow *window,
     UIView *rootView = nil;
     if(!root || !LC32ObjectUsesGuestClass(root) ||
             !LC32NativeViewIfLoaded(root, &rootView) || !rootView ||
-            LC32NativeViewSuperview(rootView) != window ||
-            !CGAffineTransformIsIdentity(LC32NativeViewTransform(rootView))) {
+            LC32NativeViewSuperview(rootView) != window) {
+        return;
+    }
+    const CGAffineTransform transform = LC32NativeViewTransform(rootView);
+    if(!CGAffineTransformIsIdentity(transform) &&
+            !LC32TransformNearlyEquals(
+                transform, CGAffineTransformMakeScale(-1, -1))) {
         return;
     }
     // Only a root that covers the whole canvas and more (a screen-sized
@@ -4484,6 +4489,28 @@ extern "C" bool LC32UIKitPortraitCanvasTurnsController(
     return !accepts(UIInterfaceOrientationPortrait) &&
         (accepts(UIInterfaceOrientationLandscapeRight) ||
          accepts(UIInterfaceOrientationLandscapeLeft));
+}
+
+extern "C" bool LC32UIKitFixedPortraitPhoneCanvasSize(CGSize *size) {
+    if(!LC32GuestUsesFixedPortraitPhoneCanvas()) return false;
+    if(size) {
+        *size = CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
+                           LC32GuestPhoneCanvasLongEdge());
+    }
+    return true;
+}
+
+extern "C" void LC32RefitPortraitPhoneCanvasWindowNow(UIWindow *window) {
+    if(!window || !window.guest_selfOrNull ||
+            !LC32GuestUsesFixedPortraitPhoneCanvas()) return;
+    static thread_local bool refitting = false;
+    if(refitting) return;
+    refitting = true;
+    @try {
+        LC32FitPortraitPhoneCanvasWindow(window);
+    } @finally {
+        refitting = false;
+    }
 }
 
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *window) {
@@ -8240,6 +8267,9 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
     if(!LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32UIKitLegacyIPadCanvasEnabled() &&
             !LC32UIKitNativeFixedPhoneCanvasEnabled()) {
+        if(LC32GuestUsesFixedPortraitPhoneCanvas()) {
+            LC32FitPortraitPhoneCanvasWindow(self);
+        }
         [self lc32_makeKeyAndVisible];
         if(LC32GuestUsesFixedPortraitPhoneCanvas()) {
             LC32FitPortraitPhoneCanvasWindow(self);

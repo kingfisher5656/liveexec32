@@ -13,7 +13,11 @@
 - (BOOL)isGuestClass { return NO; }
 @end
 extern "C" bool LC32FullScreenRootlessHostingActive(void) { return false; }
+extern "C" void LC32RefitPortraitPhoneCanvasWindowNow(UIWindow *) {}
 extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *) {}
+extern "C" bool LC32UIKitFixedPortraitPhoneCanvasSize(CGSize *) {
+    return false;
+}
 extern "C" bool LC32UIKitPortraitCanvasTurnsController(
         UIWindow *, UIViewController *) {
     return false;
