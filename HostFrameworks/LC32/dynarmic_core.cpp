@@ -253,6 +253,8 @@ bool Dynarmic_nativeInitialize() {
         LC32ApplyFastFP(config);
         LC32ApplyJitOptimizations(config);
 
+        ApplyMainGuestJitCacheSize(config);
+
         sharedHandle.num_page_table_entries = Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES;
         size_t size = sharedHandle.num_page_table_entries * sizeof(void*);
         sharedHandle.page_table = (void **)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);

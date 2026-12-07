@@ -19,7 +19,10 @@ void LC32ProfileAddSVC(int number, int insideRun, uint64_t ticks);
 void LC32ProfileAddGL(uint64_t ticks);                /* one bridged GL call */
 void LC32ProfileAddPresent(uint64_t paceTicks, uint64_t presentTicks);
 void LC32ProfileAddSlowMemory(uint32_t address, int size, int write, int fromJIT, const void *caller); /* callback-path access */
+/* What LC32GuestYield() sleeping counts as (waiting, not a busy yield). */
+#define LC32ProfileYieldSleepNumber (-199)
 void LC32ProfileAddCompile(uint64_t ticks);           /* dynarmic Emit */
+void LC32ProfileNoteCodeCache(uint64_t used, uint64_t size); /* after Emit */
 void LC32ProfileAddExclusiveWrite(void);
 void LC32ProfileNoteFpscr(uint32_t fpscr);           /* guest FPSCR seen at a syscall */
 /* A bridged host call: key is a host function pointer, or a SEL when

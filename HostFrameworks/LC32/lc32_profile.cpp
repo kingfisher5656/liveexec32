@@ -43,6 +43,7 @@ struct ThreadStats {
     std::atomic<uint64_t> glTicks{0}, glCalls{0};
     std::atomic<uint64_t> paceTicks{0}, presentTicks{0};
     std::atomic<uint64_t> compileTicks{0}, slowMemory{0};
+    std::atomic<uint64_t> blocks{0}, codePeak{0}, codeSize{0};
     std::atomic<uint32_t> fpscr{0xffffffffu}; // last seen, none yet
     std::atomic<uint64_t> numberTicks[kNumberCount];
     std::atomic<uint64_t> numberCalls[kNumberCount];
@@ -76,6 +77,7 @@ bool IsBlockingCall(int number) {
         case -36: case -37: case -38: case -39: // semaphore waits
         case -89: // mach_wait_until
         case 1017: // LC32GuestCallbackExecutorWait
+        case LC32ProfileYieldSleepNumber:
             return true;
         default:
             return false;
@@ -147,6 +149,29 @@ void Report(double seconds) {
         LC32_OpenGLES_ProfileReport(seconds);
     }
     std::lock_guard<std::mutex> lock(registryMutex);
+    {
+        // Each guest thread translates into its own code cache.
+        struct CodeCache { uint64_t peak, size, blocks; bool mainThread; };
+        std::vector<CodeCache> caches;
+        for(ThreadStats *t : registry) {
+            const uint64_t peak = t->codePeak.load();
+            if(peak) caches.push_back({peak, t->codeSize.load(),
+                t->blocks.load(), t->mainThread});
+        }
+        std::sort(caches.begin(), caches.end(),
+            [](const CodeCache &a, const CodeCache &b) { return a.peak > b.peak; });
+        std::string text;
+        for(size_t i = 0; i < caches.size() && i < 24; i++) {
+            char item[64];
+            snprintf(item, sizeof(item), " %s%.1f/%.0f(%lluk)",
+                caches[i].mainThread ? "main:" : "", caches[i].peak / 1048576.0,
+                caches[i].size / 1048576.0,
+                (unsigned long long)(caches[i].blocks / 1000));
+            text += item;
+        }
+        fprintf(stderr, "LC32PROF   code caches, peak MB used/size (blocks "
+            "translated):%s\n", text.c_str());
+    }
     for(ThreadStats *t : registry) {
         uint64_t now[13] = {
             t->runTicks.load(), t->runs.load(), t->svcInRunTicks.load(),
@@ -348,6 +373,15 @@ extern "C" void LC32ProfileAddSlowMemory(uint32_t address, int size, int write, 
 extern "C" void LC32ProfileAddCompile(uint64_t ticks) {
     if(!LC32ProfileActive) return;
     Add(Current()->compileTicks, ticks);
+}
+
+extern "C" void LC32ProfileNoteCodeCache(uint64_t used, uint64_t size) {
+    if(!LC32ProfileActive) return;
+    ThreadStats *t = Current();
+    Add(t->blocks, 1);
+    if(used > t->codePeak.load(std::memory_order_relaxed))
+        t->codePeak.store(used, std::memory_order_relaxed);
+    t->codeSize.store(size, std::memory_order_relaxed);
 }
 
 extern "C" void LC32ProfileAddHostCall(const void *key, int isSelector, uint64_t ticks) {

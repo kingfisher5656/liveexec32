@@ -697,6 +697,7 @@ void ScheduleMainGuestWorkqueueTransition();
 void DestroyNativeGuestJit(NativeGuestJit *runtime);
 void JoinNativeGuestJit(NativeGuestJit *runtime);
 void ReserveNativeGuestJitAddressSpace();
+void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config);
 void PrewarmNativeGuestJitsIfNeeded();
 void StartJit26TracedMonitorIfNeeded();
 void StopJit26TracedMonitor();

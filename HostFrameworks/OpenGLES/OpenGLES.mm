@@ -34,6 +34,7 @@
 
 #include "bridge.h"
 #include "../LC32/lc32_profile.h"
+#include "../LC32/guest_yield_backoff.h"
 #include "../../GuestFrameworks/OpenGLES/LC32OpenGLESBridge.h"
 #include "../../include/LC32GameProfile.h"
 
@@ -4578,17 +4579,53 @@ extern "C" uint32_t LC32_OpenGLES_DispatchInline(uint32_t opcode,
     return result;
 }
 
+/*
+ * Calls that show nothing by themselves. A loop that only makes these and
+ * yields is idling (Modern Combat 2 behind its intro movie), not rendering.
+ */
+static bool IsEmptyFrameOpcode(uint32_t opcode) {
+    switch(opcode) {
+        case LC32OpenGLESOpGetError:
+        case LC32OpenGLESOpClear:
+        case LC32OpenGLESOpClearColor:
+        case LC32OpenGLESOpClearDepthf:
+        case LC32OpenGLESOpClearStencil:
+        case LC32OpenGLESOpColorMask:
+        case LC32OpenGLESOpDepthMask:
+        case LC32OpenGLESOpStencilMask:
+        case LC32OpenGLESOpFlush:
+        case LC32OpenGLESOpFinish:
+        case LC32OpenGLESOpScissor:
+        case LC32OpenGLESOpViewport:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void NoteGLCallForYield(uint32_t opcode, uint64_t start) {
+    if(start) LC32GuestYieldNoteEmptyGL(mach_absolute_time() - start);
+    else if(!IsEmptyFrameOpcode(opcode)) LC32GuestYieldNoteWork();
+}
+
 extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                                             uint32_t guestCall,
                                             uint32_t) {
+    // Only these can take long; the driver's time is not the guest's.
+    const uint64_t emptyStart = opcode == LC32OpenGLESOpClear ||
+        opcode == LC32OpenGLESOpFlush || opcode == LC32OpenGLESOpFinish
+            ? mach_absolute_time() : 0;
     // Guest pthreads (MC4 renders on one) have a single host autorelease
     // pool that is only drained when the thread exits, so anything the GL
     // driver autoreleases would pile up for the whole session. GL calls
     // return no objects, so drain per call.
     if(__builtin_expect(!LC32ProfileActive, 1)) {
+        uint32_t result = 0;
         @autoreleasepool {
-            return DispatchOpenGLESCall(opcode, guestCall, nullptr);
+            result = DispatchOpenGLESCall(opcode, guestCall, nullptr);
         }
+        NoteGLCallForYield(opcode, emptyStart);
+        return result;
     }
     GLProfileSample sample;
     const uint64_t start = mach_absolute_time();
@@ -4597,6 +4634,7 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
         result = DispatchOpenGLESCall(opcode, guestCall, &sample);
     }
     const uint64_t totalTicks = mach_absolute_time() - start;
+    NoteGLCallForYield(opcode, emptyStart);
     LC32ProfileAddGL(totalTicks);
     if(opcode < kProfileOpcodeCount) {
         const uint64_t clampedNative = sample.nativeRecorded

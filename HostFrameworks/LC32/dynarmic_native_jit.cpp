@@ -1,6 +1,7 @@
 
 #include "dynarmic_internal.h"
 
+#include <utility>
 #include <oaknut/dual_code_block.hpp>
 
 void InvalidateAllGuestJits(
@@ -514,6 +515,81 @@ static size_t NativeGuestJitCacheSize() {
     return size;
 }
 
+/*
+ * Growing code caches (iOS 26+ devices that need the JIT debugger).
+ *
+ * The debugger prepares a region by touching each of its pages, one round trip
+ * per 16 KiB page: about 5 ms of work per MiB, spread over this process, the
+ * debugger and the tunnel between them. Full-size caches for the main thread
+ * and the 17 prewarmed threads came to 592 MiB, so every launch cost nearly
+ * three seconds of that, and then iOS compressed most of those pages because
+ * nothing ever used them. Only the thread that runs the game needs a big
+ * cache (7-16 MiB in most games, up to 106 MiB on BioShock's main thread);
+ * the others stay below 2 MiB. Start small, and let Dynarmic replace the
+ * cache with a full-size one the first time it fills up, normally while the
+ * game is still loading. LC32_JIT_CACHE_GROW=0 restores full-size caches; 1
+ * turns growing on elsewhere, for testing.
+ */
+static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
+static constexpr size_t InitialMainJitCacheSize = size_t{32} << 20;
+static void *mainJitGrowthReservation = nullptr;
+static size_t mainJitGrowthSize = 0;
+
+static bool NativeGuestJitCachesGrow() {
+    static const bool grow = [] {
+        const char *value = getenv("LC32_JIT_CACHE_GROW");
+        if (value != nullptr && value[0] != '\0') return value[0] != '0';
+        return NativeGuestJitsNeedDebuggerPrepare();
+    }();
+    return grow;
+}
+
+static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
+    // Without the debugger a new region could never run (the guest would die
+    // on its first instruction); clearing the small cache still works. This
+    // holds for cooperative guest threads too, unlike the prewarm check.
+    const bool dualMapped = NativeGuestJitUsesDualMapping();
+    const bool needsDebugger =
+        dualMapped && oaknut::detail::UsesJIT26PrepareRegion();
+    const int traced = needsDebugger ? HostProcessTraced() : 1;
+    bool possible = traced == 1;
+    if (possible && dualMapped) {
+        // Claim address space the debugger can reach before agreeing. Only
+        // the main thread grows the main JIT, so it alone uses this pointer.
+        void *reservation = nullptr;
+        if (pthread_main_np() && size == mainJitGrowthSize)
+            reservation = std::exchange(mainJitGrowthReservation, nullptr);
+        if (!oaknut::ReserveNextDualCodeBlock(reservation, size))
+            possible = !needsDebugger;
+    }
+    static std::atomic<unsigned> refusals{0};
+    if (!possible && refusals.fetch_add(1) < 4) {
+        fprintf(stderr,
+            "LC32: a guest JIT cache cannot grow to %zu MiB (traced=%d)\n",
+            size >> 20, traced);
+    }
+    return possible;
+}
+
+static void ApplyGrowingJitCache(
+        Dynarmic::A32::UserConfig &config, size_t initialSize) {
+    if (!NativeGuestJitCachesGrow() || initialSize >= config.code_cache_size)
+        return;
+    config.code_cache_max_size = config.code_cache_size;
+    config.code_cache_size = initialSize;
+    config.prepare_code_cache_growth = PrepareNativeGuestJitCacheGrowth;
+}
+
+static size_t FirstWorkerJitCacheSize(size_t fullSize) {
+    return NativeGuestJitCachesGrow()
+        ? std::min(fullSize, InitialWorkerJitCacheSize) : fullSize;
+}
+
+void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
+    ApplyGrowingJitCache(config, InitialMainJitCacheSize);
+    mainJitGrowthSize = config.code_cache_max_size;
+}
+
 static size_t DedicatedWorkqueueJitCacheSize() {
     return std::min(NativeGuestJitCacheSize(), size_t{16} << 20);
 }
@@ -532,6 +608,11 @@ void ReserveNativeGuestJitAddressSpace() {
     static std::once_flag once;
     std::call_once(once, [] {
         (void)NativeJitElapsedSeconds();
+        // The main JIT's larger region cannot come from a slot.
+        if (mainJitGrowthSize != 0 && NativeGuestJitUsesDualMapping()) {
+            mainJitGrowthReservation =
+                oaknut::ReserveLowDualCodeBlock(mainJitGrowthSize);
+        }
         // Only worker JITs take slots, and only dual-mapped code blocks use
         // them (oaknut::ConfigurableCodeBlock makes the same choice).
         if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
@@ -665,8 +746,9 @@ static void PrewarmNativeGuestJits() {
         fprintf(stderr,
             "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
             pthreadBuilt, workqueueBuilt,
-            (pthreadBuilt * pthreadCacheSize +
-             workqueueBuilt * workqueueCacheSize) >> 20);
+            (pthreadBuilt * FirstWorkerJitCacheSize(pthreadCacheSize) +
+             workqueueBuilt *
+                 FirstWorkerJitCacheSize(workqueueCacheSize)) >> 20);
         if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
             fprintf(stderr,
                 "LC32: warning: only %zu dedicated workqueue JIT(s) prewarmed; "
@@ -694,7 +776,8 @@ static bool BuildNativeGuestJitParts(
     if (!isPrewarm && NativeGuestJitsNeedDebuggerPrepare()) {
         fprintf(stderr,
             "LC32: fresh worker JIT id=%zu size=%zu MiB traced=%d t=%.1fs\n",
-            processorId, codeCacheSize >> 20, HostProcessTraced(),
+            processorId, FirstWorkerJitCacheSize(codeCacheSize) >> 20,
+            HostProcessTraced(),
             NativeJitElapsedSeconds());
     }
     parts.callbacks =
@@ -713,6 +796,7 @@ static bool BuildNativeGuestJitParts(
     LC32ApplyFastFP(config);
     LC32ApplyJitOptimizations(config);
     config.code_cache_size = codeCacheSize;
+    ApplyGrowingJitCache(config, InitialWorkerJitCacheSize);
 
     DynarmicCallbacks32SetPageTable(
         parts.callbacks,

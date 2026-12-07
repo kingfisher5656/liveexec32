@@ -1,6 +1,7 @@
 @import Darwin;
 @import OpenAL;
 
+#include "../LC32/guest_yield_backoff.h"
 #include "bridge.h"
 #include "../../OpenALBridge/LC32OpenALProtocol.h"
 
@@ -387,11 +388,37 @@ static ALCcontext *ContextForToken(uint32_t token, bool *valid) {
 
 #include "SilentContext.h"
 
+/* Feeding or controlling playback, as opposed to checking on it: a sound
+ * thread that does this is not just polling (guest_yield_backoff.h). */
+bool IsPlaybackWork(uint32_t opcode) {
+    switch(opcode) {
+        case LC32_OPENAL_OP_alBufferData:
+        case LC32_OPENAL_OP_alDeleteBuffers:
+        case LC32_OPENAL_OP_alDeleteSources:
+        case LC32_OPENAL_OP_alGenBuffers:
+        case LC32_OPENAL_OP_alGenSources:
+        case LC32_OPENAL_OP_alSourcePause:
+        case LC32_OPENAL_OP_alSourcePausev:
+        case LC32_OPENAL_OP_alSourcePlay:
+        case LC32_OPENAL_OP_alSourcePlayv:
+        case LC32_OPENAL_OP_alSourceQueueBuffers:
+        case LC32_OPENAL_OP_alSourceRewind:
+        case LC32_OPENAL_OP_alSourceRewindv:
+        case LC32_OPENAL_OP_alSourceStop:
+        case LC32_OPENAL_OP_alSourceStopv:
+        case LC32_OPENAL_OP_alSourceUnqueueBuffers:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 extern "C" __attribute__((visibility("default")))
 uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                              uint32_t) {
+    if(IsPlaybackWork(opcode)) LC32GuestYieldNoteWork();
     LC32OpenALPacket packet = {};
     if (!ReadGuest(guestPacket, &packet, sizeof(packet))) return 0;
 

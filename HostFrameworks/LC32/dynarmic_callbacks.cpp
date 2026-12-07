@@ -1,4 +1,5 @@
 #include "lc32_profile.h"
+#include "guest_yield_backoff.h"
 #include <atomic>
 #include "../../include/LC32GameProfile.h"
 extern "C" double LC32UIKitPhoneCanvasLongEdge(void); // UIKit.mm
@@ -31,6 +32,27 @@ static bool GuestSVCMayPark(int number) {
         case -90: // mach_wait_until (-89 is mach_timebase_info, which writes)
         case 1017: // LC32GuestCallbackExecutorWait
             return true;
+        default:
+            return false;
+    }
+}
+extern "C" uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket, uint32_t);
+/*
+ * Calls a loop that is only waiting for something also makes: reading the
+ * clock, yielding, locking, checking a socket or an OpenAL source. Everything
+ * else shows LC32GuestYield() that the thread is doing real work.
+ */
+static bool GuestSVCIsPolling(int number, uint64_t hostFunction) {
+    switch (number) {
+        case -3: case 116: // mach_absolute_time, gettimeofday
+        case -59: case -60: case -61: // swtch_pri, swtch, thread_switch
+        case 301: case 302: // psynch_mutexwait / mutexdrop
+        case 93: case 407: // select, select_nocancel
+        case 230: case 417: // poll, poll_nocancel
+            return true;
+        case 1002: // LC32InvokeHostCRet32; both report their own work
+            return hostFunction == (uint64_t)&LC32_OpenGLES_Dispatch ||
+                hostFunction == (uint64_t)&LC32_OpenAL_Dispatch;
         default:
             return false;
     }
@@ -1662,7 +1684,12 @@ public:
         // Blocking waits hold no raw guest pointers (they copy, or use guest
         // addresses only as keys): let unmapped guest memory be reclaimed
         // meanwhile (see GuestVmEpochPark).
-        if (GuestSVCMayPark((int)cpu->Regs()[12])) {
+        const int number = (int)cpu->Regs()[12];
+        if (!GuestSVCIsPolling(number, (u64)cpu->Regs()[0] |
+                ((u64)cpu->Regs()[1] << 32))) {
+            LC32GuestYieldNoteWork();
+        }
+        if (GuestSVCMayPark(number)) {
             GuestVmEpochPark park(CurrentGuestVmEpochParticipantForThread());
             CallSVCProfiled(swi);
             return;
@@ -1670,6 +1697,7 @@ public:
         CallSVCProfiled(swi);
     }
 
+    bool guestYieldSlept = false; // for the profiler
     void CallSVCProfiled(u32 swi) {
         if (!LC32ProfileActive) {
             CallSVCImpl(swi);
@@ -1689,7 +1717,9 @@ public:
         const uint64_t start = mach_absolute_time();
         CallSVCImpl(swi);
         const uint64_t ticks = mach_absolute_time() - start;
-        LC32ProfileAddSVC(number, insideRun, ticks);
+        LC32ProfileAddSVC(guestYieldSlept
+            ? LC32ProfileYieldSleepNumber : number, insideRun, ticks);
+        guestYieldSlept = false;
         if (hostKey) LC32ProfileAddHostCall(hostKey, hostSelector, ticks);
         if (insideRun) LC32ProfileNoteFpscr(cpu->Fpscr());
     }
@@ -2032,9 +2062,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 /*
                  * These are scheduler hints used by libpthread's spin paths.
                  * Yield the real host pthread in native mode and retain the
-                 * same call as a cooperative rotation point otherwise.
+                 * same call as a cooperative rotation point otherwise. A
+                 * native thread that only polls sleeps instead.
                  */
-                (void)sched_yield();
+                if (NativeGuestThreadsEnabled()) {
+                    guestYieldSlept = LC32GuestYield();
+                } else {
+                    (void)sched_yield();
+                }
                 cpu->Regs()[0] = 0;
                 GuestThreadRequestRotation();
                 break;
