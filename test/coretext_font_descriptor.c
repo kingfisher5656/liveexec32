@@ -90,6 +90,55 @@ int main(void) {
             "SKIP (CTFontDescriptorCopyAttributes unavailable)\n");
     }
 
+    /* Unity 5 finds the file behind a fallback font this way. */
+    const void *mandatoryKey = kCTFontFamilyNameAttribute;
+    CFSetRef mandatory = CFSetCreate(kCFAllocatorDefault, &mandatoryKey, 1,
+        &kCFTypeSetCallBacks);
+    CTFontDescriptorRef match = descriptor
+        ? CTFontDescriptorCreateMatchingFontDescriptor(descriptor, mandatory)
+        : NULL;
+    CFTypeRef matchFamily = match ? CTFontDescriptorCopyAttribute(
+        match, kCTFontFamilyNameAttribute) : NULL;
+    CFTypeRef matchURL = match ? CTFontDescriptorCopyAttribute(
+        match, kCTFontURLAttribute) : NULL;
+    const bool matchPassed = matchFamily && matchURL &&
+        CFEqual(matchFamily, CFSTR("Helvetica")) &&
+        CFGetTypeID(matchURL) == CFURLGetTypeID();
+    printf("coretext-font-descriptor-matching: %s\n",
+        matchPassed ? "PASS" : "FAIL");
+    if(matchURL) CFRelease(matchURL);
+    if(matchFamily) CFRelease(matchFamily);
+    if(match) CFRelease(match);
+    if(mandatory) CFRelease(mandatory);
+
+    /* The matrix attribute holds a CGAffineTransform of guest CGFloats. */
+    const CGAffineTransform scale = {2, 0, 0, 3, 0, 0};
+    CTFontRef scaledFont = descriptor
+        ? CTFontCreateWithFontDescriptor(descriptor, 0, &scale) : NULL;
+    CTFontDescriptorRef scaled = scaledFont
+        ? CTFontCopyFontDescriptor(scaledFont) : NULL;
+    CFTypeRef single = scaled ? CTFontDescriptorCopyAttribute(
+        scaled, kCTFontMatrixAttribute) : NULL;
+    CFDictionaryRef all = scaled
+        ? CTFontDescriptorCopyAttributes(scaled) : NULL;
+    const CFTypeRef matrices[] = {
+        single, all ? CFDictionaryGetValue(all, kCTFontMatrixAttribute) : NULL,
+    };
+    bool matrixPassed = true;
+    for(int i = 0; i < 2; i++) {
+        CGAffineTransform matrix = {0};
+        if(matrices[i] && CFDataGetLength(matrices[i]) == sizeof(matrix))
+            CFDataGetBytes(matrices[i], CFRangeMake(0, sizeof(matrix)),
+                (UInt8 *)&matrix);
+        matrixPassed = matrixPassed && matrix.a == 2 && matrix.d == 3;
+    }
+    printf("coretext-font-descriptor-matrix: %s\n",
+        matrixPassed ? "PASS" : "FAIL");
+    if(all) CFRelease(all);
+    if(single) CFRelease(single);
+    if(scaled) CFRelease(scaled);
+    if(scaledFont) CFRelease(scaledFont);
+
     if(descriptor) {
         CFRelease(descriptor);
         descriptor = NULL;
@@ -112,5 +161,5 @@ int main(void) {
     if(uiFont) CFRelease(uiFont);
     if(descriptorFont) CFRelease(descriptorFont);
     return !(createPassed && ownershipPassed && fontPassed && uiFontPassed &&
-        roundTripPassed);
+        roundTripPassed && matchPassed && matrixPassed);
 }

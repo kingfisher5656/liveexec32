@@ -44,6 +44,9 @@ for SYMBOL in \
     _CTRunGetGlyphCount \
     _CTRunGetGlyphsPtr \
     _CTFontDescriptorCreateWithAttributes \
+    _CTFontDescriptorCreateMatchingFontDescriptor \
+    _CTFontDescriptorCopyAttribute \
+    _CTFontDescriptorCopyAttributes \
     _CTFrameGetPath \
     _CTRunGetPositionsPtr \
     _CTRunGetStatus \

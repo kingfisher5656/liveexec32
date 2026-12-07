@@ -235,6 +235,23 @@ bool BuildParagraphSetting(const LC32CoreTextParagraphSetting &source,
     }
 }
 
+/* kCTFontMatrixAttribute is a CFData holding a CGAffineTransform, whose
+ * CGFloats are 32-bit in the guest. Returns a +1 replacement, or null when
+ * the value is not a native matrix. */
+CFDataRef CopyGuestFontMatrix(CFTypeRef value) {
+    CGAffineTransform matrix;
+    if(!value || CFGetTypeID(value) != CFDataGetTypeID() ||
+            CFDataGetLength((CFDataRef)value) != sizeof(matrix)) return nullptr;
+    CFDataGetBytes((CFDataRef)value, CFRangeMake(0, sizeof(matrix)),
+        reinterpret_cast<UInt8 *>(&matrix));
+    const float narrowed[] = {
+        (float)matrix.a, (float)matrix.b, (float)matrix.c,
+        (float)matrix.d, (float)matrix.tx, (float)matrix.ty,
+    };
+    return CFDataCreate(kCFAllocatorDefault,
+        reinterpret_cast<const UInt8 *>(narrowed), sizeof(narrowed));
+}
+
 } // namespace
 
 __BEGIN_DECLS
@@ -271,6 +288,56 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
                 CTFontDescriptorCreateWithAttributes(attributes);
             return descriptor
                 ? LC32GuestObjectForOwnedHostObject(descriptor) : 0;
+        }
+
+        case LC32CoreTextOpFontDescriptorCreateMatching: {
+            if(!RequireCoreTextSlots(call, 2)) return 0;
+            CTFontDescriptorRef descriptor =
+                SlotHostObject<CTFontDescriptorRef>(call, 0);
+            if(!descriptor) return 0;
+            CTFontDescriptorRef match =
+                CTFontDescriptorCreateMatchingFontDescriptor(
+                    descriptor, SlotHostObject<CFSetRef>(call, 1));
+            return match ? LC32GuestObjectForOwnedHostObject(match) : 0;
+        }
+
+        case LC32CoreTextOpFontDescriptorCopyAttribute: {
+            if(!RequireCoreTextSlots(call, 2)) return 0;
+            CTFontDescriptorRef descriptor =
+                SlotHostObject<CTFontDescriptorRef>(call, 0);
+            CFStringRef attribute = SlotHostObject<CFStringRef>(call, 1);
+            if(!descriptor || !attribute) return 0;
+            CFTypeRef value =
+                CTFontDescriptorCopyAttribute(descriptor, attribute);
+            if(CFEqual(attribute, kCTFontMatrixAttribute)) {
+                if(CFDataRef matrix = CopyGuestFontMatrix(value)) {
+                    CFRelease(value);
+                    value = matrix;
+                }
+            }
+            return value ? LC32GuestObjectForOwnedHostObject(value) : 0;
+        }
+
+        case LC32CoreTextOpFontDescriptorCopyAttributes: {
+            if(!RequireCoreTextSlots(call, 1)) return 0;
+            CTFontDescriptorRef descriptor =
+                SlotHostObject<CTFontDescriptorRef>(call, 0);
+            if(!descriptor) return 0;
+            CFDictionaryRef attributes =
+                CTFontDescriptorCopyAttributes(descriptor);
+            CFDataRef matrix = attributes ? CopyGuestFontMatrix(
+                CFDictionaryGetValue(attributes, kCTFontMatrixAttribute))
+                : nullptr;
+            if(matrix) {
+                CFMutableDictionaryRef narrowed = CFDictionaryCreateMutableCopy(
+                    kCFAllocatorDefault, 0, attributes);
+                CFDictionarySetValue(narrowed, kCTFontMatrixAttribute, matrix);
+                CFRelease(matrix);
+                CFRelease(attributes);
+                attributes = narrowed;
+            }
+            return attributes
+                ? LC32GuestObjectForOwnedHostObject(attributes) : 0;
         }
 
         case LC32CoreTextOpFontCreateWithFontDescriptor: {

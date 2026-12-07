@@ -42,6 +42,8 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
     /* Epic Zen Garden (Unreal Engine 4, 30 MB executable): startup code
      * alone overflows the default 32 MiB JIT cache several times. */
     {"com.epicgames.ZenGarden", "LC32_JIT_CACHE_MB", "64"},
+    /* Its renderer is Metal only (see LC32GuestMayUseMetal). */
+    {"com.epicgames.ZenGarden", "LC32_METAL", "1"},
 };
 
 static inline const char *LC32BuiltinGameSettingValue(

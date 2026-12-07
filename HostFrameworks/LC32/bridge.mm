@@ -2348,7 +2348,40 @@ extern "C" u32 LC32LoadNativeFramework(u32 guestFrameworkName) {
  */
 extern "C" u32 LC32MetalGuestProxyClass(id object);
 
+/*
+ * No 32-bit iOS device has a Metal GPU, so ARM32 code that can also draw with
+ * OpenGL ES always got a nil device and its Metal path never ran (Unity 5
+ * tries Metal first). Only a game that cannot do without Metal, i.e. one that
+ * lists it in UIRequiredDeviceCapabilities, gets the bridged device.
+ * LC32_METAL=1 or 0 overrides this.
+ */
+static bool LC32GuestMayUseMetal(void) {
+    static const bool allowed = [] {
+        const char *forced = getenv("LC32_METAL");
+        if(forced && *forced) return *forced != '0';
+        @autoreleasepool {
+            id required = [NSBundle.mainBundle
+                objectForInfoDictionaryKey:@"UIRequiredDeviceCapabilities"];
+            if([required isKindOfClass:NSArray.class])
+                return (bool)[required containsObject:@"metal"];
+            if([required isKindOfClass:NSDictionary.class]) {
+                id value = [required objectForKey:@"metal"];
+                return [value respondsToSelector:@selector(boolValue)] &&
+                    [value boolValue];
+            }
+            return false;
+        }
+    }();
+    static std::once_flag logged;
+    std::call_once(logged, [] {
+        if(!allowed) printf("LC32: no Metal device for this game, as on "
+            "32-bit devices (LC32_METAL=1 provides one)\n");
+    });
+    return allowed;
+}
+
 extern "C" u32 LC32_Metal_MTLCreateSystemDefaultDevice(void) {
+    if(!LC32GuestMayUseMetal()) return 0;
     using CreateDefaultDevice = id (*)(void);
     CreateDefaultDevice createDefaultDevice =
         reinterpret_cast<CreateDefaultDevice>(

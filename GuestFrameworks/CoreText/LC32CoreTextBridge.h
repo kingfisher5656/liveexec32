@@ -108,6 +108,9 @@ typedef enum : uint32_t {
     LC32CoreTextOpFontGetCapHeight = 57,
     LC32CoreTextOpFontGetXHeight = 58,
     LC32CoreTextOpFontGetUnderlinePosition = 59,
+    LC32CoreTextOpFontDescriptorCreateMatching = 60,
+    LC32CoreTextOpFontDescriptorCopyAttribute = 61,
+    LC32CoreTextOpFontDescriptorCopyAttributes = 62,
 } LC32CoreTextOpcode;
 
 #endif

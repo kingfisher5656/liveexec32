@@ -99,6 +99,27 @@ CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(
         LC32_CT_HOST(attributes)) : NULL;
 }
 
+CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(
+        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    return descriptor ? (CTFontDescriptorRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateMatching,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes)) : NULL;
+}
+
+CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor,
+                                        CFStringRef attribute) {
+    return descriptor && attribute ? (CFTypeRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCopyAttribute,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(attribute)) : NULL;
+}
+
+CFDictionaryRef CTFontDescriptorCopyAttributes(
+        CTFontDescriptorRef descriptor) {
+    return descriptor ? (CFDictionaryRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCopyAttributes,
+        LC32_CT_HOST(descriptor)) : NULL;
+}
+
 CTFontRef CTFontCreateWithFontDescriptor(CTFontDescriptorRef descriptor,
                                          CGFloat size,
                                          const CGAffineTransform *matrix) {

@@ -860,6 +860,18 @@ public:
             {0x114702e8, 0x60303008, 0xf8c463f4, 0x68e06094, 0xf8c4ff8b,
              "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
              PvZ2_301AsyncAACTaskCodeIntact},
+            /*
+             * LEGO Ninjago: Skybound 12.6.38: DownloadRequest.parseDownloadTime
+             * loops over the Cache-Control directives, but on "max-age=N" it
+             * stores the split "max-age", "N" in the array it is looping
+             * over. A third directive is then out of range, and the uncaught
+             * exception leaves the game on its logo for good; LEGO's server
+             * now sends "max-age=0, no-cache, no-store". Leave the loop there
+             * (the age is already stored) instead of throwing:
+             *   12ec5a b 0x12ed88        (was bl <make exception>)
+             */
+            {0x1112ec58, 0x458268e8, 0xf0e2d303, 0xf0e2d52b, 0xe095d303,
+             "LEGO Skybound Cache-Control parser stops after max-age"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
