@@ -8276,13 +8276,81 @@ static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
 
 static void (*LC32OriginalWindowAddSubview)(id, SEL, UIView *);
 
+/* DOOM Resurrection's MainWindow.nib has a visible window and, apart from it,
+ * a controller whose view is the GL view. Its launch method adds that view to
+ * the window and allocates the drawable right there, before the postponed
+ * adoption (see lc32_makeKeyAndVisible) can fit the view to the canvas. By
+ * then UIKit has sized the view twice: -autoresizeArchivedView made it as
+ * large as the native screen, and -addSubview: grew the still 320x480 nib
+ * window to the scene, which added the difference again through the view's
+ * flexible autoresizing (466x1224 on a 393x852 phone). The game never
+ * reallocates and always draws into 320x480, so the picture came out squeezed
+ * into a corner of the canvas. On iPhone OS that view was 320x480 throughout;
+ * give it the size adoption will keep before the game can measure it. Nothing
+ * is laid out here, for the reason adoption was postponed.
+ *
+ * iOS 6+ landscape-only GL roots are turned by adoption instead; see
+ * LC32NibGLRootNeedsGuestInitialFrame. */
+static char LC32PostponedNibAdoptionKey;
+/* Set once the launch delegate returned and the postponed adoption ran. */
+static bool LC32PostponedNibAdoptionDone;
+
+static bool LC32IsPostponedNibGLRoot(UIWindow *window, UIView *view) {
+    if(!view || LC32PostponedNibAdoptionDone || !objc_getAssociatedObject(
+                window, &LC32PostponedNibAdoptionKey) ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            LC32GameProfileLandscapeGLRoot() ||
+            LC32NativeWindowRootViewController(window)) return false;
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    if(![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass] ||
+            !LC32TransformNearlyEquals(LC32NativeViewTransform(view),
+                                       CGAffineTransformIdentity)) return false;
+    // The native getter: the guest must not run before UIKit adds the view.
+    using NextResponder = UIResponder *(*)(id, SEL);
+    static NextResponder nextResponder = reinterpret_cast<NextResponder>(
+        class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    UIResponder *next = nextResponder(view, @selector(nextResponder));
+    UIView *rootView = nil;
+    if(![next isKindOfClass:UIViewController.class] ||
+            !LC32NativeViewIfLoaded((UIViewController *)next, &rootView) ||
+            rootView != view ||
+            !LC32WindowNeedsImmediateLegacyPhoneCanvas(
+                window, (UIViewController *)next)) return false;
+    /* Any other size is the game's own choice. */
+    const CGSize size = LC32NativeViewBounds(view).size;
+    if(CGSizeEqualToSize(size, CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
+                                          LC32GuestPhoneCanvasLongEdge())))
+        return true;
+    return LC32OriginalDefaultInitialViewFrame && CGSizeEqualToSize(size,
+        LC32OriginalDefaultInitialViewFrame(
+            next, NSSelectorFromString(@"_defaultInitialViewFrame")).size);
+}
+
+static void LC32FitPostponedNibGLRoot(UIWindow *window, UIView *view) {
+    const CGSize canvas = CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
+                                     LC32GuestPhoneCanvasLongEdge());
+    const CGSize size = LC32NativeViewBounds(view).size;
+    if(LC32NativeViewSuperview(view) != window ||
+            CGSizeEqualToSize(size, canvas)) return;
+    LC32NativeSetViewBounds(view,
+        CGRectMake(0, 0, canvas.width, canvas.height));
+    LC32NativeSetViewCenter(view,
+        CGPointMake(canvas.width * 0.5, canvas.height * 0.5));
+    fprintf(stderr, "LC32: main-nib GL root %s kept at %.0fx%.0f "
+        "(UIKit made it %.0fx%.0f)\n", object_getClassName(view),
+        canvas.width, canvas.height, size.width, size.height);
+}
+
 static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
     UIWindow *window = (UIWindow *)self;
     LC32LegacyIPadContainerController *container =
         window.guest_selfOrNull && LC32GuestUsesFixedLandscapePhoneCanvas()
             ? LC32LegacyContainerForWindow(window) : nil;
     if([container restoreGuestContentView:subview]) return;
+    const bool nibGLRoot = LC32IsPostponedNibGLRoot(window, subview);
     LC32OriginalWindowAddSubview(self, _cmd, subview);
+    if(nibGLRoot) LC32FitPostponedNibGLRoot(window, subview);
 }
 
 /* Tapsonic builds its gameplay EAGLView with -initWithCoder:nil. Old UIKit
@@ -8427,8 +8495,12 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
      * and games such as Star Battalion render from -layoutSubviews using
      * state created in that delegate. The DidFinishLaunching observer adopts
      * the root instead. */
-    if(!LC32MainInterfaceLoadDepth)
+    if(!LC32MainInterfaceLoadDepth) {
         LC32AdoptLegacyRootViewController(self);
+    } else {
+        objc_setAssociatedObject(self, &LC32PostponedNibAdoptionKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     [self lc32_makeKeyAndVisible];
     /* UIWindowScene geometry is authoritative only after makeKeyAndVisible.
      * Refit the virtual child canvas against that settled viewport without
@@ -8655,6 +8727,7 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
                     LC32UIKitLegacyIPadCanvasEnabled() ||
                     LC32UIKitNativeFixedPhoneCanvasEnabled())
                 LC32AdoptLegacyRootViewControllers();
+            LC32PostponedNibAdoptionDone = true;
             LC32FinishGuestOrientationStartupAfterLaunch();
         }];
     }
