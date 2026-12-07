@@ -565,6 +565,14 @@ public:
             GuestCodeSpanMatches(0x114702cc, hwDecCaller,
                 sizeof(hwDecCaller) / sizeof(hwDecCaller[0]));
     }
+    /* Monster Hunter Freedom Unite's wait for its display list, shipped. */
+    static bool MonsterHunterDrawSyncCodeIntact() {
+        static const u32 shipped[] = {
+            0xb1507960, 0x0534f104, 0xf1194628, 0x4628ed5a, 0xed5ef119,
+            0x28007960, 0x6fe0d1f6, 0x67e03801};
+        return GuestCodeSpanMatches(0x112a5d88, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -872,6 +880,43 @@ public:
              */
             {0x1112ec58, 0x458268e8, 0xf0e2d303, 0xf0e2d52b, 0xe095d303,
              "LEGO Skybound Cache-Control parser stops after max-age"},
+            /*
+             * Monster Hunter Freedom Unite 1.00.11 (Thumb): the game thread
+             * hands each display list to the main thread and waits for it
+             * (0x2a5d7c) with
+             *     while (busy) { lock(mutex); unlock(mutex); }
+             * The main thread holds that mutex only while it draws the list,
+             * which it picks up on its next 30 fps tick. Until then the lock
+             * is free and the loop spins a performance core without a single
+             * system call: about 3 W on an iPhone 14 Pro for the whole game.
+             * Yield before each try, so guest_yield_backoff.h lets the thread
+             * sleep (200 us at a time). Once the main thread is drawing, the
+             * lock blocks and wakes it as before. As above, a breakpoint set
+             * inside the loop can mix old and new blocks (debugger only):
+             *   2a5d88 ldrb r0, [r4, #5]; cbz r0, 0x2a5da2   (as shipped)
+             *   2a5d8c blx  sched_yield
+             *   2a5d90 add  r0, r4, #0x34; blx pthread_mutex_lock
+             *   2a5d98 add  r0, r4, #0x34; blx pthread_mutex_unlock
+             *   2a5da0 b    0x2a5d88
+             */
+            {0x112a5d8c, 0xb1507960, 0x0534f104, 0xf1194628, 0xedacf119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d90, 0x0534f104, 0xf1194628, 0x4628ed5a, 0x0034f104,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d94, 0xf1194628, 0x4628ed5a, 0xed5ef119, 0xed58f119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d98, 0x4628ed5a, 0xed5ef119, 0x28007960, 0x0034f104,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5d9c, 0xed5ef119, 0x28007960, 0x6fe0d1f6, 0xed5cf119,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
+            {0x112a5da0, 0x28007960, 0x6fe0d1f6, 0x67e03801, 0x6fe0e7f2,
+             "Monster Hunter Freedom Unite yields while it waits for drawing",
+             MonsterHunterDrawSyncCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
