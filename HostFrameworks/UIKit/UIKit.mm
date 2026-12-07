@@ -4878,6 +4878,22 @@ bool LC32ControllerIsMoviePlayer(UIViewController *controller) {
         [controller isKindOfClass:movieController];
 }
 
+/* iOS 6+ turned a landscape-only navigation root and laid its pages out at
+ * 568x320. The navigation view's own children are UIKit's full-size transition
+ * views, so the child checks in LC32LegacyPhoneCanvasGeometryMode take them for
+ * a portrait drawable (DOOM Classic's 568x320 menu pages then showed unturned
+ * and cut off). */
+bool LC32NavigationRootTurnsLandscape(UIViewController *controller) {
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    return [controller isKindOfClass:UINavigationController.class] &&
+        LC32GuestUsesFixedLandscapePhoneCanvas() &&
+        LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
+        policy.constrainsControllerOrientations &&
+        !(policy.declaredOrientations &
+          (UIInterfaceOrientationMaskPortrait |
+           UIInterfaceOrientationMaskPortraitUpsideDown));
+}
+
 LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
         UIViewController *controller) {
     if(LC32ControllerIsMoviePlayer(controller)) {
@@ -4885,6 +4901,11 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
          * subclass the window root. iOS 7 turned that root to landscape like
          * any other; it has no portrait drawable of its own, so the portrait
          * GL canvas would show the landscape movie letterboxed and sideways. */
+        objc_setAssociatedObject(controller, &LC32PhoneCanvasGeometryGuessKey,
+            nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
+    }
+    if(LC32NavigationRootTurnsLandscape(controller)) {
         objc_setAssociatedObject(controller, &LC32PhoneCanvasGeometryGuessKey,
             nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;

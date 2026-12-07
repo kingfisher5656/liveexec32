@@ -1,5 +1,6 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 // Keep graph handles, AudioUnits, and render callbacks in guest address space.
@@ -275,4 +276,15 @@ OSStatus AUGraphIsRunning(AUGraph graph, Boolean *value) {
     if(!graph || !value) return kAudio_ParamError;
     *value = graph->running;
     return noErr;
+}
+
+// Debugging aids that print an AudioToolbox object. Games leave them in
+// release builds (DOOM Classic shows its graph before initializing it). The
+// object can be any kind of handle, so name it without looking inside.
+void CAShowFile(void *object, FILE *file) {
+    if(file) fprintf(file, "CAShow: object %p\n", object);
+}
+
+void CAShow(void *object) {
+    CAShowFile(object, stdout);
 }

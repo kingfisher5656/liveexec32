@@ -57,6 +57,8 @@ int main(void) {
     check("invalid-node", AUGraphNodeInfo(graph, -1, NULL, NULL) == kAUGraphErr_NodeNotFound);
     check("self-connection", AUGraphConnectNodeInput(graph, output, 0, output, 0) == kAUGraphErr_InvalidConnection);
     check("open", AUGraphOpen(graph) == noErr && AUGraphIsOpen(graph, &value) == noErr && value);
+    CAShow(graph);
+    CAShowFile(NULL, stdout);
     check("open-idempotent", AUGraphOpen(graph) == noErr);
     check("node-unit", AUGraphNodeInfo(graph, output, NULL, &unit) == noErr && unit);
     AudioStreamBasicDescription format = {24000, kAudioFormatLinearPCM,
