@@ -2364,6 +2364,43 @@ OSStatus AudioFileGetPropertyInfo(AudioFileID audioFile,
         LC32_AUDIO_U32((uintptr_t)isWritable));
 }
 
+OSStatus AudioFileCountUserData(AudioFileID audioFile,
+                                UInt32 userDataID,
+                                UInt32 *outNumberItems) {
+    if(!audioFile || !outNumberItems) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileCountUserData,
+        LC32_AUDIO_U32((uintptr_t)audioFile),
+        LC32_AUDIO_U32(userDataID),
+        LC32_AUDIO_U32((uintptr_t)outNumberItems));
+}
+
+OSStatus AudioFileGetUserDataSize(AudioFileID audioFile,
+                                  UInt32 userDataID,
+                                  UInt32 index,
+                                  UInt32 *outUserDataSize) {
+    if(!audioFile || !outUserDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileGetUserDataSize,
+        LC32_AUDIO_U32((uintptr_t)audioFile),
+        LC32_AUDIO_U32(userDataID), LC32_AUDIO_U32(index),
+        LC32_AUDIO_U32((uintptr_t)outUserDataSize));
+}
+
+OSStatus AudioFileGetUserData(AudioFileID audioFile,
+                              UInt32 userDataID,
+                              UInt32 index,
+                              UInt32 *ioUserDataSize,
+                              void *outUserData) {
+    if(!audioFile || !ioUserDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFileGetUserData,
+        LC32_AUDIO_U32((uintptr_t)audioFile),
+        LC32_AUDIO_U32(userDataID), LC32_AUDIO_U32(index),
+        LC32_AUDIO_U32((uintptr_t)ioUserDataSize),
+        LC32_AUDIO_U32((uintptr_t)outUserData));
+}
+
 OSStatus AudioFileReadBytes(AudioFileID audioFile,
                             Boolean useCache,
                             SInt64 startingByte,

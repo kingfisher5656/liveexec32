@@ -1,6 +1,8 @@
 #import <OpenAL/OpenAL.h>
 #import <LC32/LC32.h>
 
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -195,9 +197,9 @@ LC32_OPENAL_VOID1(alDisable, ALenum, capability, LC32_OPENAL_WORD(capability))
 LC32_OPENAL_RET1(ALboolean, alIsEnabled, ALenum, capability, LC32_OPENAL_WORD(capability))
 
 const ALchar *alGetString(ALenum param) {
-    /* Expose only the extension whose guest entry point is implemented below. */
+    /* Expose only the extensions whose entry points are implemented here. */
     if (param == AL_EXTENSIONS) {
-        return "AL_EXT_STATIC_BUFFER";
+        return "AL_EXT_STATIC_BUFFER AL_EXT_SOURCE_NOTIFICATIONS";
     }
     return LC32OpenALCopyString(LC32_OPENAL_OP_alGetString,
                                 LC32_OPENAL_WORD(param), 0, 1,
@@ -228,7 +230,8 @@ ALdouble alGetDouble(ALenum param) {
 LC32_OPENAL_RET0(ALenum, alGetError)
 
 ALboolean alIsExtensionPresent(const ALchar *extname) {
-    return extname && strcmp(extname, "AL_EXT_STATIC_BUFFER") == 0;
+    return extname && (strcmp(extname, "AL_EXT_STATIC_BUFFER") == 0 ||
+        strcmp(extname, "AL_EXT_SOURCE_NOTIFICATIONS") == 0);
 }
 
 void *alGetProcAddress(const ALchar *fname) {
@@ -251,7 +254,6 @@ LC32_OPENAL_VOID4(alGetListener3i, ALenum, param, LC32_OPENAL_WORD(param), ALint
 LC32_OPENAL_VOID2(alGetListeneriv, ALenum, param, LC32_OPENAL_WORD(param), ALint *, values, LC32_OPENAL_PTR(values))
 
 LC32_OPENAL_VOID2(alGenSources, ALsizei, n, LC32_OPENAL_WORD(n), ALuint *, sources, LC32_OPENAL_PTR(sources))
-LC32_OPENAL_VOID2(alDeleteSources, ALsizei, n, LC32_OPENAL_WORD(n), const ALuint *, sources, LC32_OPENAL_PTR(sources))
 LC32_OPENAL_RET1(ALboolean, alIsSource, ALuint, sid, LC32_OPENAL_WORD(sid))
 LC32_OPENAL_VOID3(alSourcef, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, param, LC32_OPENAL_WORD(param), ALfloat, value, LC32_OPENAL_FLOAT(value))
 LC32_OPENAL_VOID5(alSource3f, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, param, LC32_OPENAL_WORD(param), ALfloat, value1, LC32_OPENAL_FLOAT(value1), ALfloat, value2, LC32_OPENAL_FLOAT(value2), ALfloat, value3, LC32_OPENAL_FLOAT(value3))
@@ -265,16 +267,8 @@ LC32_OPENAL_VOID3(alGetSourcefv, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, par
 LC32_OPENAL_VOID3(alGetSourcei, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, param, LC32_OPENAL_WORD(param), ALint *, value, LC32_OPENAL_PTR(value))
 LC32_OPENAL_VOID5(alGetSource3i, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, param, LC32_OPENAL_WORD(param), ALint *, value1, LC32_OPENAL_PTR(value1), ALint *, value2, LC32_OPENAL_PTR(value2), ALint *, value3, LC32_OPENAL_PTR(value3))
 LC32_OPENAL_VOID3(alGetSourceiv, ALuint, sid, LC32_OPENAL_WORD(sid), ALenum, param, LC32_OPENAL_WORD(param), ALint *, values, LC32_OPENAL_PTR(values))
-LC32_OPENAL_VOID2(alSourcePlayv, ALsizei, ns, LC32_OPENAL_WORD(ns), const ALuint *, sids, LC32_OPENAL_PTR(sids))
-LC32_OPENAL_VOID2(alSourceStopv, ALsizei, ns, LC32_OPENAL_WORD(ns), const ALuint *, sids, LC32_OPENAL_PTR(sids))
-LC32_OPENAL_VOID2(alSourceRewindv, ALsizei, ns, LC32_OPENAL_WORD(ns), const ALuint *, sids, LC32_OPENAL_PTR(sids))
-LC32_OPENAL_VOID2(alSourcePausev, ALsizei, ns, LC32_OPENAL_WORD(ns), const ALuint *, sids, LC32_OPENAL_PTR(sids))
-LC32_OPENAL_VOID1(alSourcePlay, ALuint, sid, LC32_OPENAL_WORD(sid))
-LC32_OPENAL_VOID1(alSourceStop, ALuint, sid, LC32_OPENAL_WORD(sid))
-LC32_OPENAL_VOID1(alSourceRewind, ALuint, sid, LC32_OPENAL_WORD(sid))
-LC32_OPENAL_VOID1(alSourcePause, ALuint, sid, LC32_OPENAL_WORD(sid))
 LC32_OPENAL_VOID3(alSourceQueueBuffers, ALuint, sid, LC32_OPENAL_WORD(sid), ALsizei, numEntries, LC32_OPENAL_WORD(numEntries), const ALuint *, bids, LC32_OPENAL_PTR(bids))
-LC32_OPENAL_VOID3(alSourceUnqueueBuffers, ALuint, sid, LC32_OPENAL_WORD(sid), ALsizei, numEntries, LC32_OPENAL_WORD(numEntries), ALuint *, bids, LC32_OPENAL_PTR(bids))
+#include "SourceNotifications.h"
 
 LC32_OPENAL_VOID2(alGenBuffers, ALsizei, n, LC32_OPENAL_WORD(n), ALuint *, buffers, LC32_OPENAL_PTR(buffers))
 LC32_OPENAL_VOID2(alDeleteBuffers, ALsizei, n, LC32_OPENAL_WORD(n), const ALuint *, buffers, LC32_OPENAL_PTR(buffers))
@@ -298,10 +292,39 @@ LC32_OPENAL_VOID1(alSpeedOfSound, ALfloat, value, LC32_OPENAL_FLOAT(value))
 LC32_OPENAL_VOID1(alDistanceModel, ALenum, distanceModel, LC32_OPENAL_WORD(distanceModel))
 
 LC32_OPENAL_PTRRET2(ALCcontext *, alcCreateContext, ALCdevice *, device, LC32_OPENAL_PTR(device), const ALCint *, attrlist, LC32_OPENAL_PTR(attrlist))
-LC32_OPENAL_RET1(ALCboolean, alcMakeContextCurrent, ALCcontext *, context, LC32_OPENAL_PTR(context))
+
+ALCboolean alcMakeContextCurrent(ALCcontext *context) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_PTR(context);
+    if (!LC32OpenALWatching) {
+        LC32_OPENAL_CALL(alcMakeContextCurrent);
+        return (ALCboolean)packet.words[0];
+    }
+    /* The watcher asks about the current context's sources only, and may have
+     * gone to sleep while another one (or none) was current. */
+    pthread_mutex_lock(&LC32OpenALWatchLock);
+    LC32_OPENAL_CALL(alcMakeContextCurrent);
+    pthread_cond_signal(&LC32OpenALWatchCondition);
+    pthread_mutex_unlock(&LC32OpenALWatchLock);
+    return (ALCboolean)packet.words[0];
+}
+
 LC32_OPENAL_VOID1(alcProcessContext, ALCcontext *, context, LC32_OPENAL_PTR(context))
 LC32_OPENAL_VOID1(alcSuspendContext, ALCcontext *, context, LC32_OPENAL_PTR(context))
-LC32_OPENAL_VOID1(alcDestroyContext, ALCcontext *, context, LC32_OPENAL_PTR(context))
+
+void alcDestroyContext(ALCcontext *context) {
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_PTR(context);
+    if (!LC32OpenALWatching) {
+        LC32_OPENAL_CALL(alcDestroyContext);
+        return;
+    }
+    pthread_mutex_lock(&LC32OpenALWatchLock);
+    LC32_OPENAL_CALL(alcDestroyContext);
+    LC32OpenALForgetContext(context);
+    pthread_mutex_unlock(&LC32OpenALWatchLock);
+}
+
 LC32_OPENAL_PTRRET0(ALCcontext *, alcGetCurrentContext)
 LC32_OPENAL_PTRRET1(ALCdevice *, alcGetContextsDevice, ALCcontext *, context, LC32_OPENAL_PTR(context))
 LC32_OPENAL_PTRRET1(ALCdevice *, alcOpenDevice, const ALCchar *, devicename, LC32_OPENAL_PTR(devicename))
@@ -432,6 +455,11 @@ static void *LC32OpenALLookupALProc(const char *name) {
     LC32_OPENAL_PROC(alSpeedOfSound);
     LC32_OPENAL_PROC(alDistanceModel);
     LC32_OPENAL_PROC(alBufferDataStatic);
+    /* Apple's framework does not export these; they exist only as procs. */
+    if (strcmp(name, "alSourceAddNotification") == 0)
+        return (void *)(uintptr_t)&LC32OpenALSourceAddNotification;
+    if (strcmp(name, "alSourceRemoveNotification") == 0)
+        return (void *)(uintptr_t)&LC32OpenALSourceRemoveNotification;
     return NULL;
 }
 

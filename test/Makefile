@@ -393,6 +393,7 @@ $(eval $(call lc32_guest_test,lc32-audio-converter,audio_converter.c,AudioToolbo
 $(eval $(call lc32_guest_test,lc32-audio-file-create-packets,audio_file_create_packets.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-file-smoke,audio_file_smoke.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-file-stream,audio_file_stream.c,AudioToolbox CoreFoundation LC32))
+$(eval $(call lc32_guest_test,lc32-audio-file-user-data,audio_file_user_data.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-ext-audio-file-wrap,ext_audio_file_wrap.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-queue-input,audio_queue_input.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-queue-output,audio_queue_output.c,AudioToolbox CoreFoundation LC32))
@@ -541,6 +542,7 @@ $(eval $(call lc32_guest_test,lc32-coregraphics-layer,coregraphics_layer.c,CoreG
 $(eval $(call lc32_guest_test,lc32-coregraphics-queries,coregraphics_queries.c,CoreGraphics CoreFoundation Foundation))
 $(eval $(call lc32_guest_test,lc32-openal-smoke,openal_smoke.c,OpenAL))
 $(eval $(call lc32_guest_test,lc32-openal-streaming,openal_streaming.c,OpenAL))
+$(eval $(call lc32_guest_test,lc32-openal-notifications,openal_notifications.c,OpenAL))
 $(eval $(call lc32_guest_test,lc32-opengles-smoke,opengles_smoke.m opengles_es1_smoke.m opengles_es3_smoke.m opengles_drawable_smoke.m,Foundation OpenGLES QuartzCore))
 $(eval $(call lc32_guest_test,lc32-opengles-drawable,opengles_drawable_smoke.m,Foundation OpenGLES QuartzCore))
 lc32-opengles-drawable_CFLAGS += -DLC32_DRAWABLE_STANDALONE=1

@@ -2563,6 +2563,82 @@ OSStatus DispatchAudioFileGetProperty(
     return status;
 }
 
+/* Chunks and atoms outside the audio data ('smpl' loop points in a WAV).
+ * The payload is raw file bytes, so it needs no 32-bit translation. */
+OSStatus DispatchAudioFileCountUserData(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 3)) return kAudio_ParamError;
+    auto entry = FindAudioFile(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+    UInt32 count = 0;
+    OSStatus status;
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        if(!entry->file) return kAudio_ParamError;
+        status = AudioFileCountUserData(entry->file, SlotU32(call, 1), &count);
+    }
+    if(status != noErr) return status;
+    return WriteGuestU32(SlotU32(call, 2), count) ? noErr : kAudio_ParamError;
+}
+
+OSStatus DispatchAudioFileGetUserDataSize(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 4)) return kAudio_ParamError;
+    auto entry = FindAudioFile(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+    UInt32 size = 0;
+    OSStatus status;
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        if(!entry->file) return kAudio_ParamError;
+        status = AudioFileGetUserDataSize(entry->file, SlotU32(call, 1),
+            SlotU32(call, 2), &size);
+    }
+    if(status != noErr) return status;
+    return WriteGuestU32(SlotU32(call, 3), size) ? noErr : kAudio_ParamError;
+}
+
+OSStatus DispatchAudioFileGetUserData(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5)) return kAudio_ParamError;
+    auto entry = FindAudioFile(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+
+    u32 requestedSize = 0;
+    if(!ReadGuestU32(SlotU32(call, 3), requestedSize) ||
+       (requestedSize && !SlotU32(call, 4))) {
+        return kAudio_ParamError;
+    }
+    std::vector<uint8_t> bytes;
+    UInt32 capacity = 0;
+    UInt32 returnedSize = 0;
+    OSStatus status;
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        if(!entry->file) return kAudio_ParamError;
+        // The guest's size is only its buffer's capacity; stage no more than
+        // the chunk holds.
+        UInt32 chunkSize = 0;
+        status = AudioFileGetUserDataSize(entry->file, SlotU32(call, 1),
+            SlotU32(call, 2), &chunkSize);
+        if(status != noErr) return status;
+        capacity = std::min<UInt32>(requestedSize, chunkSize);
+        if(capacity > kMaximumAudioBytes) return kAudio_ParamError;
+        bytes.resize(capacity ? capacity : 1);
+        returnedSize = capacity;
+        status = AudioFileGetUserData(entry->file, SlotU32(call, 1),
+            SlotU32(call, 2), &returnedSize, bytes.data());
+    }
+    if(status != noErr) return status;
+    if(returnedSize > capacity ||
+       !WriteGuestU32(SlotU32(call, 3), returnedSize) ||
+       (returnedSize && !WriteGuestBytes(SlotU32(call, 4), returnedSize,
+           bytes.data()))) {
+        return kAudio_ParamError;
+    }
+    return noErr;
+}
+
 OSStatus DispatchAudioFileReadBytes(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 5)) return kAudio_ParamError;
@@ -4424,6 +4500,15 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioFileGetPropertyInfo:
             return static_cast<u32>(
                 DispatchAudioFileGetPropertyInfo(call));
+        case LC32AudioToolboxOpAudioFileCountUserData:
+            return static_cast<u32>(
+                DispatchAudioFileCountUserData(call));
+        case LC32AudioToolboxOpAudioFileGetUserDataSize:
+            return static_cast<u32>(
+                DispatchAudioFileGetUserDataSize(call));
+        case LC32AudioToolboxOpAudioFileGetUserData:
+            return static_cast<u32>(
+                DispatchAudioFileGetUserData(call));
         case LC32AudioToolboxOpAudioFileReadPackets:
             return static_cast<u32>(
                 DispatchAudioFileReadPackets(call));

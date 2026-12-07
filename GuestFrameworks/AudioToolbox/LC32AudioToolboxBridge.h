@@ -105,6 +105,9 @@ typedef enum : uint32_t {
     LC32AudioToolboxOpAudioSessionSetActiveWithFlags = 64,
     LC32AudioToolboxOpAudioFileWritePackets = 65,
     LC32AudioToolboxOpAudioConverterReset = 66,
+    LC32AudioToolboxOpAudioFileCountUserData = 67,
+    LC32AudioToolboxOpAudioFileGetUserDataSize = 68,
+    LC32AudioToolboxOpAudioFileGetUserData = 69,
 } LC32AudioToolboxOpcode;
 
 #endif

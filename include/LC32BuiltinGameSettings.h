@@ -34,6 +34,11 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * screen, its menus keep a 320x480 box while the HUD and back button
      * follow the screen edges, and levels draw in the top-left corner. */
     {"com.chillingo.cuttherope", "LC32_ASPECT", "original"},
+    /* Monster Hunter Freedom Unite 1.00.11 draws its UI at a fixed 2 pixels
+     * per unit. At 3x on a full-screen iPhone the text is tiny and so much of
+     * the Terms of Use fits on a page that its glyphs overflow the game's
+     * 64K-word display list (assert in setPacketBufferPtr, ge.cpp:813). */
+    {"jp.co.capcom.mhp2gwd", "LC32_CANVAS_SCALE", "2"},
     /* Epic Zen Garden (Unreal Engine 4, 30 MB executable): startup code
      * alone overflows the default 32 MiB JIT cache several times. */
     {"com.epicgames.ZenGarden", "LC32_JIT_CACHE_MB", "64"},

@@ -1033,9 +1033,8 @@ static void AddLegacyBundleNameCandidate(std::vector<std::string> &names,
 static void ExposeLegacyBundleInHome(const std::string &guestHome,
                                      const char *executablePath,
                                      uint32_t sdkVersion) {
-    if(sdkVersion >= 0x00080000 || guestHome.empty() ||
-            guestHome == "/" || executablePath == nullptr ||
-            executablePath[0] != '/') {
+    if(guestHome.empty() || guestHome == "/" ||
+            executablePath == nullptr || executablePath[0] != '/') {
         return;
     }
     const std::string executable(executablePath);
@@ -1077,7 +1076,10 @@ static void ExposeLegacyBundleInHome(const std::string &guestHome,
     // data through it as well: Assassin's Creed chdir()s to the bundle URL
     // minus its last component and opens "<cwd>/AssassinsCreed.app/UK.bar".
     // LiveContainer's folder holds com.gameloft.AssassinsCreed.app instead,
-    // so the bundle's parent needs the same names as HOME.
+    // so the bundle's parent needs the same names as HOME. The bundle kept
+    // its own name in iOS 8+ too: Monster Hunter Freedom Unite (SDK 8.4) loads
+    // its shaders from <resourcePath>/../<CFBundleName>.app/hxWelldoneShader
+    // and reads a null program when they are missing.
     const size_t bundleSlash = bundle.find_last_of('/');
     const std::string bundleParent = bundleSlash != std::string::npos &&
         bundleSlash != 0 ? bundle.substr(0, bundleSlash) : std::string();
@@ -1094,7 +1096,8 @@ static void ExposeLegacyBundleInHome(const std::string &guestHome,
             folders.push_back("/private" + folder);
         }
     };
-    addFolder(guestHome);
+    // From iOS 8 on the bundle no longer sat in HOME.
+    if(sdkVersion < 0x00080000) addFolder(guestHome);
     addFolder(bundleParent);
     std::vector<std::string> added;
     std::string besideBundle;
