@@ -6386,6 +6386,124 @@ extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window) {
         LC32WindowHasGuestPortraitCanvasSize(LC32NativeViewLayer(window));
 }
 
+/* LegacyMoviePlayer.mm: iPhone OS 3-5 turned a controller's view placed
+ * straight in a rootless window to the landscape side it accepted. Top Gear
+ * Stunt School adds its IntroViewController's view to its window that way and
+ * puts a 480x320 movie into it. Current UIKit only turns the window's root,
+ * so the logos stayed upright in the game's portrait canvas: sideways to the
+ * player and cut off at one end of the screen. Give a view holding contentSize
+ * (the canvas turned landscape, or the 480x320 screen centred in a larger
+ * one) the turn it had. Call again while it is shown; the side can change. */
+enum LC32CanvasControllerTurn {  // Also in LegacyMoviePlayer.mm.
+    LC32CanvasControllerTurnNone,
+    LC32CanvasControllerTurnPending,
+    LC32CanvasControllerTurnApplied,
+};
+extern "C" LC32CanvasControllerTurn LC32TurnControllerViewInGuestCanvas(
+        UIView *view, CGSize contentSize) {
+    UIView *superview = view ? LC32NativeViewSuperview(view) : nil;
+    if(![superview isKindOfClass:UIWindow.class] ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000)
+        return LC32CanvasControllerTurnNone;
+    UIWindow *window = (UIWindow *)superview;
+    const CGSize canvas = {LC32GuestPhoneCanvasShortEdge(),
+                           LC32GuestPhoneCanvasLongEdge()};
+    const auto contentIs = [&](CGFloat width, CGFloat height) {
+        return fabs(contentSize.width - width) < 0.5 &&
+            fabs(contentSize.height - height) < 0.5;
+    };
+    // A renderer keeps its portrait drawable; the game turns its picture.
+    if(!LC32WindowUsesRootlessPhoneCanvas(window) ||
+            !(contentIs(canvas.height, canvas.width) ||
+              contentIs(480, 320)) ||
+            LC32LayerContainsRenderer(LC32NativeViewLayer(view)))
+        return LC32CanvasControllerTurnNone;
+    UIResponder *owner = view.nextResponder;
+    if(![owner isKindOfClass:UIViewController.class] ||
+            !LC32ObjectUsesGuestClass(owner))
+        return LC32CanvasControllerTurnNone;
+    UIViewController *controller = (UIViewController *)owner;
+    SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
+    if(controller.presentingViewController ||
+            controller.parentViewController ||
+            !LC32GuestClassHierarchyDefinesSelector(
+                object_getClass(controller), should))
+        return LC32CanvasControllerTurnNone;
+    // Only the untouched view, or one still turned as we left it.
+    static const void *const appliedKey = &appliedKey;
+    NSValue *applied = objc_getAssociatedObject(view, appliedKey);
+    const CGAffineTransform current = LC32NativeViewTransform(view);
+    if(!LC32TransformNearlyEquals(current, applied
+            ? applied.CGAffineTransformValue : CGAffineTransformIdentity))
+        return LC32CanvasControllerTurnNone;
+
+    UIInterfaceOrientation side = UIInterfaceOrientationUnknown;
+    const CGRect windowBounds = LC32NativeViewBounds(window);
+    if(windowBounds.size.width > windowBounds.size.height) {
+        /* The canvas is turned inside an upright landscape window
+         * (LC32FitLegacyDirectWindowLayers): undo that turn. */
+        const CATransform3D turn =
+            LC32NativeViewLayer(window).sublayerTransform;
+        if(fabs(turn.m12) > 0.01 && fabs(turn.m11) < 0.01)
+            side = turn.m12 < 0 ? UIInterfaceOrientationLandscapeRight
+                                : UIInterfaceOrientationLandscapeLeft;
+    } else {
+        /* The player turns a portrait-hosted canvas with the phone; without
+         * a sideways reading use the side the game draws for. */
+        const UIDeviceOrientation device = UIDevice.currentDevice.orientation;
+        const bool hosted = LC32WindowIsPortraitHosted(window);
+        if(hosted && UIDeviceOrientationIsLandscape(device)) {
+            side = (UIInterfaceOrientation)device;  // Same raw values.
+        } else {
+            side = (UIInterfaceOrientation)
+                LC32UIKitGuestRootlessStatusBarSide();
+            if(!UIInterfaceOrientationIsLandscape(side))
+                side = hosted ? LC32PortraitHostedLandscapeSide()
+                              : LC32LegacyTargetOrientation(nil);
+        }
+    }
+    if(!UIInterfaceOrientationIsLandscape(side) ||
+            !LC32CanQueryGuestOrientation())
+        return LC32CanvasControllerTurnPending;
+    const CGAffineTransform target = CGAffineTransformMakeRotation(
+        side == UIInterfaceOrientationLandscapeLeft ? -M_PI_2 : M_PI_2);
+    const CGRect bounds = {CGPointZero, contentSize};
+    const CGPoint center = {canvas.width * 0.5, canvas.height * 0.5};
+    const bool turned = applied && LC32TransformNearlyEquals(current, target);
+    if(turned && CGRectEqualToRect(LC32NativeViewBounds(view), bounds) &&
+            CGPointEqualToPoint(LC32NativeViewCenter(view), center))
+        return LC32CanvasControllerTurnApplied;
+    if(!turned) {
+        BOOL accepted;
+        {
+            LC32GuestOrientationQueryScope queryScope;
+            accepted = ((BOOL (*)(id, SEL, UIInterfaceOrientation))
+                objc_msgSend)(controller, should, side);
+        }
+        if(!accepted) return applied ? LC32CanvasControllerTurnApplied
+                                     : LC32CanvasControllerTurnNone;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    LC32NativeSetViewAutoresizingMask(view, UIViewAutoresizingNone);
+    LC32NativeSetViewTransform(view, target);
+    // The app sized its content for the turned view already.
+    const BOOL autoresizes = view.autoresizesSubviews;
+    view.autoresizesSubviews = NO;
+    LC32NativeSetViewBounds(view, bounds);
+    view.autoresizesSubviews = autoresizes;
+    LC32NativeSetViewCenter(view, center);
+    [CATransaction commit];
+    objc_setAssociatedObject(view, appliedKey,
+        [NSValue valueWithCGAffineTransform:target],
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if(!turned)
+        fprintf(stderr, "LC32: %s view turned in the game canvas "
+            "(%.0fx%.0f, side %ld)\n", object_getClassName(controller),
+            bounds.size.width, bounds.size.height, (long)side);
+    return LC32CanvasControllerTurnApplied;
+}
+
 /* LegacyMoviePlayer.mm: the landscape phone canvas (the fixed 480x320 screen
  * a landscape game draws into upright) of a canvas container window, or nil.
  * A portrait canvas the game turns in its projection does not count. */

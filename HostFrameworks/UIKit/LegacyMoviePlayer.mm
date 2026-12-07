@@ -14,6 +14,14 @@ extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
 extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
+/* UIKit.mm: Pending while the canvas or the game cannot tell the side yet. */
+enum LC32CanvasControllerTurn {
+    LC32CanvasControllerTurnNone,
+    LC32CanvasControllerTurnPending,
+    LC32CanvasControllerTurnApplied,
+};
+extern "C" LC32CanvasControllerTurn LC32TurnControllerViewInGuestCanvas(
+    UIView *view, CGSize contentSize);
 
 /* Where an embedded movie presenter's view was when its movie's dismissal
  * started (see LC32NoteEmbeddedMoviePresenterDismissal). */
@@ -311,6 +319,8 @@ void LC32RunMovieAutoDismiss(id player) {
 }
 
 void LC32RemoveMovieOverlay(id player);
+// The timer of LC32KeepMovieContainerTurned; it ends once this is cleared.
+const void *LC32MovieContainerTurnTimerKey = &LC32MovieContainerTurnTimerKey;
 
 /*
  * iPhone OS's -stop stopped playback. Current MediaPlayer's only detaches its
@@ -355,6 +365,8 @@ void LC32LegacyMoviePlayerStop(id self, SEL cmd) {
     const bool postFinish = LC32GameProfileMovieStopPostsFinish() &&
         !objc_getAssociatedObject(self, LC32MoviePlayerFinishedKey);
     LC32RemoveMovieOverlay(self);
+    objc_setAssociatedObject(self, LC32MovieContainerTurnTimerKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     LC32StopMoviePlayerNatively(self);
     bool replayed = false;
     if(postFinish &&
@@ -1012,6 +1024,62 @@ void LC32FitUnsizedControllerMovie(id player, bool delayed) {
         "window (%.0fx%.0f)\n", given.width, given.height);
 }
 
+/*
+ * A movie the size of the landscape screen inside the view of a controller the
+ * app put straight in its window (Top Gear Stunt School's BBC and Resolution
+ * logos): turn that view as iPhone OS 3-5 did, and keep it turned to the
+ * player's side while the movie is up (LC32TurnControllerViewInGuestCanvas).
+ */
+LC32CanvasControllerTurn LC32TurnMovieContainer(id player) {
+    if(!player || LC32MoviePlayerWasStopped(player) ||
+            objc_getAssociatedObject(player, LC32MoviePlayerFinishedKey) ||
+            ![player respondsToSelector:@selector(view)])
+        return LC32CanvasControllerTurnNone;
+    UIView *movieView = ((UIView *(*)(id, SEL))objc_msgSend)(
+        player, @selector(view));
+    if(!movieView.superview ||
+            !CGAffineTransformIsIdentity(movieView.transform) ||
+            !CGPointEqualToPoint(movieView.frame.origin, CGPointZero))
+        return LC32CanvasControllerTurnNone;
+    return LC32TurnControllerViewInGuestCanvas(
+        movieView.superview, movieView.bounds.size);
+}
+
+void LC32KeepMovieContainerTurned(id player) {
+    if(!player ||
+            objc_getAssociatedObject(player, LC32MovieContainerTurnTimerKey) ||
+            LC32TurnMovieContainer(player) == LC32CanvasControllerTurnNone)
+        return;
+    __weak id weakPlayer = player;
+    __block int pending = 0;
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES
+        block:^(NSTimer *timer) {
+            id current = weakPlayer;
+            // -stop (or a newer timer) has taken this one's place.
+            if(!current || objc_getAssociatedObject(current,
+                    LC32MovieContainerTurnTimerKey) != timer) {
+                [timer invalidate];
+                return;
+            }
+            const LC32CanvasControllerTurn turn =
+                LC32TurnMovieContainer(current);
+            if(turn == LC32CanvasControllerTurnApplied) {
+                pending = 0;
+                return;
+            }
+            if(turn == LC32CanvasControllerTurnPending && ++pending < 50)
+                return;  // 5 s
+            [timer invalidate];
+            if(objc_getAssociatedObject(current,
+                    LC32MovieContainerTurnTimerKey) == timer)
+                objc_setAssociatedObject(current,
+                    LC32MovieContainerTurnTimerKey, nil,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }];
+    objc_setAssociatedObject(player, LC32MovieContainerTurnTimerKey, timer,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 bool LC32KeepMovieInGameWindow(id player, BOOL fullscreen) {
     if(!player) return false;
     if(!fullscreen) {
@@ -1058,17 +1126,20 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     objc_setAssociatedObject(self, LC32MoviePlayerFinishedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL))LC32OriginalMoviePlayerPlay)(self, cmd);
-    if(NSThread.isMainThread) {
+    const bool startedOffMain = !NSThread.isMainThread;
+    if(!startedOffMain) {
         LC32FitUnsizedControllerMovie(self, false);
         LC32TurnMovieInGameCanvas(self);
         // Once, as the app starts it: never over a later stop or relayout.
         LC32FillGuestCanvasWithMovie(self);
+        LC32KeepMovieContainerTurned(self);
     }
     __weak id weakPlayer = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, LC32StandaloneMovieDelay),
         dispatch_get_main_queue(), ^{
             LC32FitUnsizedControllerMovie(weakPlayer, true);
             LC32TurnMovieInGameCanvas(weakPlayer);
+            if(startedOffMain) LC32KeepMovieContainerTurned(weakPlayer);
             LC32ShowStandaloneMovie(weakPlayer);
         });
 }
