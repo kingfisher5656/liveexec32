@@ -1934,6 +1934,29 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGContextSetLineWidth(context, SlotCGFloat(call, 1));
             return 1;
         }
+        case LC32CoreGraphicsOpContextSetLineDash: {
+            if(!RequireCoreGraphicsSlots(call, 4)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            if(!context) return 0;
+            const CGFloat phase = SlotCGFloat(call, 1);
+            const u32 lengthsAddress = SlotU32(call, 2);
+            const u32 count = SlotU32(call, 3);
+            if(!count || !lengthsAddress) {
+                CGContextSetLineDash(context, phase, nullptr, 0);
+                return 1;
+            }
+            if(count > 4096) return 0;
+            std::vector<float> guestLengths(count);
+            if(Dynarmic_mem_1read(lengthsAddress,
+                    static_cast<size_t>(count) * sizeof(float),
+                    reinterpret_cast<char *>(guestLengths.data())) != 0) {
+                return 0;
+            }
+            std::vector<CGFloat> hostLengths(count);
+            for(u32 i = 0; i < count; i++) hostLengths[i] = guestLengths[i];
+            CGContextSetLineDash(context, phase, hostLengths.data(), count);
+            return 1;
+        }
         case LC32CoreGraphicsOpContextSetAllowsAntialiasing: {
             if(!RequireCoreGraphicsSlots(call, 2)) return 0;
             CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
@@ -2037,6 +2060,33 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGDataProviderRef provider = image
                 ? CGImageGetDataProvider(image) : nullptr;
             return provider ? [(id)provider guest_self] : 0;
+        }
+        case LC32CoreGraphicsOpPathAddArc: {
+            if(!RequireCoreGraphicsSlots(call, 14)) return 0;
+            CGMutablePathRef path =
+                SlotHostObject<CGMutablePathRef>(call, 0);
+            if(!path) return 0;
+            CGAffineTransform transformStorage;
+            const CGAffineTransform *transform;
+            if(!SlotOptionalTransform(call, 1, 2, transformStorage,
+                    transform)) return 0;
+            CGPathAddArc(path, transform,
+                SlotCGFloat(call, 8), SlotCGFloat(call, 9),
+                SlotCGFloat(call, 10), SlotCGFloat(call, 11),
+                SlotCGFloat(call, 12), SlotU32(call, 13) != 0);
+            return 1;
+        }
+        case LC32CoreGraphicsOpPathCreateWithRect: {
+            if(!RequireCoreGraphicsSlots(call, 11)) return 0;
+            CGAffineTransform transformStorage;
+            const CGAffineTransform *transform;
+            if(!SlotOptionalTransform(call, 0, 1, transformStorage,
+                    transform)) return 0;
+            const CGRect rect = CGRectMake(
+                SlotCGFloat(call, 7), SlotCGFloat(call, 8),
+                SlotCGFloat(call, 9), SlotCGFloat(call, 10));
+            CGPathRef path = CGPathCreateWithRect(rect, transform);
+            return path ? LC32GuestObjectForOwnedHostObject(path) : 0;
         }
         case LC32CoreGraphicsOpPathAddArcToPoint:
         case LC32CoreGraphicsOpPathAddCurveToPoint:

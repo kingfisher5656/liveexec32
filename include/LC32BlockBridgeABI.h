@@ -49,6 +49,7 @@ typedef enum LC32GuestBlockValueKind {
     LC32GuestBlockValueUnsigned64 = 6,
     LC32GuestBlockValueRange = 7,
     LC32GuestBlockValueCharPointer = 8,
+    LC32GuestBlockValueObjectPointer = 9,
 } LC32GuestBlockValueKind;
 
 typedef struct LC32GuestBlockCallbackArgument {

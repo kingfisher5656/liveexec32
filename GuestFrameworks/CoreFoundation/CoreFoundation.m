@@ -1,5 +1,6 @@
 #import <LC32/LC32.h>
 #import <CoreFoundation/CoreFoundation+LC32.h>
+#import "LC32CFAllocator.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1049,10 +1050,12 @@ void CFURLStopAccessingSecurityScopedResource(CFURLRef url) {
 }
 
 void CFRelease(CFTypeRef ref) {
+    if(!ref || LC32CFAllocatorIsBuiltin((CFAllocatorRef)ref)) return;
     [(id)ref release];
 }
 
 CFTypeRef CFRetain(CFTypeRef ref) {
+    if(ref && LC32CFAllocatorIsBuiltin((CFAllocatorRef)ref)) return ref;
     return [(id)ref retain];
 }
 

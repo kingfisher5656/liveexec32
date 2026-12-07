@@ -4,8 +4,11 @@
 #include "../../GuestFrameworks/Accelerate/LC32AccelerateBridge.h"
 
 #include <algorithm>
+#include <mutex>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -151,4 +154,228 @@ extern "C" uint32_t LC32_Accelerate_Dispatch(uint32_t operation, uint32_t guestC
         index += count;
     }
     return !reduction || WriteFloat(call.output, total);
+}
+
+namespace {
+
+std::mutex FFTSetupCacheMutex;
+std::unordered_map<uint64_t, FFTSetup> FFTSetupCache;
+
+FFTSetup CachedFFTSetup(uint32_t log2n, uint32_t radix) {
+    const uint64_t key = (uint64_t(radix) << 32) | log2n;
+    std::lock_guard<std::mutex> lock(FFTSetupCacheMutex);
+    auto it = FFTSetupCache.find(key);
+    if(it != FFTSetupCache.end()) return it->second;
+    FFTSetup setup = vDSP_create_fftsetup(log2n, static_cast<FFTRadix>(radix));
+    if(setup) FFTSetupCache[key] = setup;
+    return setup;
+}
+
+} // namespace
+
+extern "C" uint32_t LC32_Accelerate_FFT2D_ZRIPT(uint32_t guestCall, uint32_t, uint32_t) {
+    LC32AccelerateFFT2DCall call;
+    if(!Range(guestCall, sizeof(call)) ||
+            !read_guest_memory_with_permissions(guestCall, &call, sizeof(call), PROT_READ) ||
+            call.version != LC32AccelerateABIVersion) {
+        return 0;
+    }
+    if(call.setupLog2n > 20 || call.log2n0 == 0 ||
+            call.log2n0 > call.setupLog2n || call.log2n1 > call.setupLog2n ||
+            call.log2n0 + call.log2n1 > 24 ||
+            call.ic0 == 0 ||
+            (call.direction != kFFTDirection_Forward &&
+             call.direction != kFFTDirection_Inverse)) {
+        return 0;
+    }
+    if(call.setupRadix != kFFTRadix2 && call.setupRadix != kFFTRadix3 &&
+            call.setupRadix != kFFTRadix5) {
+        return 0;
+    }
+
+    const uint64_t halfN0 = uint64_t(1) << (call.log2n0 - 1);
+    const uint64_t n1 = uint64_t(1) << call.log2n1;
+    const uint64_t totalElements = halfN0 * n1;
+    if(totalElements == 0 || totalElements > (8u << 20)) return 0;
+
+    const int64_t ic1 = call.ic1 == 0
+        ? int64_t(call.ic0) * int64_t(halfN0)
+        : int64_t(call.ic1);
+
+    auto computeRowAddr = [](uint32_t base, int64_t rowStride, uint64_t row,
+                             uint32_t &out) -> bool {
+        if(!Range(base, FloatBytes)) return false;
+        if(row == 0 || rowStride == 0) {
+            out = base;
+            return true;
+        }
+        if(rowStride > 0) {
+            const uint64_t maxFloats =
+                (UINT32_MAX - (FloatBytes - 1) - base) / FloatBytes;
+            if(static_cast<uint64_t>(rowStride) > maxFloats / row) return false;
+            out = static_cast<uint32_t>(
+                uint64_t(base) + static_cast<uint64_t>(rowStride) * row * FloatBytes);
+            return true;
+        }
+        const uint64_t absStride = static_cast<uint64_t>(-rowStride);
+        const uint64_t maxBackFloats = (base - 1) / FloatBytes;
+        if(absStride > maxBackFloats / row) return false;
+        out = static_cast<uint32_t>(uint64_t(base) - absStride * row * FloatBytes);
+        return true;
+    };
+
+    // Validate all guest row bounds before reading or mutating memory.
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !VectorRange(rowReal, call.ic0, static_cast<uint32_t>(halfN0)) ||
+                !VectorRange(rowImag, call.ic0, static_cast<uint32_t>(halfN0))) {
+            return 0;
+        }
+    }
+
+    FFTSetup setup = CachedFFTSetup(call.setupLog2n, call.setupRadix);
+    if(!setup) return 0;
+
+    std::vector<float> realBuf(totalElements);
+    std::vector<float> imagBuf(totalElements);
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !Gather(rowReal, call.ic0, 0, static_cast<uint32_t>(halfN0), 0.0f,
+                    realBuf.data() + row * halfN0) ||
+                !Gather(rowImag, call.ic0, 0, static_cast<uint32_t>(halfN0), 0.0f,
+                    imagBuf.data() + row * halfN0)) {
+            return 0;
+        }
+    }
+
+    DSPSplitComplex split = { realBuf.data(), imagBuf.data() };
+    vDSP_fft2d_zrip(setup, &split, 1, 0, call.log2n0, call.log2n1,
+        static_cast<FFTDirection>(call.direction));
+
+    for(uint64_t row = 0; row < n1; ++row) {
+        uint32_t rowReal = 0;
+        uint32_t rowImag = 0;
+        if(!computeRowAddr(call.realp, ic1, row, rowReal) ||
+                !computeRowAddr(call.imagp, ic1, row, rowImag) ||
+                !Scatter(rowReal, call.ic0, 0, static_cast<uint32_t>(halfN0),
+                    realBuf.data() + row * halfN0) ||
+                !Scatter(rowImag, call.ic0, 0, static_cast<uint32_t>(halfN0),
+                    imagBuf.data() + row * halfN0)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" uint32_t LC32_Accelerate_vImageBoxConvolve_ARGB8888(
+        uint32_t guestCall, uint32_t, uint32_t) {
+    LC32AccelerateBoxConvolveCall call;
+    if(!Range(guestCall, sizeof(call)) ||
+            !read_guest_memory_with_permissions(guestCall, &call, sizeof(call), PROT_READ) ||
+            call.version != LC32AccelerateABIVersion) {
+        return static_cast<uint32_t>(static_cast<int32_t>(kvImageInvalidParameter));
+    }
+
+    const Pixel_8888 *bg = call.hasBackgroundColor ? &call.backgroundColor : nullptr;
+    if(call.flags & kvImageGetTempBufferSize) {
+        vImage_Buffer srcBuf = { nullptr, call.srcHeight, call.srcWidth, call.srcRowBytes };
+        vImage_Buffer destBuf = { nullptr, call.destHeight, call.destWidth, call.destRowBytes };
+        const vImage_Error result = vImageBoxConvolve_ARGB8888(
+            &srcBuf, &destBuf, nullptr,
+            call.srcOffsetX, call.srcOffsetY,
+            call.kernelHeight, call.kernelWidth,
+            bg ? *bg : nullptr, call.flags);
+        return static_cast<uint32_t>(static_cast<int32_t>(result));
+    }
+
+    if(!call.srcData || !call.destData) {
+        return static_cast<uint32_t>(static_cast<int32_t>(kvImageNullPointerArgument));
+    }
+    if(call.srcWidth == 0 || call.srcHeight == 0 ||
+            call.destWidth == 0 || call.destHeight == 0 ||
+            uint64_t(call.srcOffsetX) + call.destWidth > call.srcWidth ||
+            uint64_t(call.srcOffsetY) + call.destHeight > call.srcHeight) {
+        return static_cast<uint32_t>(static_cast<int32_t>(kvImageRoiLargerThanInputBuffer));
+    }
+    constexpr uint64_t MaxImageBytes = 256u << 20;
+    const uint64_t srcRowBytesTight = uint64_t(call.srcWidth) * 4;
+    const uint64_t destRowBytesTight = uint64_t(call.destWidth) * 4;
+    if(call.srcRowBytes < srcRowBytesTight || call.destRowBytes < destRowBytesTight) {
+        return static_cast<uint32_t>(static_cast<int32_t>(kvImageInvalidRowBytes));
+    }
+
+    // Copy only the ROI plus kernel half-width halo from guest memory so small
+    // regions of large panoramas do not allocate or touch the entire source.
+    const uint64_t padX = call.kernelWidth / 2;
+    const uint64_t padY = call.kernelHeight / 2;
+    const uint64_t cropX0 = call.srcOffsetX > padX ? call.srcOffsetX - padX : 0;
+    const uint64_t cropY0 = call.srcOffsetY > padY ? call.srcOffsetY - padY : 0;
+    const uint64_t cropX1 = std::min<uint64_t>(
+        call.srcWidth, uint64_t(call.srcOffsetX) + call.destWidth + padX);
+    const uint64_t cropY1 = std::min<uint64_t>(
+        call.srcHeight, uint64_t(call.srcOffsetY) + call.destHeight + padY);
+    const uint64_t cropWidth = cropX1 - cropX0;
+    const uint64_t cropHeight = cropY1 - cropY0;
+    const uint64_t cropRowBytesTight = cropWidth * 4;
+    const uint64_t cropSrcPackedBytes = cropHeight * cropRowBytesTight;
+    const uint64_t destPackedBytes = uint64_t(call.destHeight) * destRowBytesTight;
+    const uint64_t lastCropRowEnd = uint64_t(call.srcData) +
+        (cropY1 - 1) * uint64_t(call.srcRowBytes) + cropX1 * 4;
+    const uint64_t destSpan = uint64_t(call.destHeight - 1) * call.destRowBytes + destRowBytesTight;
+    if(cropSrcPackedBytes > MaxImageBytes || destPackedBytes > MaxImageBytes ||
+            lastCropRowEnd > uint64_t(UINT32_MAX) + 1 ||
+            destSpan > UINT32_MAX ||
+            !Range(call.destData, static_cast<uint32_t>(destSpan))) {
+        return static_cast<uint32_t>(static_cast<int32_t>(kvImageBufferSizeMismatch));
+    }
+
+    std::vector<uint8_t> hostSrc(cropSrcPackedBytes);
+    for(uint64_t row = 0; row < cropHeight; ++row) {
+        const uint32_t rowAddr = static_cast<uint32_t>(
+            uint64_t(call.srcData) + (cropY0 + row) * uint64_t(call.srcRowBytes) +
+            cropX0 * 4);
+        if(!read_guest_memory_with_permissions(rowAddr,
+                hostSrc.data() + row * cropRowBytesTight,
+                static_cast<size_t>(cropRowBytesTight), PROT_READ)) {
+            return static_cast<uint32_t>(static_cast<int32_t>(kvImageInvalidParameter));
+        }
+    }
+
+    std::vector<uint8_t> hostDest(destPackedBytes);
+    vImage_Buffer srcBuf = {
+        hostSrc.data(),
+        static_cast<vImagePixelCount>(cropHeight),
+        static_cast<vImagePixelCount>(cropWidth),
+        static_cast<size_t>(cropRowBytesTight),
+    };
+    vImage_Buffer destBuf = {
+        hostDest.data(), call.destHeight, call.destWidth,
+        static_cast<size_t>(destRowBytesTight),
+    };
+    const vImage_Error result = vImageBoxConvolve_ARGB8888(
+        &srcBuf, &destBuf, nullptr,
+        static_cast<vImagePixelCount>(call.srcOffsetX - cropX0),
+        static_cast<vImagePixelCount>(call.srcOffsetY - cropY0),
+        call.kernelHeight, call.kernelWidth,
+        bg ? *bg : nullptr, call.flags);
+    if(result != kvImageNoError) {
+        return static_cast<uint32_t>(static_cast<int32_t>(result));
+    }
+
+    for(uint32_t row = 0; row < call.destHeight; ++row) {
+        const uint32_t rowAddr = static_cast<uint32_t>(
+            uint64_t(call.destData) + uint64_t(row) * call.destRowBytes);
+        if(!write_guest_memory_with_permissions(rowAddr,
+                hostDest.data() + uint64_t(row) * destRowBytesTight,
+                static_cast<size_t>(destRowBytesTight), PROT_WRITE)) {
+            return static_cast<uint32_t>(static_cast<int32_t>(kvImageInvalidParameter));
+        }
+    }
+    return static_cast<uint32_t>(kvImageNoError);
 }

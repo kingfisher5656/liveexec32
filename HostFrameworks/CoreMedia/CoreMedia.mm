@@ -139,12 +139,19 @@ CMSampleBufferRef SampleBuffer(const LC32CoreMediaCall &call) {
         static_cast<uintptr_t>(call.slots[0]));
 }
 
+bool OperationReturnsStatus(u32 operation) {
+    return operation == LC32CMAudioFormatDescriptionCreate ||
+        operation == LC32CMSampleBufferCreate ||
+        operation == LC32CMSampleBufferSetDataBufferFromAudioBufferList ||
+        operation == LC32CMSampleBufferSetDataReady;
+}
+
 } // namespace
 
 extern "C" u32 LC32_CoreMedia_Dispatch(u32 operation, u32 guestCall) {
     LC32CoreMediaCall call;
     if(!ReadCall(guestCall, call))
-        return operation >= LC32CMAudioFormatDescriptionCreate
+        return OperationReturnsStatus(operation)
             ? u32(kCMSampleBufferError_RequiredParameterMissing) : 0;
     switch(operation) {
         case LC32CMAudioFormatDescriptionCreate: return u32(CreateAudioFormat(call));
@@ -181,6 +188,16 @@ extern "C" u32 LC32_CoreMedia_Dispatch(u32 operation, u32 guestCall) {
                 time.value, time.timescale, time.flags, time.epoch,
             };
             return Dynarmic_mem_1write(output, sizeof(wire), (char *)&wire) == 0;
+        }
+        case LC32CMCopyDictionaryOfAttachments: {
+            if(call.slotCount != 3 || call.slots[0] > 4 || !call.slots[1])
+                return 0;
+            CFDictionaryRef attachments = CMCopyDictionaryOfAttachments(
+                Allocator(call.slots[0]),
+                Object<CMAttachmentBearerRef>(call.slots[1]),
+                static_cast<CMAttachmentMode>(call.slots[2]));
+            return attachments
+                ? LC32GuestObjectForOwnedHostObject(attachments) : 0;
         }
         default:
             return 0;

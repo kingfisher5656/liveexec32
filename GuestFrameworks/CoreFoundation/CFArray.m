@@ -1,5 +1,6 @@
 #import <LC32/LC32.h>
 #import <CoreFoundation/CoreFoundation+LC32.h>
+#import "LC32CFAllocator.h"
 #import <objc/runtime.h>
 
 #include <stdint.h>
@@ -44,6 +45,11 @@ static LC32CoreFoundationCallbacksMode LC32ArrayCallbackMode(
                       : LC32CoreFoundationCallbacksCFType;
 }
 
+Boolean LC32CFArrayHasNullCallbacks(CFArrayRef array) {
+    return array != NULL &&
+        LC32ArrayCallbackMode(array) == LC32CoreFoundationCallbacksNull;
+}
+
 static uint64_t LC32ArrayOperand(CFArrayRef array, const void *value) {
     /* NULL callbacks store arbitrary guest addresses, not Objective-C peers.
      * Never send host_self (or retain) to a pixel buffer or integer token. */
@@ -85,6 +91,9 @@ void __CFTypeCollectionRelease(CFAllocatorRef allocator, const void *ptr) {
 }
 
 CFStringRef CFCopyDescription(CFTypeRef cf) {
+    if(cf && LC32CFAllocatorIsBuiltin((CFAllocatorRef)cf)) {
+        return (CFStringRef)[@"<CFAllocator>" copy];
+    }
     return (CFStringRef)[[(id)cf description] copy];
 }
 
@@ -92,6 +101,13 @@ Boolean CFEqual(CFTypeRef cf1, CFTypeRef cf2) {
     if (!cf1) { CRSetCrashLogMessage("*** CFEqual() called with NULL first argument ***"); HALT; }
     if (cf1 == cf2) return true;
     if (!cf2) { CRSetCrashLogMessage("*** CFEqual() called with NULL second argument ***"); HALT; }
+    if (LC32CFAllocatorIsBuiltin((CFAllocatorRef)cf1) ||
+        LC32CFAllocatorIsBuiltin((CFAllocatorRef)cf2)) {
+        return false;
+    }
+    if (LC32CFDictionaryIsCustom(cf2) && !LC32CFDictionaryIsCustom(cf1)) {
+        return [(__bridge id)cf2 isEqual:(__bridge id)cf1];
+    }
     return [(__bridge id)cf1 isEqual:(__bridge id)cf2];
 }
 

@@ -19,6 +19,17 @@ uint32_t LC32CoreFoundationDispatch(LC32CoreFoundationOpcode opcode,
 // For APIs whose dictionary entries are explicitly objects (e.g. text
 // attributes), translate entries even when the source uses NULL callbacks.
 CFDictionaryRef LC32CopyDictionaryWithObjectEntries(CFDictionaryRef dictionary);
+// Strict CFType-only snapshot for CFPropertyList / CFPreferences bridging;
+// rejects custom dictionaries with non-CFType key/value callbacks without
+// dereferencing raw pointer/integer entries.
+CFDictionaryRef LC32CopyPropertyListDictionary(CFDictionaryRef dictionary);
+Boolean LC32PreparePropertyListForBridge(CFPropertyListRef *propertyList,
+                                         CFPropertyListRef *ownedBridge);
+Boolean LC32CFDictionaryIsCustom(CFTypeRef object);
+Boolean LC32CFDictionaryHasLiveCustomInstances(void);
+Boolean LC32CFDictionaryHasNullCallbacks(CFDictionaryRef dictionary);
+Boolean LC32CFArrayHasNullCallbacks(CFArrayRef array);
+CFAllocatorRef LC32CFDictionaryGetAllocator(CFTypeRef object);
 
 static inline uint64_t LC32CoreFoundationHostObject(const void *object) {
     return object ? [(id)object host_self] : 0;

@@ -55,9 +55,12 @@ CFIndex CFPreferencesGetAppIntegerValue(
 void CFPreferencesSetAppValue(CFStringRef key, CFPropertyListRef value,
                               CFStringRef applicationID) {
     if(!key || !applicationID) return;
+    CFPropertyListRef bridged = NULL;
+    if(value && !LC32PreparePropertyListForBridge(&value, &bridged)) return;
     LC32_CF_CALL(LC32CoreFoundationOpPreferencesSetAppValue,
         LC32_CF_HOST(key), LC32_CF_HOST(value),
         LC32_CF_HOST(applicationID));
+    if(bridged) CFRelease(bridged);
 }
 
 Boolean CFPreferencesAppSynchronize(CFStringRef applicationID) {
@@ -91,10 +94,13 @@ void CFPreferencesSetValue(
         CFStringRef applicationID, CFStringRef userName,
         CFStringRef hostName) {
     if(!key || !applicationID || !userName || !hostName) return;
+    CFPropertyListRef bridged = NULL;
+    if(value && !LC32PreparePropertyListForBridge(&value, &bridged)) return;
     LC32_CF_CALL(LC32CoreFoundationOpPreferencesSetValue,
         LC32_CF_HOST(key), LC32_CF_HOST(value),
         LC32_CF_HOST(applicationID), LC32_CF_HOST(userName),
         LC32_CF_HOST(hostName));
+    if(bridged) CFRelease(bridged);
 }
 
 void CFPreferencesSetMultiple(
@@ -102,10 +108,15 @@ void CFPreferencesSetMultiple(
         CFStringRef applicationID, CFStringRef userName,
         CFStringRef hostName) {
     if(!applicationID || !userName || !hostName) return;
+    CFPropertyListRef bridged = NULL;
+    CFPropertyListRef keysPlist = keysToSet;
+    if(keysPlist && !LC32PreparePropertyListForBridge(&keysPlist, &bridged))
+        return;
     LC32_CF_CALL(LC32CoreFoundationOpPreferencesSetMultiple,
-        LC32_CF_HOST(keysToSet), LC32_CF_HOST(keysToRemove),
+        LC32_CF_HOST(keysPlist), LC32_CF_HOST(keysToRemove),
         LC32_CF_HOST(applicationID), LC32_CF_HOST(userName),
         LC32_CF_HOST(hostName));
+    if(bridged) CFRelease(bridged);
 }
 
 Boolean CFPreferencesSynchronize(

@@ -5316,6 +5316,47 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
 static u8 *LC32GuestMirrorRetiringState(id hostObject);
 static bool LC32GuestMirrorIsRetiring(id hostObject);
 
+/*
+ * Core Data's NSManagedObject implements its own reference counting (_cd_rc)
+ * and unregisters instances from their NSManagedObjectContext inside
+ * -[NSManagedObject release]. Replacing its ownership methods with libobjc's
+ * root primitives leaves dangling pointers in the context's registered-objects
+ * table, crashing subsequent fetches when Core Data retains a freed instance.
+ * Walk the physical class chain without messaging unregistered classes so both
+ * synthesized mirrors (e.g. GAIHit) and Core Data's dynamic subclasses
+ * (e.g. GAIHit_GAIHit_) preserve native Core Data reference counting.
+ */
+static bool LC32ClassInheritsFromManagedObject(Class cls) {
+    Class managedObjectClass = objc_lookUpClass("NSManagedObject");
+    if(!managedObjectClass) return false;
+    for(Class current = cls; current;
+            current = class_getSuperclass(current)) {
+        if(current == managedObjectClass) return true;
+    }
+    return false;
+}
+
+static bool LC32HostObjectUsesCoordinatedMirrorRR(id hostObject) {
+    if(!hostObject) return false;
+    Method releaseMethod = class_getInstanceMethod(
+        object_getClass(hostObject), @selector(release));
+    return releaseMethod &&
+        method_getImplementation(releaseMethod) ==
+            (IMP)&LC32GuestMirrorRelease;
+}
+
+static bool LC32SelectorIsNativeOwnershipSelector(const char *selectorName) {
+    if(!selectorName) return false;
+    return !strcmp(selectorName, "retain") ||
+        !strcmp(selectorName, "release") ||
+        !strcmp(selectorName, "autorelease") ||
+        !strcmp(selectorName, "retainCount") ||
+        !strcmp(selectorName, "retainWeakReference") ||
+        !strcmp(selectorName, "allowsWeakReference") ||
+        !strcmp(selectorName, "_tryRetain") ||
+        !strcmp(selectorName, "_isDeallocating");
+}
+
 static bool LC32SelectorIsInitFamily(SEL selector) {
     const char *name = selector ? sel_getName(selector) : nullptr;
     return name && strncmp(name, "init", 4) == 0 &&
@@ -5335,7 +5376,7 @@ static void LC32KeepReplacedGuestInitializerReceiver(
     if(!returnType || returnType[0] != '@' || !hostResult ||
             (id)(uintptr_t)hostResult == self ||
             !LC32SelectorIsInitFamily(selector) ||
-            !LC32GuestMirrorRetiringState(self)) return;
+            !LC32HostObjectUsesCoordinatedMirrorRR(self)) return;
     (void)LC32InvokeGuestSelectorWordsRaw(self, @selector(retain), nullptr, 0);
 }
 
@@ -7007,9 +7048,10 @@ static u32 LC32ReleaseNativeProxyOwnership(
     LC32HostInvocationReceiverGuard nativeGuard;
     (void)nativeGuard.adoptRetained(hostObject);
 
-    /* Synthesized guest classes retain their existing coordinated teardown
-     * contract. This path is only for ordinary native framework objects. */
-    if(LC32GuestMirrorRetiringState(hostObject)) {
+    /* Coordinated-root synthesized guest classes retain their existing
+     * teardown contract. Native framework objects and native-RR mirrors
+     * (such as NSManagedObject subclasses) use this pin-preserving path. */
+    if(LC32HostObjectUsesCoordinatedMirrorRR(hostObject)) {
         return LC32NativeProxyReleaseNotApplicable;
     }
 
@@ -7512,6 +7554,13 @@ static void LC32InstallGuestMirrorReferenceCounting(Class cls) {
     }
     assert(class_getInstanceVariable(
         cls, LC32GuestMirrorRetiringIvarName));
+
+    if(LC32ClassInheritsFromManagedObject(cls)) {
+        /* Preserve Core Data's custom reference counting and context
+         * unregistration; keep the retiring ivar above for direct-dealloc
+         * retirement guards. */
+        return;
+    }
 
     Method retainMethod = class_getInstanceMethod(
         NSObject.class, @selector(retain));
@@ -8266,7 +8315,10 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
             !strcmp(selectorName, "dealloc") ||
             (class_isMetaClass(cls) &&
              (!strcmp(selectorName, "initialize") ||
-              !strcmp(selectorName, "load")))) {
+              !strcmp(selectorName, "load"))) ||
+            (!class_isMetaClass(cls) &&
+             LC32ClassInheritsFromManagedObject(cls) &&
+             LC32SelectorIsNativeOwnershipSelector(selectorName))) {
         return NO;
     }
 

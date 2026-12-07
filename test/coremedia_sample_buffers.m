@@ -55,8 +55,15 @@ int main(void) {
             for(unsigned i = 0; i < count; ++i) free(buffers->mBuffers[i].mData);
             free(buffers);
             check("set-ready-after-freeing-input", CMSampleBufferSetDataReady(sample) == 0);
+            CFDictionaryRef attachments = CMCopyDictionaryOfAttachments(
+                kCFAllocatorDefault, sample, kCMAttachmentMode_ShouldPropagate);
+            check("copy-attachments-null-or-dict",
+                !attachments || CFGetTypeID(attachments) == CFDictionaryGetTypeID());
+            if(attachments) CFRelease(attachments);
             CFRelease(sample);
         }
+        check("copy-attachments-null-target",
+            CMCopyDictionaryOfAttachments(NULL, NULL, kCMAttachmentMode_ShouldPropagate) == NULL);
         check("null-ready-error", CMSampleBufferSetDataReady(NULL) != 0);
 #if !__LP64__
         CMSampleBufferRef rejected = (CMSampleBufferRef)1;

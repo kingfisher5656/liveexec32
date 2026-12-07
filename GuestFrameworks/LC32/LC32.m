@@ -1040,6 +1040,7 @@ static BOOL LC32InvokeGuestBlockCallback(
     };
     uint32_t wordCount = 1;
     char pointerValues[LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS] = {};
+    id objectPointerValues[LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS] = {};
 
     for(uint32_t index = 0; index < descriptor->argumentCount; index++) {
         LC32GuestBlockCallbackArgument *argument =
@@ -1083,6 +1084,17 @@ static BOOL LC32InvokeGuestBlockCallback(
                             ? (uint32_t)(uintptr_t)&pointerValues[index]
                             : 0)) return NO;
                 break;
+            case LC32GuestBlockValueObjectPointer:
+                if(argument->value2) {
+                    objectPointerValues[index] = argument->value
+                        ? LC32HostToGuestObject(argument->value)
+                        : nil;
+                }
+                if(!LC32AppendGuestBlockWord(words, &wordCount,
+                        argument->value2
+                            ? (uint32_t)(uintptr_t)&objectPointerValues[index]
+                            : 0)) return NO;
+                break;
             case LC32GuestBlockValueVoid:
             default:
                 return NO;
@@ -1113,6 +1125,7 @@ static BOOL LC32InvokeGuestBlockCallback(
             break;
         case LC32GuestBlockValueRange:
         case LC32GuestBlockValueCharPointer:
+        case LC32GuestBlockValueObjectPointer:
         default:
             return NO;
     }
@@ -1123,6 +1136,13 @@ static BOOL LC32InvokeGuestBlockCallback(
            descriptor->arguments[index].value2) {
             descriptor->arguments[index].value =
                 (uint8_t)pointerValues[index];
+        } else if(descriptor->arguments[index].kind ==
+                LC32GuestBlockValueObjectPointer &&
+           descriptor->arguments[index].value2) {
+            id guestValue = objectPointerValues[index];
+            descriptor->arguments[index].value = guestValue
+                ? [guestValue host_self]
+                : 0;
         }
     }
     return YES;

@@ -175,6 +175,180 @@ int main(void) {
     run(Interpolate, "extrapolation", 9, 2, -2, 3, 0, 1.5f, 0);
     run(ScalarDivide, "negative-scalar", 9, -2, 1, 3, 0, -2.0f, 0);
     run(ScalarMultiply, "zero-scalar", 9, -2, 1, 3, 0, 0.0f, 0);
+
+    // Cycloramic panorama stitcher & blur Accelerate additions:
+    {
+        float in[4] = {-3.0f, 2.5f, 0.0f, 4.0f};
+        float out[4] = {};
+        vDSP_vsq(in, 1, out, 1, 4);
+        check("vsq", out[0] == 9.0f && out[1] == 6.25f &&
+                     out[2] == 0.0f && out[3] == 16.0f);
+
+        float sa[3] = {1.0f, 2.0f, 3.0f};
+        float sb[3] = {10.0f, 20.0f, 30.0f};
+        vDSP_vswap(sa, 1, sb, 1, 3);
+        check("vswap", sa[0] == 10.0f && sa[2] == 30.0f &&
+                       sb[0] == 1.0f && sb[2] == 3.0f);
+
+        float interleaved[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        float zr[4] = {}, zi[4] = {};
+        DSPSplitComplex z = {zr, zi};
+        vDSP_ctoz((const DSPComplex *)interleaved, 2, &z, 1, 4);
+        float roundtrip[8] = {};
+        vDSP_ztoc(&z, 1, (DSPComplex *)roundtrip, 2, 4);
+        int ctozOk = zr[0] == 1.0f && zi[0] == 2.0f && zr[3] == 7.0f && zi[3] == 8.0f;
+        for(int i = 0; i < 8; ++i) ctozOk = ctozOk && (roundtrip[i] == interleaved[i]);
+        check("ctoz-ztoc", ctozOk);
+
+        float ar[2] = {1.0f, 3.0f}, ai[2] = {2.0f, 4.0f};
+        float br[2] = {5.0f, 7.0f}, bi[2] = {6.0f, 8.0f};
+        float cr[2] = {}, ci[2] = {};
+        DSPSplitComplex za = {ar, ai}, zb = {br, bi}, zc = {cr, ci};
+        vDSP_zvmul(&za, 1, &zb, 1, &zc, 1, 2, 1);
+        int zmulPosOk = cr[0] == -7.0f && ci[0] == 16.0f &&
+                        cr[1] == -11.0f && ci[1] == 52.0f;
+        vDSP_zvmul(&za, 1, &zb, 1, &zc, 1, 2, -1);
+        // conj(1+2i)*(5+6i) = (1-2i)*(5+6i) = 17 - 4i
+        // conj(3+4i)*(7+8i) = (3-4i)*(7+8i) = 53 - 4i
+        int zmulConjOk = cr[0] == 17.0f && ci[0] == -4.0f &&
+                         cr[1] == 53.0f && ci[1] == -4.0f;
+        check("zvmul", zmulPosOk && zmulConjOk);
+
+        // 2D real-to-complex FFT round-trip: 8x8 real image -> 4x8 split complex
+        FFTSetup setup = vDSP_create_fftsetup(3, kFFTRadix2);
+        float raw[64], rbuf[32], ibuf[32], tr[32], ti[32], outRaw[64];
+        for(int i = 0; i < 64; ++i) raw[i] = (float)((i * 7) % 13) - 6.0f;
+        DSPSplitComplex split = {rbuf, ibuf};
+        DSPSplitComplex temp = {tr, ti};
+        vDSP_ctoz((const DSPComplex *)raw, 2, &split, 1, 32);
+        vDSP_fft2d_zript(setup, &split, 1, 0, &temp, 3, 3, kFFTDirection_Forward);
+        vDSP_fft2d_zript(setup, &split, 1, 0, &temp, 3, 3, kFFTDirection_Inverse);
+        vDSP_ztoc(&split, 1, (DSPComplex *)outRaw, 2, 32);
+        vDSP_destroy_fftsetup(setup);
+        // Apple vDSP_fft2d_zript forward*inverse scales by 2 * N0 * N1 = 128
+        int fftOk = setup != NULL;
+        for(int i = 0; i < 64; ++i) {
+            if(fabsf(outRaw[i] / 128.0f - raw[i]) > 1e-3f) {
+                fprintf(stderr, "fft2d[%d]: got %.6f expected %.6f\n",
+                        i, outRaw[i] / 128.0f, raw[i]);
+                fftOk = 0;
+                break;
+            }
+        }
+        check("fft2d-zript-roundtrip", fftOk);
+
+        // Bottom-up 32x32 real 2D FFT (negative row stride ic1 = -16)
+        float buRaw[32 * 32], buReal[32 * 16], buImag[32 * 16], buOut[32 * 32];
+        float buTmpReal[32 * 16], buTmpImag[32 * 16];
+        for(int i = 0; i < 32 * 32; ++i) {
+            buRaw[i] = sinf((float)i * 0.17f) + 0.25f * cosf((float)i * 0.05f);
+        }
+        DSPSplitComplex buSplit = {buReal, buImag};
+        DSPSplitComplex buTmp = {buTmpReal, buTmpImag};
+        vDSP_ctoz((const DSPComplex *)buRaw, 2, &buSplit, 1, 32 * 16);
+        DSPSplitComplex buLastRow = {buReal + 31 * 16, buImag + 31 * 16};
+        FFTSetup buSetup = vDSP_create_fftsetup(5, kFFTRadix2);
+        vDSP_fft2d_zript(buSetup, &buLastRow, 1, -16, &buTmp, 5, 5, kFFTDirection_Forward);
+        vDSP_fft2d_zript(buSetup, &buLastRow, 1, -16, &buTmp, 5, 5, kFFTDirection_Inverse);
+        vDSP_destroy_fftsetup(buSetup);
+        vDSP_ztoc(&buSplit, 1, (DSPComplex *)buOut, 2, 32 * 16);
+        int buOk = 1;
+        for(int i = 0; i < 32 * 32; ++i) {
+            if(fabsf(buOut[i] / 2048.0f - buRaw[i]) > 1e-3f) {
+                fprintf(stderr, "bu-fft2d[%d]: got %.6f expected %.6f\n",
+                        i, buOut[i] / 2048.0f, buRaw[i]);
+                buOk = 0;
+                break;
+            }
+        }
+        check("fft2d-zript-bottom-up", buOk);
+
+        // Reversed-column 32x32 real 2D FFT (negative column stride ic0 = -1, ic1 = 16)
+        float rcReal[32 * 16], rcImag[32 * 16], refReal[32 * 16], refImag[32 * 16];
+        for(int r = 0; r < 32; ++r) {
+            for(int c = 0; c < 16; ++c) {
+                float rv = sinf((float)(r * 16 + c) * 0.13f);
+                float iv = cosf((float)(r * 16 + c) * 0.19f);
+                refReal[r * 16 + c] = rv;
+                refImag[r * 16 + c] = iv;
+                rcReal[r * 16 + (15 - c)] = rv;
+                rcImag[r * 16 + (15 - c)] = iv;
+            }
+        }
+        DSPSplitComplex refSplit = {refReal, refImag};
+        DSPSplitComplex rcSplit = {rcReal + 15, rcImag + 15};
+        FFTSetup rcSetup = vDSP_create_fftsetup(5, kFFTRadix2);
+        vDSP_fft2d_zript(rcSetup, &refSplit, 1, 16, &buTmp, 5, 5, kFFTDirection_Forward);
+        vDSP_fft2d_zript(rcSetup, &rcSplit, -1, 16, &buTmp, 5, 5, kFFTDirection_Forward);
+        vDSP_destroy_fftsetup(rcSetup);
+        int rcOk = 1;
+        for(int r = 0; r < 32 && rcOk; ++r) {
+            for(int c = 0; c < 16; ++c) {
+                if(fabsf(rcReal[r * 16 + (15 - c)] - refReal[r * 16 + c]) > 1e-2f ||
+                   fabsf(rcImag[r * 16 + (15 - c)] - refImag[r * 16 + c]) > 1e-2f) {
+                    rcOk = 0;
+                    break;
+                }
+            }
+        }
+        check("fft2d-zript-reversed-cols", rcOk);
+
+        // vImageBoxConvolve_ARGB8888 on an 8x8 constant image -> must preserve color
+        uint8_t srcPixels[8 * 8 * 4];
+        uint8_t dstPixels[8 * 8 * 4];
+        for(int i = 0; i < 64; ++i) {
+            srcPixels[i * 4 + 0] = 255;
+            srcPixels[i * 4 + 1] = 40;
+            srcPixels[i * 4 + 2] = 120;
+            srcPixels[i * 4 + 3] = 200;
+        }
+        memset(dstPixels, 0, sizeof(dstPixels));
+        vImage_Buffer srcBuf = {srcPixels, 8, 8, 8 * 4};
+        vImage_Buffer dstBuf = {dstPixels, 8, 8, 8 * 4};
+        vImage_Error tempSize = vImageBoxConvolve_ARGB8888(
+            &srcBuf, &dstBuf, NULL, 0, 0, 3, 3, NULL,
+            kvImageEdgeExtend | kvImageGetTempBufferSize);
+        vImage_Error blurErr = vImageBoxConvolve_ARGB8888(
+            &srcBuf, &dstBuf, NULL, 0, 0, 3, 3, NULL, kvImageEdgeExtend);
+        int blurOk = (tempSize >= 0) && (blurErr == kvImageNoError);
+        for(int i = 0; i < 64 && blurOk; ++i) {
+            if(dstPixels[i * 4 + 0] != 255 || dstPixels[i * 4 + 1] != 40 ||
+               dstPixels[i * 4 + 2] != 120 || dstPixels[i * 4 + 3] != 200) {
+                blurOk = 0;
+            }
+        }
+        check("vImageBoxConvolve-ARGB8888", blurOk);
+
+        // Small ROI (4x4 at offset 1,1) inside an >64 MiB source (8192x2160 ARGB8888)
+        size_t bigRowBytes = 8192u * 4u;
+        size_t bigBytes = 2160u * bigRowBytes;
+        uint8_t *bigSrc = (uint8_t *)calloc(1, bigBytes);
+        int bigRoiOk = 0;
+        if(bigSrc) {
+            for(int y = 0; y < 6; ++y) {
+                for(int x = 0; x < 6; ++x) {
+                    uint8_t *px = bigSrc + (size_t)y * bigRowBytes + (size_t)x * 4u;
+                    px[0] = 255; px[1] = 18; px[2] = 90; px[3] = 180;
+                }
+            }
+            uint8_t roiDst[4 * 4 * 4];
+            memset(roiDst, 0, sizeof(roiDst));
+            vImage_Buffer bigSrcBuf = {bigSrc, 2160, 8192, bigRowBytes};
+            vImage_Buffer roiDstBuf = {roiDst, 4, 4, 4 * 4};
+            vImage_Error roiErr = vImageBoxConvolve_ARGB8888(
+                &bigSrcBuf, &roiDstBuf, NULL, 1, 1, 3, 3, NULL, kvImageEdgeExtend);
+            bigRoiOk = (roiErr == kvImageNoError);
+            for(int i = 0; i < 16 && bigRoiOk; ++i) {
+                if(roiDst[i * 4 + 0] != 255 || roiDst[i * 4 + 1] != 18 ||
+                   roiDst[i * 4 + 2] != 90 || roiDst[i * 4 + 3] != 180) {
+                    bigRoiOk = 0;
+                }
+            }
+            free(bigSrc);
+        }
+        check("vImageBoxConvolve-large-roi", bigRoiOk);
+    }
+
     printf("vDSP summary: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -12,11 +12,18 @@ static void ResolveDispatcher(void) {
     dispatcherAddress = LC32Dlsym("LC32_CoreMedia_Dispatch", YES);
 }
 
+static BOOL OpcodeReturnsStatus(LC32CoreMediaOpcode opcode) {
+    return opcode == LC32CMAudioFormatDescriptionCreate ||
+        opcode == LC32CMSampleBufferCreate ||
+        opcode == LC32CMSampleBufferSetDataBufferFromAudioBufferList ||
+        opcode == LC32CMSampleBufferSetDataReady;
+}
+
 static uint32_t Dispatch(LC32CoreMediaOpcode opcode,
                          const uint64_t *slots, uint32_t count) {
     pthread_once(&dispatcherOnce, ResolveDispatcher);
     if(!dispatcherAddress || count > LC32CoreMediaMaxSlots)
-        return opcode >= LC32CMAudioFormatDescriptionCreate ? (uint32_t)-4 : 0;
+        return OpcodeReturnsStatus(opcode) ? (uint32_t)-4 : 0;
     LC32CoreMediaCall call = { .version = LC32CoreMediaABIVersion,
                               .slotCount = count };
     if(count) memcpy(call.slots, slots, count * sizeof(*slots));
@@ -98,4 +105,14 @@ CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef sampleBuffer) {
     if(!Dispatch(LC32CMSampleBufferGetPresentationTimeStamp, slots, 2))
         return kCMTimeInvalid;
     return (CMTime){time.value, time.timescale, time.flags, time.epoch};
+}
+
+CFDictionaryRef CMCopyDictionaryOfAttachments(CFAllocatorRef allocator,
+        CMAttachmentBearerRef target, CMAttachmentMode attachmentMode) {
+    if(!target) return NULL;
+    const uint64_t slots[] = {
+        Allocator(allocator), Host(target), (uint32_t)attachmentMode,
+    };
+    return (CFDictionaryRef)(uintptr_t)Dispatch(
+        LC32CMCopyDictionaryOfAttachments, slots, 3);
 }

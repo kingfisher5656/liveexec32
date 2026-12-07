@@ -25,6 +25,7 @@ extern NSString * const MPMoviePlayerPlaybackDidFinishReasonUserInfoKey;
 @property(nonatomic, retain) UIView *backgroundView;
 @end
 @interface MPMoviePlayerController (PlaybackAPI)
+- (void)play;
 - (void)stop;
 - (void)setMovieControlMode:(NSInteger)mode;
 @property(nonatomic, retain) UIColor *backgroundColor;

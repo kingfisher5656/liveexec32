@@ -48,6 +48,7 @@ typedef enum : uint32_t {
     LC32CMSampleBufferCreate,
     LC32CMSampleBufferSetDataBufferFromAudioBufferList,
     LC32CMSampleBufferSetDataReady,
+    LC32CMCopyDictionaryOfAttachments,
 } LC32CoreMediaOpcode;
 
 #endif

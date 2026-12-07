@@ -2,6 +2,7 @@
 #import <LC32/LC32.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
+#include <pthread.h>
 
 /*
  * iPhone OS 2.x exposed this compatibility selector before controlStyle was
@@ -14,6 +15,13 @@
 - (UIColor *)backgroundColor;
 - (void)setBackgroundColor:(UIColor *)color;
 @end
+
+static void LC32StopMovie(MPMoviePlayerController *self, SEL selector);
+
+/* How long an off-main -stop waits for the main thread (see -stop). */
+static const int64_t LC32MovieStopWait = 250 * (int64_t)NSEC_PER_MSEC;
+/* Identifies the off-main -stop still waiting for the main thread. */
+static char LC32PendingMovieStopKey;
 
 @implementation MPMoviePlayerController (LC32MovieControlMode)
 - (UIColor *)backgroundColor {
@@ -43,6 +51,50 @@
 }
 
 - (void)stop {
+    if(pthread_main_np()) {
+        LC32StopMovie(self, _cmd);
+        return;
+    }
+    /* Native -stop changes the view hierarchy, so it must run on the main
+     * thread (Cycloramic's tutorial stops its movie from a worker, which left
+     * the app's buttons dead). Move the whole stop there, on the guest main
+     * queue: the finish fallback below is queued on that queue too, and the
+     * host main queue is a different one with no ordering between them.
+     * Callers expect a stopped player on return, so wait for it, but not for
+     * long: the main thread may itself be waiting for this worker. The stop
+     * then still runs once the main thread is free, unless the app has
+     * started the player again by then (-play withdraws it). */
+    NSObject *request = [[NSObject alloc] init];
+    objc_setAssociatedObject(self, &LC32PendingMovieStopKey, request,
+        OBJC_ASSOCIATION_RETAIN);
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    dispatch_retain(stopped);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(objc_getAssociatedObject(self, &LC32PendingMovieStopKey) ==
+                request) {
+            objc_setAssociatedObject(self, &LC32PendingMovieStopKey, nil,
+                OBJC_ASSOCIATION_RETAIN);
+            LC32StopMovie(self, _cmd);
+        }
+        dispatch_semaphore_signal(stopped);
+        dispatch_release(stopped);
+    });
+    dispatch_semaphore_wait(stopped,
+        dispatch_time(DISPATCH_TIME_NOW, LC32MovieStopWait));
+    dispatch_release(stopped);
+    [request release];
+}
+
+- (void)play {
+    objc_setAssociatedObject(self, &LC32PendingMovieStopKey, nil,
+        OBJC_ASSOCIATION_RETAIN);
+    static uint64_t hostCommand __attribute__((aligned(8)));
+    uint64_t command = LC32CachedHostSelector(&hostCommand, _cmd, NO);
+    LC32InvokeHostSelector(self.host_self, command, (uint64_t)0);
+}
+@end
+
+static void LC32StopMovie(MPMoviePlayerController *self, SEL selector) {
     // Current hosts discard the player on stop without finishing the legacy
     // playback session. Guests that release their movie view from the finish
     // notification otherwise leave an opaque, stopped view over their renderer.
@@ -58,7 +110,7 @@
 
     [self retain]; // A native finish observer may release the guest's owner.
     static uint64_t hostCommand __attribute__((aligned(8)));
-    uint64_t command = LC32CachedHostSelector(&hostCommand, _cmd, NO);
+    uint64_t command = LC32CachedHostSelector(&hostCommand, selector, NO);
     LC32InvokeHostSelector(self.host_self, command, (uint64_t)0);
     if(active) {
         // Let native completion queued by stop win, and let the guest's stop
@@ -74,4 +126,3 @@
     }
     [self release];
 }
-@end

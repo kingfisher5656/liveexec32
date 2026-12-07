@@ -3,6 +3,7 @@
 #import <LC32/LC32.h>
 #import <dispatch/dispatch.h>
 #import <objc/runtime.h>
+#include <pthread.h>
 #include <stdio.h>
 
 NSString * const MPMoviePlayerPlaybackDidFinishNotification = @"MovieFinished";
@@ -42,13 +43,20 @@ static void nativeFinish(MPMoviePlayerController *movie) {
 }
 
 uint64_t LC32CachedHostSelector(uint64_t *cache, SEL selector, BOOL superCall) {
-    check(!superCall && sel_isEqual(selector, @selector(stop)),
-          "forwards exactly the native stop selector");
-    return *cache = 1;
+    const BOOL play = sel_isEqual(selector, @selector(play));
+    check(!superCall && (play || sel_isEqual(selector, @selector(stop))),
+          "forwards exactly the native selector");
+    return *cache = play ? 2 : 1;
 }
 
 uint64_t LC32InvokeHostSelector(uint64_t receiver, uint64_t command, ...) {
+    if(command == 2) {
+        ((MPMoviePlayerController *)(uintptr_t)receiver).playbackState =
+            MPMoviePlaybackStatePlaying;
+        return 0;
+    }
     check(command == 1, "native stop called");
+    check(pthread_main_np(), "native stop runs on the main thread");
     nativeStops++;
     MPMoviePlayerController *movie = (id)(uintptr_t)receiver;
     BOOL active = movie.playbackState != MPMoviePlaybackStateStopped;
@@ -153,6 +161,49 @@ int main(void) {
             [movie stop];
             drainMainQueue();
             check(finishes == before + 1, "interrupted or seeking session also completes");
+        }
+        /* A worker's stop: main thread running, then blocked for longer than
+         * the bounded wait (as if it were waiting for that worker). */
+        for(unsigned blocked = 0; blocked <= 2; blocked++) {
+            before = finishes;
+            movie.playbackState = MPMoviePlaybackStatePlaying;
+            __block BOOL stoppedOnReturn = NO;
+            dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(0, 0), ^{
+                [movie stop];
+                stoppedOnReturn =
+                    movie.playbackState == MPMoviePlaybackStateStopped;
+                dispatch_semaphore_signal(returned);
+            });
+            if(blocked) {
+                check(dispatch_semaphore_wait(returned, dispatch_time(
+                          DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0,
+                      "worker stop returns while the main thread waits for it");
+            } else {
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+                while(!stoppedOnReturn && deadline.timeIntervalSinceNow > 0)
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                        beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                check(stoppedOnReturn &&
+                      dispatch_semaphore_wait(returned, dispatch_time(
+                          DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0,
+                      "worker stop is complete on return");
+            }
+            dispatch_release(returned);
+            if(blocked == 2) {
+                [movie play];
+                drainMainQueue();
+                drainMainQueue();
+                check(finishes == before &&
+                      movie.playbackState == MPMoviePlaybackStatePlaying,
+                      "a late worker stop leaves a restarted movie playing");
+                continue;
+            }
+            drainMainQueue();
+            drainMainQueue();
+            check(finishes == before + 1 &&
+                  movie.playbackState == MPMoviePlaybackStateStopped,
+                  "worker stop finishes the movie exactly once");
         }
         [movie setMovieControlMode:2];
         check(movie.controlStyle == MPMovieControlStyleNone, "legacy hidden controls retained");

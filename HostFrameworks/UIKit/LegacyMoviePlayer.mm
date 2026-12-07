@@ -1314,6 +1314,8 @@ void LC32InstallLegacyMoviePlayerPlayingNotification() {
 Class LC32MovieProxyClass;
 IMP LC32OriginalMovieProxyUpdateContainment;
 IMP LC32OriginalMovieProxyLayoutSubviews;
+IMP LC32OriginalMoviePlayerView;
+const void *LC32MovieBackgroundAttachedKey = &LC32MovieBackgroundAttachedKey;
 
 bool LC32ViewIsControllerRootView(UIView *view) {
     UIResponder *next = view.nextResponder;
@@ -1321,9 +1323,72 @@ bool LC32ViewIsControllerRootView(UIView *view) {
         [(UIViewController *)next viewIfLoaded] == view;
 }
 
+/*
+ * On iOS 3.2-12, MPMoviePlayerController.view already contained its internal
+ * subviews (including backgroundView) immediately upon initialization, even
+ * before the view was added to a window. Legacy apps (e.g. Cycloramic's
+ * TutorialViewController) reach into moviePlayer.view.subviews[0] in
+ * viewWillAppear: to clear the background color. Current MediaPlayer's
+ * _MPMoviePlayerProxyView starts empty until containment attaches
+ * AVPlayerViewController, while backgroundView stays unattached
+ * (superview == nil), causing an NSRangeException on __NSArray0.
+ *
+ * Attach the controller's real backgroundView at index 0 on first -view
+ * access when the proxy is empty, and keep AVPlayerView immediately above it
+ * (still behind any overlay subviews the app adds).
+ */
+void LC32AttachMovieBackgroundView(id player, UIView *view) {
+    if(!player || !view || !LC32MovieProxyClass ||
+            ![view isKindOfClass:LC32MovieProxyClass] ||
+            !NSThread.isMainThread ||
+            objc_getAssociatedObject(view, LC32MovieBackgroundAttachedKey))
+        return;
+    if(view.subviews.count != 0 ||
+            ![player respondsToSelector:@selector(backgroundView)])
+        return;
+    static thread_local bool inAttach = false;
+    if(inAttach) return;
+    struct Guard {
+        bool &flag;
+        explicit Guard(bool &f) : flag(f) { flag = true; }
+        ~Guard() { flag = false; }
+    } guard(inAttach);
+    UIView *backgroundView = ((UIView *(*)(id, SEL))objc_msgSend)(
+        player, @selector(backgroundView));
+    if(!backgroundView || backgroundView == view || backgroundView.superview ||
+            view.subviews.count != 0)
+        return;
+    backgroundView.frame = view.bounds;
+    backgroundView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [view insertSubview:backgroundView atIndex:0];
+    objc_setAssociatedObject(view, LC32MovieBackgroundAttachedKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+UIView *LC32LegacyMoviePlayerView(id self, SEL cmd) {
+    UIView *view = ((UIView *(*)(id, SEL))LC32OriginalMoviePlayerView)(
+        self, cmd);
+    LC32AttachMovieBackgroundView(self, view);
+    return view;
+}
+
 void LC32FitMovieProxyPlaybackView(UIView *self, id player) {
     if(!player && [self respondsToSelector:@selector(controller)]) {
         player = ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller));
+    }
+    UIView *backgroundView = nil;
+    if(objc_getAssociatedObject(self, LC32MovieBackgroundAttachedKey) &&
+            [player respondsToSelector:@selector(backgroundView)]) {
+        UIView *candidate = ((UIView *(*)(id, SEL))objc_msgSend)(
+            player, @selector(backgroundView));
+        if(candidate && candidate.superview == self) {
+            backgroundView = candidate;
+            if(!CGRectEqualToRect(backgroundView.frame, self.bounds))
+                backgroundView.frame = self.bounds;
+            if(self.subviews.firstObject != backgroundView)
+                [self sendSubviewToBack:backgroundView];
+        }
     }
     UIViewController *playback =
         [player respondsToSelector:@selector(playerViewController)]
@@ -1333,8 +1398,13 @@ void LC32FitMovieProxyPlaybackView(UIView *self, id player) {
     if(playbackView && playbackView.superview == self) {
         if(!CGRectEqualToRect(playbackView.frame, self.bounds))
             playbackView.frame = self.bounds;
-        if(self.subviews.firstObject != playbackView)
+        if(backgroundView && backgroundView != playbackView) {
+            NSArray<UIView *> *subviews = self.subviews;
+            if(subviews.count < 2 || subviews[1] != playbackView)
+                [self insertSubview:playbackView aboveSubview:backgroundView];
+        } else if(self.subviews.firstObject != playbackView) {
             [self sendSubviewToBack:playbackView];
+        }
     }
 }
 
@@ -1449,6 +1519,11 @@ void LC32InstallLegacyMoviePlayerStopHooks() {
             fullscreen, (IMP)LC32LegacyMoviePlayerSetFullscreen);
         LC32OriginalMoviePlayerSetFullscreenAnimated = method_setImplementation(
             fullscreenAnimated, (IMP)LC32LegacyMoviePlayerSetFullscreenAnimated);
+    }
+    Method viewMethod = class_getInstanceMethod(playerClass, @selector(view));
+    if(viewMethod && !LC32OriginalMoviePlayerView) {
+        LC32OriginalMoviePlayerView = method_setImplementation(
+            viewMethod, (IMP)LC32LegacyMoviePlayerView);
     }
 }
 

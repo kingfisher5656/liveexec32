@@ -6,6 +6,7 @@
 #include <mach-o/loader.h>
 #include <ptrauth.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 @interface UIViewController (LC32LegacyPresentation)
@@ -196,6 +197,25 @@ void Present(id self, SEL selector, UIViewController *presented, BOOL animated,
     // presentation synchronously. This method needs no policy override itself.
     PolicyScope scope(NO, publicPresent);
     if(!IsAlert(presented)) {
+        UIViewController *presenter = (UIViewController *)self;
+        UIViewController *existing = presenter.presentedViewController;
+        UIView *presenterView = presenter.viewIfLoaded;
+        if(existing || !presenterView.window || presenter.transitionCoordinator) {
+            fprintf(stderr,
+                "LC32: presentViewController %s on %s animated=%d while "
+                "existing=%s(win=%p,dismissing=%d,presenting=%d,coord=%d) "
+                "presenterWin=%p presenterCoord=%d\n",
+                presented ? class_getName(object_getClass(presented)) : "nil",
+                class_getName(object_getClass(presenter)),
+                (int)animated,
+                existing ? class_getName(object_getClass(existing)) : "nil",
+                (__bridge void *)existing.viewIfLoaded.window,
+                (int)existing.isBeingDismissed,
+                (int)existing.isBeingPresented,
+                existing.transitionCoordinator != nil,
+                (__bridge void *)presenterView.window,
+                presenter.transitionCoordinator != nil);
+        }
         ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))publicPresent.original)(
             self, selector, presented, animated, completion);
         return;

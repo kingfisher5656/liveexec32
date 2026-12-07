@@ -27,6 +27,20 @@ static void check(const char *name, BOOL result) {
 @dynamic URL, timestamp, partner;
 @end
 
+static unsigned sqliteRecordDeallocCount;
+
+@interface LC32ManagedSQLiteHit : LC32ManagedRecordBase
+@property(nonatomic, retain) NSDictionary *parameters;
+@property(nonatomic, retain) NSDate *createdAt;
+@end
+@implementation LC32ManagedSQLiteHit
+@dynamic parameters, createdAt;
+- (void)dealloc {
+    ++sqliteRecordDeallocCount;
+    [super dealloc];
+}
+@end
+
 @interface LC32ManagedObserver : NSObject {
 @public
     unsigned changes;
@@ -116,6 +130,99 @@ int main(void) {
         check("nil-setter", record.sessionId == nil);
         check("updated", record.isUpdated);
         [objectID release];
+    }
+
+    @autoreleasepool {
+        NSManagedObjectModel *model = [[[NSManagedObjectModel alloc] init] autorelease];
+        NSEntityDescription *entity = [[[NSEntityDescription alloc] init] autorelease];
+        entity.name = @"SQLiteHit";
+        entity.managedObjectClassName = @"LC32ManagedSQLiteHit";
+        entity.properties = @[
+            attribute(@"sessionId", NSStringAttributeType),
+            attribute(@"parameters", NSTransformableAttributeType),
+            attribute(@"createdAt", NSDateAttributeType)];
+        model.entities = @[entity];
+
+        NSString *storePath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"lc32_coredata_sqlite_refetch.sqlite"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtPath:storePath error:nil];
+        [fm removeItemAtPath:[storePath stringByAppendingString:@"-wal"] error:nil];
+        [fm removeItemAtPath:[storePath stringByAppendingString:@"-shm"] error:nil];
+        NSURL *storeURL = [NSURL fileURLWithPath:storePath];
+
+        NSPersistentStoreCoordinator *coordinator = [[[NSPersistentStoreCoordinator alloc]
+            initWithManagedObjectModel:model] autorelease];
+        NSError *error = nil;
+        check("sqlite-store", [coordinator addPersistentStoreWithType:NSSQLiteStoreType
+            configuration:nil URL:storeURL options:nil error:&error] != nil && !error);
+
+        NSManagedObjectContext *context = [[[NSManagedObjectContext alloc]
+            initWithConcurrencyType:NSPrivateQueueConcurrencyType] autorelease];
+        context.persistentStoreCoordinator = coordinator;
+        context.undoManager = nil;
+        context.retainsRegisteredObjects = NO;
+
+        __block NSManagedObjectID *permanentID = nil;
+        __block BOOL saveOK = NO;
+        [context performBlockAndWait:^{
+            @autoreleasepool {
+                LC32ManagedSQLiteHit *hit = [NSEntityDescription
+                    insertNewObjectForEntityForName:@"SQLiteHit"
+                    inManagedObjectContext:context];
+                hit.sessionId = @"hit-alpha";
+                hit.parameters = @{@"screen": @"tutorial", @"count": @1};
+                hit.createdAt = [NSDate dateWithTimeIntervalSince1970:1700000000.0];
+                NSError *saveErr = nil;
+                saveOK = [context obtainPermanentIDsForObjects:@[hit] error:&saveErr] &&
+                    !saveErr && [context save:&saveErr] && !saveErr;
+                permanentID = [hit.objectID retain];
+            }
+        }];
+        check("sqlite-save", saveOK && permanentID != nil);
+
+        __block BOOL firstFetchOK = NO;
+        [context performBlockAndWait:^{
+            @autoreleasepool {
+                NSFetchRequest *req = [NSFetchRequest fetchRequestWithEntityName:@"SQLiteHit"];
+                req.includesPendingChanges = NO;
+                NSError *fetchErr = nil;
+                NSArray *rows = [context executeFetchRequest:req error:&fetchErr];
+                LC32ManagedSQLiteHit *row = rows.count == 1 ? rows[0] : nil;
+                firstFetchOK = !fetchErr && row != nil &&
+                    [row.sessionId isEqual:@"hit-alpha"] &&
+                    [row.parameters[@"screen"] isEqual:@"tutorial"];
+            }
+        }];
+        check("sqlite-first-fetch", firstFetchOK);
+
+        // Wait briefly for any deferred guest-pin teardown on a background queue.
+        for(int attempt = 0; attempt < 20 && sqliteRecordDeallocCount == 0; ++attempt) {
+            [[NSRunLoop currentRunLoop]
+                runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        check("sqlite-first-instance-deallocated", sqliteRecordDeallocCount >= 1);
+
+        __block BOOL secondFetchOK = NO;
+        [context performBlockAndWait:^{
+            @autoreleasepool {
+                NSFetchRequest *req = [NSFetchRequest fetchRequestWithEntityName:@"SQLiteHit"];
+                req.includesPendingChanges = NO;
+                NSError *fetchErr = nil;
+                NSArray *rows = [context executeFetchRequest:req error:&fetchErr];
+                LC32ManagedSQLiteHit *row = rows.count == 1 ? rows[0] : nil;
+                secondFetchOK = !fetchErr && row != nil &&
+                    [row.objectID isEqual:permanentID] &&
+                    [row.sessionId isEqual:@"hit-alpha"] &&
+                    [row.parameters[@"screen"] isEqual:@"tutorial"] &&
+                    [row.parameters[@"count"] isEqual:@1];
+            }
+        }];
+        check("sqlite-same-context-refetch", secondFetchOK);
+        [permanentID release];
+        [fm removeItemAtPath:storePath error:nil];
+        [fm removeItemAtPath:[storePath stringByAppendingString:@"-wal"] error:nil];
+        [fm removeItemAtPath:[storePath stringByAppendingString:@"-shm"] error:nil];
     }
     printf("coredata-dynamic: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -400,6 +400,7 @@ typedef enum : uint32_t {
 
     /* Two guest byte buffers: 0 = invalid, 1 = equal, 2 = different. */
     LC32CoreFoundationOpDataCompareGuestBytes = 1700,
+    LC32CoreFoundationOpCollectionHasGuestWords = 1701,
 } LC32CoreFoundationOpcode;
 
 typedef enum : uint32_t {

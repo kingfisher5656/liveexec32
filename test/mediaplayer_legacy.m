@@ -1,6 +1,7 @@
 #import <CFNetwork/CFNetwork.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 #include <stdio.h>
@@ -49,6 +50,33 @@ int main(void) {
             probe->observedStyle == MPMovieControlStyleDefault);
         object_dispose(probe);
     }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    @autoreleasepool {
+        MPMoviePlayerController *mpURL =
+            [[[MPMoviePlayerController alloc] initWithContentURL:nil] autorelease];
+        UIView *view = mpURL.view;
+        UIView *bg = mpURL.backgroundView;
+        check("movie-view-has-initial-subview", view.subviews.count >= 1);
+        check("movie-view-subview0-is-background",
+            view.subviews.count >= 1 && view.subviews[0] == bg);
+        if(view.subviews.count >= 1) {
+            UIColor *clear = [UIColor clearColor];
+            [view.subviews[0] setBackgroundColor:clear];
+            check("movie-view-subview0-bgcolor",
+                [bg.backgroundColor isEqual:clear]);
+        }
+        [bg removeFromSuperview];
+        check("movie-view-removal-respected", mpURL.view.subviews.count == 0);
+
+        MPMoviePlayerController *mpInit =
+            [[[MPMoviePlayerController alloc] init] autorelease];
+        check("movie-init-subview0-is-background",
+            mpInit.view.subviews.count >= 1 &&
+            mpInit.view.subviews[0] == mpInit.backgroundView);
+    }
+#pragma clang diagnostic pop
 
     return failures ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 #import <CoreFoundation/CoreFoundation+LC32.h>
 #import "LC32CFAllocator.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -9,18 +10,26 @@ static CFTypeID LC32KnownTypeID(LC32CoreFoundationKnownType type) {
         LC32CoreFoundationOpGetKnownTypeID, LC32_CF_U32(type));
 }
 
+CFAllocatorRef CFAllocatorGetDefault(void) {
+    return kCFAllocatorSystemDefault;
+}
+
 CFTypeID CFGetTypeID(CFTypeRef object) {
     if(object && LC32CFAllocatorIsBuiltin((CFAllocatorRef)object))
         return CFAllocatorGetTypeID();
+    if(object && LC32CFDictionaryIsCustom(object))
+        return CFDictionaryGetTypeID();
     return object ? (CFTypeID)LC32_CF_CALL(
         LC32CoreFoundationOpGetTypeID, LC32_CF_HOST(object)) : 0;
 }
 
 CFTypeRef CFAutorelease(CFTypeRef object) {
+    if(object && LC32CFAllocatorIsBuiltin((CFAllocatorRef)object)) return object;
     return [(id)object autorelease];
 }
 
 CFIndex CFGetRetainCount(CFTypeRef object) {
+    if(object && LC32CFAllocatorIsBuiltin((CFAllocatorRef)object)) return LONG_MAX;
     return object ? (CFIndex)[(id)object retainCount] : 0;
 }
 
@@ -101,11 +110,14 @@ CFTypeID CFSocketGetTypeID(void) {
 }
 
 CFHashCode CFHash(CFTypeRef object) {
+    if(object && LC32CFAllocatorIsBuiltin((CFAllocatorRef)object))
+        return (CFHashCode)(uintptr_t)object;
     return object ? (CFHashCode)[(id)object hash] : 0;
 }
 
 CFAllocatorRef CFGetAllocator(CFTypeRef object) {
-    (void)object;
+    if(object && LC32CFDictionaryIsCustom(object))
+        return LC32CFDictionaryGetAllocator(object);
     return kCFAllocatorSystemDefault;
 }
 

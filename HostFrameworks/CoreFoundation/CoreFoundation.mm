@@ -4432,6 +4432,34 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             }
             return GuestForCreatedObject(data);
         }
+        case LC32CoreFoundationOpCollectionHasGuestWords: {
+            /* A NULL-callback collection holds whatever was stored in it: a
+             * zero-extended ARM32 word from a guest CF call, or a native
+             * object from an Objective-C one (-addObject:). Native objects
+             * never live in the low 4 GB, so the width tells them apart
+             * without dereferencing anything. */
+            if(!RequireSlots(call, 1)) return 0;
+            CFTypeRef collection = SlotHostObject<CFTypeRef>(call, 0);
+            if(!collection) return 0;
+            std::vector<const void *> words;
+            if(CFGetTypeID(collection) == CFArrayGetTypeID()) {
+                CFArrayRef array = static_cast<CFArrayRef>(collection);
+                words.resize(CFArrayGetCount(array));
+                CFArrayGetValues(array, CFRangeMake(0, words.size()),
+                    words.data());
+            } else if(CFGetTypeID(collection) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef dictionary =
+                    static_cast<CFDictionaryRef>(collection);
+                const CFIndex count = CFDictionaryGetCount(dictionary);
+                words.resize(count * 2);
+                CFDictionaryGetKeysAndValues(dictionary, words.data(),
+                    words.data() + count);
+            }
+            for(const void *word : words) {
+                if(reinterpret_cast<uintptr_t>(word) <= UINT32_MAX) return 1;
+            }
+            return 0;
+        }
         case LC32CoreFoundationOpPropertyListIsValid: {
             if(!RequireSlots(call, 2)) return 0;
             CFPropertyListRef propertyList =

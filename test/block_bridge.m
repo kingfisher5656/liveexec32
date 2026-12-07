@@ -1005,6 +1005,61 @@ int main(void) {
         printf("guest-block-worker-signed-64-result: %s\n",
                workerSigned64ResultPassed ? "PASS" : "FAIL");
 
+        /* GAIDataStore stores an id (^)(NSError **) block (@8@?0^@4) in a
+         * host NSMutableDictionary before retrieving and calling it. Also
+         * verify direct and worker invocation with both non-null and null
+         * object out-parameters. */
+        id (^objectOutBlock)(NSError **) = ^id(NSError **errorOut) {
+            if(!errorOut) return @"null-out";
+            if(*errorOut != nil) {
+                *errorOut = nil;
+                return @"cleared-out";
+            }
+            *errorOut = [NSError errorWithDomain:@"LC32WorkerOutError"
+                                            code:42
+                                        userInfo:nil];
+            return @"out-result";
+        };
+        const BOOL directObjectOutPassed =
+            LC32RunTypedWorkerBlockProbe(objectOutBlock, 7);
+        printf("guest-block-direct-object-out-param: %s\n",
+               directObjectOutPassed ? "PASS" : "FAIL");
+
+        const BOOL workerObjectOutPassed =
+            LC32RunTypedWorkerBlockProbe(objectOutBlock, 5);
+        printf("guest-block-worker-object-out-param: %s\n",
+               workerObjectOutPassed ? "PASS" : "FAIL");
+
+        /* Opaque CF object pointer argument (e.g. CMSampleBufferRef in
+         * AVCaptureStillImageOutput completionHandler:
+         * v12@?0^{opaqueCMSampleBuffer=}4@"NSError"8) and CFStringRef. */
+        struct opaqueCMSampleBuffer;
+        __block BOOL sampleBlockStored = NO;
+        void (^sampleHandler)(struct opaqueCMSampleBuffer *, NSError *) =
+            ^(struct opaqueCMSampleBuffer *sample, NSError *error) {
+                (void)sample;
+                (void)error;
+                sampleBlockStored = YES;
+            };
+        NSMutableDictionary *sampleBox = [NSMutableDictionary dictionary];
+        [sampleBox setObject:sampleHandler forKey:@"sample"];
+        void (^retrievedSampleHandler)(struct opaqueCMSampleBuffer *, NSError *) =
+            [sampleBox objectForKey:@"sample"];
+        if(retrievedSampleHandler) retrievedSampleHandler(NULL, nil);
+        printf("guest-block-opaque-samplebuffer-signature: %s\n",
+               sampleBlockStored ? "PASS" : "FAIL");
+
+        __block BOOL cfWorkerObserved = NO;
+        const BOOL workerCFPointerPassed = LC32RunTypedWorkerBlockProbe(
+            ^(CFStringRef label, NSError *error) {
+                cfWorkerObserved =
+                    [(NSString *)label isEqualToString:@"cf-worker"] &&
+                    [error.domain isEqualToString:@"LC32CFBlock"] &&
+                    error.code == 7;
+            }, 6) && cfWorkerObserved;
+        printf("guest-block-worker-cf-pointer-argument: %s\n",
+               workerCFPointerPassed ? "PASS" : "FAIL");
+
         return invoked && legacyNotificationProbe.invoked &&
             queuedNotificationPassed && operationReusePassed &&
             coalescedStackReused && coalescedCopiesDistinct &&
@@ -1028,6 +1083,8 @@ int main(void) {
             signedCharReturnPassed && scalarPointerPassed &&
             rangeArgumentPassed && workerScalarPassed &&
             workerFiveArgumentPassed && workerUnsigned64Passed &&
-            workerSigned64ResultPassed ? 0 : 1;
+            workerSigned64ResultPassed &&
+            directObjectOutPassed && workerObjectOutPassed &&
+            sampleBlockStored && workerCFPointerPassed ? 0 : 1;
     }
 }

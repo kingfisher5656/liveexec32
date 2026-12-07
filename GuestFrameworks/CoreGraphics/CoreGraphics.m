@@ -1350,6 +1350,14 @@ void CGContextSetLineWidth(CGContextRef context, CGFloat width) {
         LC32_CG_HOST(context), LC32_CG_F32(width));
 }
 
+void CGContextSetLineDash(CGContextRef context, CGFloat phase,
+                          const CGFloat *lengths, size_t count) {
+    if(!context) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpContextSetLineDash,
+        LC32_CG_HOST(context), LC32_CG_F32(phase),
+        LC32_CG_U32((uintptr_t)lengths), LC32_CG_U32((uint32_t)count));
+}
+
 void CGContextSetShouldAntialias(CGContextRef context, bool shouldAntialias) {
     if(context) LC32_CG_CALL(
         LC32CoreGraphicsOpContextSetShouldAntialias,
@@ -1537,6 +1545,38 @@ void CGPathAddArcToPoint(CGMutablePathRef path,
         transform ? LC32_CG_F32(transform->ty) : 0,
         LC32_CG_F32(x1), LC32_CG_F32(y1), LC32_CG_F32(x2),
         LC32_CG_F32(y2), LC32_CG_F32(radius));
+}
+
+void CGPathAddArc(CGMutablePathRef path, const CGAffineTransform *transform,
+                  CGFloat x, CGFloat y, CGFloat radius, CGFloat startAngle,
+                  CGFloat endAngle, bool clockwise) {
+    if(!path) return;
+    LC32_CG_CALL(LC32CoreGraphicsOpPathAddArc,
+        LC32_CG_HOST(path), LC32_CG_U32(transform != NULL),
+        transform ? LC32_CG_F32(transform->a) : 0,
+        transform ? LC32_CG_F32(transform->b) : 0,
+        transform ? LC32_CG_F32(transform->c) : 0,
+        transform ? LC32_CG_F32(transform->d) : 0,
+        transform ? LC32_CG_F32(transform->tx) : 0,
+        transform ? LC32_CG_F32(transform->ty) : 0,
+        LC32_CG_F32(x), LC32_CG_F32(y), LC32_CG_F32(radius),
+        LC32_CG_F32(startAngle), LC32_CG_F32(endAngle),
+        LC32_CG_U32(clockwise != false));
+}
+
+CGPathRef CGPathCreateWithRect(CGRect rect,
+                               const CGAffineTransform *transform) {
+    return (CGPathRef)(uintptr_t)LC32_CG_CALL(
+        LC32CoreGraphicsOpPathCreateWithRect,
+        LC32_CG_U32(transform != NULL),
+        transform ? LC32_CG_F32(transform->a) : 0,
+        transform ? LC32_CG_F32(transform->b) : 0,
+        transform ? LC32_CG_F32(transform->c) : 0,
+        transform ? LC32_CG_F32(transform->d) : 0,
+        transform ? LC32_CG_F32(transform->tx) : 0,
+        transform ? LC32_CG_F32(transform->ty) : 0,
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height));
 }
 
 void CGPathAddCurveToPoint(CGMutablePathRef path,
