@@ -700,6 +700,9 @@ struct LC32HostWeakMappingEntry {
     LC32HostMappingLifetime lifetime;
     u64 retiringOwnerThreadToken;
     LC32HostMappingRetirementProvenance retirementProvenance;
+    /* The thread whose root -dealloc is about to free the guest allocation, or
+     * has done so, while this entry stays for the rest of its teardown. */
+    u64 guestFreedByThreadToken = 0;
     LC32NativeWeakSlot weakHostObject;
     bool weakCompatible;
     bool invocationRetainCompatible;
@@ -954,6 +957,23 @@ static u64 LC32RegisterHostWeakMapping(id hostObject, u32 guestObject) {
         hostObject, guestObject, LC32HostMappingLifetime::Pinned);
 }
 
+/*
+ * The entry is left over from an object whose guest allocation is gone: to
+ * every other thread the address can only name a new object that has no
+ * mapping yet. (BioShock: a worker freed a string, the main thread got the
+ * same address for a UILabel, and -addObject: received nil.) The freeing
+ * thread still needs the old mapping until its -dealloc has returned, which
+ * is before FinalHostRelease. Call with the registry locked.
+ */
+static bool LC32MappingIsOfFreedGuestLocked(
+        const LC32HostWeakMappingEntry &entry, u64 currentThreadToken) {
+    return entry.state == LC32HostWeakMappingState::Retiring &&
+        entry.guestFreedByThreadToken != 0 &&
+        (entry.guestFreedByThreadToken != currentThreadToken ||
+         entry.retirementProvenance ==
+             LC32HostMappingRetirementProvenance::FinalHostRelease);
+}
+
 extern "C" u64 LC32LookupHostMapping(u32 guestObject) {
     if(!guestObject) return 0;
 
@@ -967,6 +987,8 @@ extern "C" u64 LC32LookupHostMapping(u32 guestObject) {
     if(iterator->second->state == LC32HostWeakMappingState::Live) {
         return iterator->second->expectedHostAddress;
     }
+    if(LC32MappingIsOfFreedGuestLocked(
+            *iterator->second, currentThreadToken)) return 0;
     /* Only retirement paths which explicitly own a native lifetime lease may
      * keep resolving the raw address. LC32GuestLifetimePin can also publish a
      * Retiring entry while its native peer is already deallocating; thread
@@ -1586,6 +1608,21 @@ static bool LC32DetachRetiringGuestKey(u32 guestObject) {
     LC32HostWeakRegistry &registry = LC32HostWeakMappings();
     std::lock_guard<std::mutex> lock(registry.mutex);
     auto iterator = registry.entries.find(guestObject);
+    if(iterator != registry.entries.end() &&
+       iterator->second->state == LC32HostWeakMappingState::Retiring &&
+       !iterator->second->guestFreedByThreadToken &&
+       (iterator->second->retirementProvenance ==
+            LC32HostMappingRetirementProvenance::
+                GuestTeardownWithNativeOwnership ||
+        iterator->second->retirementProvenance ==
+            LC32HostMappingRetirementProvenance::
+                GuestTeardownWithoutNativePeer)) {
+        /* An ordinary final release. Its Finish step removes this entry, but
+         * runs only after the allocation has been freed. */
+        iterator->second->guestFreedByThreadToken =
+            LC32CurrentHostMappingThreadToken();
+        return true;
+    }
     if(iterator == registry.entries.end() ||
        iterator->second->state != LC32HostWeakMappingState::Retiring ||
        (iterator->second->retirementProvenance !=
@@ -1829,7 +1866,9 @@ LC32TryRetainHostWeakReference(u32 guestObject) {
         LC32HostWeakRegistry &registry = LC32HostWeakMappings();
         std::lock_guard<std::mutex> lock(registry.mutex);
         auto iterator = registry.entries.find(guestObject);
-        if(iterator == registry.entries.end()) {
+        if(iterator == registry.entries.end() ||
+           LC32MappingIsOfFreedGuestLocked(*iterator->second,
+               LC32CurrentHostMappingThreadToken())) {
             return LC32HostWeakRetainNoMapping;
         }
         entry = iterator->second;

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -75,7 +76,7 @@ bool IsBlockingCall(int number) {
         case 368: // workq_kernreturn
         case -31: case -32: // mach_msg_trap, mach_msg_overwrite_trap
         case -36: case -37: case -38: case -39: // semaphore waits
-        case -89: // mach_wait_until
+        case -90: // mach_wait_until
         case 1017: // LC32GuestCallbackExecutorWait
         case LC32ProfileYieldSleepNumber:
             return true;
@@ -112,11 +113,83 @@ void Add(std::atomic<uint64_t> &counter, uint64_t value) {
     counter.fetch_add(value, std::memory_order_relaxed);
 }
 
+/*
+ * CPU time from the kernel for every thread of the process, ours and the
+ * system's. The "busy" times below are wall time: a host call that waits (the
+ * audio unit's pacing, the GPU) counts as busy there but costs no heat.
+ */
+void ReportCPU(double seconds) {
+    struct Usage { uint64_t id; double ms; char name[64]; };
+    static std::unordered_map<uint64_t, double> last;
+    std::unordered_map<uint64_t, double> current;
+    std::vector<Usage> threads;
+    // The process total includes threads that have exited since.
+    static double lastTotal = 0;
+    struct rusage self = {};
+    getrusage(RUSAGE_SELF, &self);
+    const double total = (self.ru_utime.tv_sec + self.ru_stime.tv_sec) * 1e3 +
+        (self.ru_utime.tv_usec + self.ru_stime.tv_usec) / 1e3;
+    const double window = total - lastTotal;
+    lastTotal = total;
+    thread_act_array_t list = nullptr;
+    mach_msg_type_number_t count = 0;
+    if(task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return;
+    for(mach_msg_type_number_t i = 0; i < count; i++) {
+        thread_identifier_info_data_t identity = {};
+        thread_extended_info_data_t info = {};
+        mach_msg_type_number_t size = THREAD_IDENTIFIER_INFO_COUNT;
+        bool ok = thread_info(list[i], THREAD_IDENTIFIER_INFO,
+            (thread_info_t)&identity, &size) == KERN_SUCCESS;
+        size = THREAD_EXTENDED_INFO_COUNT;
+        ok = ok && thread_info(list[i], THREAD_EXTENDED_INFO,
+            (thread_info_t)&info, &size) == KERN_SUCCESS;
+        mach_port_deallocate(mach_task_self(), list[i]);
+        if(!ok) continue;
+        // Nanoseconds, unlike what its header says for some systems.
+        const double ms = (info.pth_user_time + info.pth_system_time) / 1e6;
+        current[identity.thread_id] = ms;
+        const auto before = last.find(identity.thread_id);
+        Usage usage = {identity.thread_id,
+            (ms - (before == last.end() ? 0 : before->second)) /
+                (seconds > 0 ? seconds : 1), {}};
+        strlcpy(usage.name, info.pth_name, sizeof(usage.name));
+        threads.push_back(usage);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(*list));
+    last.swap(current);
+    if(seconds <= 0) return; // only the starting point
+    std::sort(threads.begin(), threads.end(),
+        [](const Usage &a, const Usage &b) { return a.ms > b.ms; });
+    std::string text;
+    for(size_t i = 0; i < threads.size() && i < 10 && threads[i].ms >= 1; i++) {
+        char item[112];
+        snprintf(item, sizeof(item), " %llu%s%s %.0f",
+            (unsigned long long)threads[i].id, threads[i].name[0] ? ":" : "",
+            threads[i].name, threads[i].ms);
+        text += item;
+    }
+    // Energy the kernel charged to this process for CPU use, where it says.
+    using Rusage = int (*)(int, int, void *);
+    static const Rusage rusage = (Rusage)dlsym(RTLD_DEFAULT, "proc_pid_rusage");
+    static uint64_t lastEnergy = 0;
+    struct rusage_info_v6 usage = {};
+    char energy[48] = "";
+    if(rusage && rusage(getpid(), RUSAGE_INFO_V6, &usage) == 0 &&
+            usage.ri_energy_nj) {
+        if(lastEnergy) snprintf(energy, sizeof(energy), ", %.0f mW",
+            (usage.ri_energy_nj - lastEnergy) / 1e6 / seconds);
+        lastEnergy = usage.ri_energy_nj;
+    }
+    fprintf(stderr, "LC32PROF   cpu: %.0f ms/s in %u threads%s; most:%s\n",
+        window / seconds, count, energy, text.c_str());
+}
+
 void Report(double seconds) {
     const uint64_t frameCount = frames.exchange(0, std::memory_order_relaxed);
     fprintf(stderr, "LC32PROF ---- %.1f s, %llu presents (%.1f fps); "
         "times are ms per second of wall time\n", seconds,
         (unsigned long long)frameCount, frameCount / seconds);
+    ReportCPU(seconds);
     {
         // Memory: iOS kills the app at its footprint limit (4 GB on an
         // iPhone 14 Pro). Footprint minus malloc minus guest pages is mostly
@@ -269,6 +342,7 @@ extern "C" void LC32ProfileInitialize(void) {
     fprintf(stderr, "LC32: profiling enabled (LC32_PROFILE)\n");
     std::thread([] {
         pthread_setname_np("LC32Profile");
+        ReportCPU(0);
         uint64_t last = mach_absolute_time();
         for(;;) {
             sleep(5);

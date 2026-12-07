@@ -528,10 +528,19 @@ static size_t NativeGuestJitCacheSize() {
  * the others stay below 2 MiB. Start small, and let Dynarmic replace the
  * cache with a full-size one the first time it fills up, normally while the
  * game is still loading. LC32_JIT_CACHE_GROW=0 restores full-size caches; 1
- * turns growing on elsewhere, for testing.
+ * turns growing on elsewhere, for testing, and 2 does so as if the debugger
+ * had already left.
  */
 static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
 static constexpr size_t InitialMainJitCacheSize = size_t{32} << 20;
+/*
+ * StikDebug detaches about 90 seconds after the launch. A worker that fills
+ * its first cache later than that takes one of these, which were prepared at
+ * the launch, instead of clearing the small one over and over (a third thread
+ * in BioShock came within 1 MiB of that). LC32_JIT_SPARE_CACHES sets the
+ * number (0-8).
+ */
+static constexpr long DefaultSpareJitCaches = 2;
 static void *mainJitGrowthReservation = nullptr;
 static size_t mainJitGrowthSize = 0;
 
@@ -551,7 +560,9 @@ static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
     const bool dualMapped = NativeGuestJitUsesDualMapping();
     const bool needsDebugger =
         dualMapped && oaknut::detail::UsesJIT26PrepareRegion();
-    const int traced = needsDebugger ? HostProcessTraced() : 1;
+    const char *test = getenv("LC32_JIT_CACHE_GROW");
+    const int traced = test != nullptr && test[0] == '2' ? 0
+        : needsDebugger ? HostProcessTraced() : 1;
     bool possible = traced == 1;
     if (possible && dualMapped) {
         // Claim address space the debugger can reach before agreeing. Only
@@ -561,6 +572,13 @@ static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
             reservation = std::exchange(mainJitGrowthReservation, nullptr);
         if (!oaknut::ReserveNextDualCodeBlock(reservation, size))
             possible = !needsDebugger;
+    }
+    if (!possible && dualMapped &&
+            oaknut::UseSpareForNextDualCodeBlock(size)) {
+        fprintf(stderr,
+            "LC32: a guest JIT cache grows into %zu MiB prepared at launch "
+            "(traced=%d)\n", size >> 20, traced);
+        return true;
     }
     static std::atomic<unsigned> refusals{0};
     if (!possible && refusals.fetch_add(1) < 4) {
@@ -676,6 +694,29 @@ static bool PoolNativeGuestJit(
     return true;
 }
 
+static void PrepareSpareJitCaches(size_t size) {
+    if (!NativeGuestJitCachesGrow() || !NativeGuestJitUsesDualMapping() ||
+            size <= InitialWorkerJitCacheSize) {
+        return;
+    }
+    long count = DefaultSpareJitCaches;
+    if (const char *value = getenv("LC32_JIT_SPARE_CACHES"))
+        count = std::clamp<long>(strtol(value, nullptr, 10), 0, 8);
+    long built = 0;
+    // Preparing one without the debugger would kill the process.
+    while (built < count &&
+            (!NativeGuestJitsNeedDebuggerPrepare() ||
+             HostProcessTraced() == 1) &&
+            oaknut::AddSpareDualCodeBlock(size)) {
+        ++built;
+    }
+    if (count > 0) {
+        fprintf(stderr,
+            "LC32: prepared %ld of %ld spare JIT caches (%zu MiB each)\n",
+            built, count, size >> 20);
+    }
+}
+
 static void PrewarmNativeGuestJits() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -742,6 +783,8 @@ static void PrewarmNativeGuestJits() {
                 ++pthreadBuilt;
             }
         }
+
+        PrepareSpareJitCaches(pthreadCacheSize);
 
         fprintf(stderr,
             "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",

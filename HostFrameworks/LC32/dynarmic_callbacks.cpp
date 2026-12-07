@@ -38,21 +38,49 @@ static bool GuestSVCMayPark(int number) {
 }
 extern "C" uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket, uint32_t);
 /*
- * Calls a loop that is only waiting for something also makes: reading the
- * clock, yielding, locking, checking a socket or an OpenAL source. Everything
- * else shows LC32GuestYield() that the thread is doing real work.
+ * Objective-C messages a waiting loop sends on every turn. Modern Combat 4
+ * asks whether its view takes touches yet, and makes its GL context current,
+ * 60,000 times a second until its intro movie has ended. Making a context
+ * current draws nothing; GL calls report their own work.
  */
-static bool GuestSVCIsPolling(int number, uint64_t hostFunction) {
+static bool GuestSelectorIsPolling(uint64_t hostSelector) {
+    static const SEL selectors[] = {
+        sel_registerName("isUserInteractionEnabled"),
+        sel_registerName("setCurrentContext:"),
+    };
+    const SEL selector = (SEL)(hostSelector & ~LC32_HOST_SELECTOR_FLAG_MASK);
+    for (const SEL polling : selectors) {
+        if (selector == polling) return true;
+    }
+    return false;
+}
+/*
+ * Calls a loop that is only waiting for something also makes: reading the
+ * clock, yielding, locking, checking a socket, an OpenAL source or a view.
+ * Everything else shows LC32GuestYield() that the thread is doing real work.
+ */
+static bool GuestSVCIsPolling(int number, const std::array<u32, 16> &regs) {
+    const auto wide = [&](int low) {
+        return (u64)regs[low] | ((u64)regs[low + 1] << 32);
+    };
     switch (number) {
         case -3: case 116: // mach_absolute_time, gettimeofday
         case -59: case -60: case -61: // swtch_pri, swtch, thread_switch
         case 301: case 302: // psynch_mutexwait / mutexdrop
+        case 515: case 516: // ulock_wait / ulock_wake
         case 93: case 407: // select, select_nocancel
         case 230: case 417: // poll, poll_nocancel
+        case 1022: // LC32LookupHostMapping, before each Objective-C message
             return true;
+        case 202: // sysctl that only reads
+            return regs[4] == 0;
         case 1002: // LC32InvokeHostCRet32; both report their own work
-            return hostFunction == (uint64_t)&LC32_OpenGLES_Dispatch ||
-                hostFunction == (uint64_t)&LC32_OpenAL_Dispatch;
+            return wide(0) == (u64)&LC32_OpenGLES_Dispatch ||
+                wide(0) == (u64)&LC32_OpenAL_Dispatch;
+        case 1006: // LC32InvokeHostSelector
+            if (!GuestSelectorIsPolling(wide(2))) return false;
+            LC32GuestYieldNoteStatePoll();
+            return true;
         default:
             return false;
     }
@@ -1685,10 +1713,17 @@ public:
         // addresses only as keys): let unmapped guest memory be reclaimed
         // meanwhile (see GuestVmEpochPark).
         const int number = (int)cpu->Regs()[12];
-        if (!GuestSVCIsPolling(number, (u64)cpu->Regs()[0] |
-                ((u64)cpu->Regs()[1] << 32))) {
+        if (!GuestSVCIsPolling(number, cpu->Regs())) {
             LC32GuestYieldNoteWork();
         }
+        // Time blocked on a lock is not spent computing.
+        struct LockWait {
+            const uint64_t start;
+            ~LockWait() {
+                if (start)
+                    LC32GuestYieldNoteLockWait(mach_absolute_time() - start);
+            }
+        } lockWait{number == 301 || number == 515 ? mach_absolute_time() : 0};
         if (GuestSVCMayPark(number)) {
             GuestVmEpochPark park(CurrentGuestVmEpochParticipantForThread());
             CallSVCProfiled(swi);

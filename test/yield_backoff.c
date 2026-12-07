@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -44,6 +45,21 @@ static void *Run(void *unused) {
     const unsigned polls = PollFor(1.0);
     printf("idle polling: %u polls in a second\n", polls);
     if(polls > 20000) failures++;
+
+    /* The same for a loop that also reads a sysctl now and then, as Modern
+     * Combat 4's does about once a millisecond. */
+    const double end = Now() + 1.0;
+    unsigned mixed = 0;
+    while(Now() < end) {
+        if(mixed++ % 4 == 0) {
+            int mib[2] = {CTL_HW, HW_NCPU}, count;
+            size_t size = sizeof(count);
+            sysctl(mib, 2, &count, &size, NULL, 0);
+        }
+        sched_yield();
+    }
+    printf("idle polling with sysctl: %u polls in a second\n", mixed);
+    if(mixed > 20000) failures++;
 
     /* 2. A worker that yields between jobs keeps its speed, even right after
      *    idling. 30 us of work per yield, 0.3 s of work in all. */

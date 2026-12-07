@@ -311,6 +311,41 @@ bool Dynarmic_nativeInitialize() {
     return true;
 }
 
+/*
+ * One bit per guest page, set while the page has an entry in
+ * sharedHandle.memory, so that a search for free address space can skip mapped
+ * pages 64 at a time. Looking up each page in the hash table took 0.3 ms per
+ * mmap in BioShock on an iPhone 14 Pro. Guarded by guestVmMutex.
+ */
+static constexpr u64 GuestPageCount =
+    (UINT64_C(1) << 32) / DYN_PAGE_SIZE;
+static u64 guestPageUsed[GuestPageCount / 64];
+
+static void MarkGuestPageUsed(u64 address, bool used) {
+    const u64 page = address / DYN_PAGE_SIZE;
+    const u64 bit = UINT64_C(1) << (page % 64);
+    if (used) {
+        guestPageUsed[page / 64] |= bit;
+    } else {
+        guestPageUsed[page / 64] &= ~bit;
+    }
+}
+
+/* The first page in [page, end) that is used (or free), or end. */
+static u64 FindGuestPage(u64 page, u64 end, bool used) {
+    while (page < end) {
+        u64 word = guestPageUsed[page / 64];
+        if (!used) word = ~word;
+        word >>= page % 64;
+        if (word != 0) {
+            return std::min(end,
+                page + static_cast<u64>(__builtin_ctzll(word)));
+        }
+        page = (page / 64 + 1) * 64;
+    }
+    return end;
+}
+
 static void ReleaseMemoryBackingReference(
         t_memory_backing backing) {
     if (backing == nullptr) {
@@ -448,6 +483,7 @@ void Dynarmic_nativeDestroy() {
             }
             kh_destroy(memory, memory);
             sharedHandle.memory = nullptr;
+            memset(guestPageUsed, 0, sizeof(guestPageUsed));
         }
     }
     if (sharedHandle.page_table != nullptr ||
@@ -713,6 +749,7 @@ int Dynarmic_munmap(u64 address, u64 size) {
             ReleaseMemoryPageBacking(page);
             free(page);
             kh_del(memory, memory, k);
+            MarkGuestPageUsed(vaddr, false);
         }
     }
     lock.unlock();
@@ -743,6 +780,7 @@ static void RollbackGuestPageReservations(
                 kh_value(memory, entry) ==
                     iterator->page) {
             kh_del(memory, memory, entry);
+            MarkGuestPageUsed(iterator->address, false);
         }
         free(iterator->page);
     }
@@ -834,29 +872,21 @@ static u64 Dynarmic_mem_reserve(
          * request), which breaks clients such as libobjc autorelease pages.
          */
         for (;;) {
-            bool collision = false;
-            const u64 candidateEnd =
-                address + size;
-            for(u64 vaddr = address;
-                    vaddr < candidateEnd;
-                    vaddr += DYN_PAGE_SIZE) {
-                if(kh_get(memory, memory, vaddr) == kh_end(memory)) {
-                    continue;
-                }
-                const u64 next =
-                    vaddr + DYN_PAGE_SIZE;
-                if (!AlignGuestAddress(
-                        next, mask, &address) ||
-                        !GuestAddressRangeIsValid32(
-                            address, size)) {
-                    errno = ENOMEM;
-                    return UINT64_MAX;
-                }
-                collision = true;
+            const u64 end = (address + size) / DYN_PAGE_SIZE;
+            const u64 collision =
+                FindGuestPage(address / DYN_PAGE_SIZE, end, true);
+            if (collision == end) {
                 break;
             }
-            if(!collision) {
-                break;
+            // Every candidate that starts in this run of used pages collides.
+            const u64 next =
+                FindGuestPage(collision, GuestPageCount, false);
+            if (!AlignGuestAddress(
+                    next * DYN_PAGE_SIZE, mask, &address) ||
+                    !GuestAddressRangeIsValid32(
+                        address, size)) {
+                errno = ENOMEM;
+                return UINT64_MAX;
             }
         }
     }
@@ -913,6 +943,7 @@ static u64 Dynarmic_mem_reserve(
             return UINT64_MAX;
         }
         kh_value(memory, k) = page;
+        MarkGuestPageUsed(vaddr, true);
     }
 
     LC32_DEBUG_PRINTF("Dynarmic_mem_reserve: 0x%llx-0x%llx\n", address, address + size);

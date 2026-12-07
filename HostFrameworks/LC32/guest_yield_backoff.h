@@ -30,6 +30,13 @@ bool LC32GuestYield(void);
 /// The calling guest thread did something other than poll.
 void LC32GuestYieldNoteWork(void);
 
+/// The calling guest thread asked for a state that games wait on (whether a
+/// view takes touches): not work, and a sign that it is idling.
+void LC32GuestYieldNoteStatePoll(void);
+
+/// Time the calling guest thread was blocked on a lock.
+void LC32GuestYieldNoteLockWait(uint64_t ticks);
+
 /// Time the calling guest thread spent in GL calls that put nothing on screen
 /// by themselves (clears, flushes); it does not count as work.
 void LC32GuestYieldNoteEmptyGL(uint64_t ticks);

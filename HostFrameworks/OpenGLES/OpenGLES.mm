@@ -4487,6 +4487,21 @@ extern "C" void LC32_OpenGLES_ProfileReport(double seconds) {
         top += " #" + std::to_string(rates[i].op) + " " +
             std::to_string((uint64_t)(rates[i].calls / seconds)) + "/s";
     fprintf(stderr, "LC32PROF   GL calls:%s\n", top.c_str());
+    // The slowest ones: a call that waits for the GPU is rarely a frequent one.
+    std::vector<OpWindow> slowest = rates;
+    std::sort(slowest.begin(), slowest.end(),
+        [](const OpWindow &a, const OpWindow &b) {
+            return a.totalTicks > b.totalTicks;
+        });
+    std::string times;
+    for(size_t i = 0; i < slowest.size() && i < 6; i++) {
+        char item[64];
+        snprintf(item, sizeof(item), " #%u %.1fms/%.0f", slowest[i].op,
+            (double)slowest[i].totalTicks * ticksToNs / 1e6 / seconds,
+            slowest[i].calls / seconds);
+        times += item;
+    }
+    fprintf(stderr, "LC32PROF   GL time:%s\n", times.c_str());
     fprintf(stderr, "LC32PROF   GL objects named since launch:%s\n", objects.c_str());
     if(windowAllCalls && seconds > 0.0) {
         const double splitOpPct =
