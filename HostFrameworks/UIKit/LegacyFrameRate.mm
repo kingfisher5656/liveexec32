@@ -155,7 +155,8 @@ uint64_t NanosecondsToTicks(uint64_t nanoseconds) {
     return nanoseconds * timebase.denom / timebase.numer;
 }
 
-/* LC32_FPS_LOG=1 prints the guest's present rate every five seconds. */
+/* LC32_FPS_LOG=1 prints the guest's present rate every five seconds, for
+ * OpenGL ES presents and Metal drawables alike. */
 void LogGuestPresentRate() {
     static const bool enabled = getenv("LC32_FPS_LOG") != nullptr;
     if(!enabled) return;
@@ -344,6 +345,30 @@ extern "C" void LC32UIKitNoteGuestPresent(void);
     if(result) LC32UIKitNoteGuestPresent();
     return result;
     }
+}
+
+@end
+
+/*
+ * Metal frames, for LC32_FPS_LOG and the profiler's frame count only; they are
+ * not paced. A renderer takes one drawable per frame, while it can present in
+ * several ways, on private classes (Zen Garden: -[CAMetalDrawable present]).
+ * A drawable that is never shown, or a request that times out, counts too.
+ * didInvoke leaves the returned drawable and its lifetime alone.
+ */
+static void GuestMetalDrawableTaken(id, const uint64_t *) {
+    LogGuestPresentRate();
+    LC32ProfileAddPresent(0, 0);
+}
+
+@interface CAMetalLayer (LC32GuestFrameCount)
+@end
+
+@implementation CAMetalLayer (LC32GuestFrameCount)
+
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(nextDrawable),
+        {nullptr, GuestMetalDrawableTaken});
 }
 
 @end
