@@ -299,6 +299,8 @@ extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(UIWindow *);
 extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(UIWindow *);
 extern "C" bool LC32UIKitHostedStatusBarOrientationFollowsGuest(UIWindow *);
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation);
+extern "C" void LC32RefitPortraitPhoneCanvasWindowNow(UIWindow *);
+extern "C" void LC32RefitPortraitPhoneCanvasWindowLater(UIWindow *);
 
 // Weak reference. Production builds this file without ARC; the
 // compatibility-switch test builds it with ARC.
@@ -425,9 +427,26 @@ extern "C" void LC32UIKitGuestStatusBarSideChanged(UIWindow *keyWindow);
 // its sideways canvas, and showing it re-lays out the scaled game window (pause
 // menus toggle it). Keep it hidden while the game is shown that way, and for
 // an iPhone game on an iPad's phone canvas (LC32UIKitGuestKeepsStatusBarHidden).
+// A rootless portrait window whose game set a landscape side (H.A.W.X) draws
+// sideways in a portrait scene too.
 static bool LC32GuestStatusBarStaysHidden(void) {
     return LC32UIKitPortraitHostedStatusBarOrientation() ||
-        LC32UIKitGuestKeepsStatusBarHidden();
+        LC32UIKitGuestKeepsStatusBarHidden() ||
+        (UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)
+            LC32GuestCosmeticStatusBarOrientation.load()) &&
+         LC32UIKitGuestStatusBarOrientationIsCosmetic(
+            (UIWindow *)LC32LoadGuestKeyWindow()));
+}
+
+// iPhone OS left an app's window alone when its status bar came or went.
+// UIKit now moves the window's top edge to the bar's bottom edge (or to the
+// top of the screen once it is hidden) and keeps the bottom edge, which pulls
+// the centered portrait phone canvas to that end of the screen until the next
+// device turn. Center it again, now and after UIKit's own deferred layout.
+static void LC32GuestStatusBarVisibilityChanged(void) {
+    UIWindow *window = (UIWindow *)LC32LoadGuestKeyWindow();
+    if(pthread_main_np()) LC32RefitPortraitPhoneCanvasWindowNow(window);
+    LC32RefitPortraitPhoneCanvasWindowLater(window);
 }
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden animated:(BOOL)animated {
@@ -437,6 +456,7 @@ static bool LC32GuestStatusBarStaysHidden(void) {
     using SetHidden = void (*)(id, SEL, BOOL, BOOL);
     ((SetHidden)LC32NativeHostMethod(self, original))(
         self, original, hidden, animated);
+    LC32GuestStatusBarVisibilityChanged();
 }
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden {
@@ -445,6 +465,7 @@ static bool LC32GuestStatusBarStaysHidden(void) {
     const SEL original = @selector(setStatusBarHidden:);
     using SetHidden = void (*)(id, SEL, BOOL);
     ((SetHidden)LC32NativeHostMethod(self, original))(self, original, hidden);
+    LC32GuestStatusBarVisibilityChanged();
 }
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden
@@ -455,6 +476,7 @@ static bool LC32GuestStatusBarStaysHidden(void) {
     using SetHidden = void (*)(id, SEL, BOOL, UIStatusBarAnimation);
     ((SetHidden)LC32NativeHostMethod(self, original))(
         self, original, hidden, animation);
+    LC32GuestStatusBarVisibilityChanged();
 }
 
 static bool LC32GuestKeepStatusBarOrientationCosmetic(
