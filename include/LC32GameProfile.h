@@ -72,6 +72,10 @@ inline const LC32GameProfile *LC32CurrentGameProfile() {
         /* Robo5 (Unity 3.4.1, SDK 5.0): landscape-only EAGLView root. On the
          * portrait canvas its 960x640 picture was cropped or sideways. */
         { "com.yuguosoft.robo5", nullptr, 0, 0, false, true, false, true },
+        /* Ancient War (Torque 2D, SDK 5.1): the GL view is the root of a
+         * controller that accepts only landscape right, drawn unturned at
+         * 480x320; the portrait canvas showed it upright and cut off. */
+        { "com.trinitigame.ancientwar", nullptr, 0, 0, false, true },
     };
     static const LC32GameProfile none = {};
     static std::atomic<const LC32GameProfile *> cached{nullptr};
