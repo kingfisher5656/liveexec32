@@ -8003,12 +8003,14 @@ extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(
 
 /* The same game launched upright (portrait-hosted): the scene and window stay
  * portrait and the game turns its own sideways picture, so the side it sets
- * becomes the hosted side (status bar, UIDevice readings, hosted movies). */
+ * becomes the hosted side (status bar, UIDevice readings, hosted movies).
+ * N.O.V.A. 2 (SDK 4.3) does not follow the phone on an iPhone; its Screen
+ * Orientation option flips the picture and sets the side, and its EAGLView
+ * maps touches by statusBarOrientation, so keeping the launch side mirrored
+ * every touch after the flip. */
 extern "C" bool LC32UIKitHostedStatusBarOrientationFollowsGuest(
         UIWindow *guestKeyWindow) {
-    // Hosted pre-iOS-6 games (Starfront) keep their hosted side.
-    return LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
-        LC32PortraitHostedLandscape == LC32PortraitHostState::Hosted &&
+    return LC32PortraitHostedLandscape == LC32PortraitHostState::Hosted &&
         LC32RootlessGuestSetsStatusBarSide(guestKeyWindow);
 }
 
