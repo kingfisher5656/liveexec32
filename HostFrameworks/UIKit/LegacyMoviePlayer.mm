@@ -1,10 +1,12 @@
 #import <UIKit/UIKit.h>
+#include <CoreMedia/CMTime.h>
 #import <CoreVideo/CoreVideo.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <cmath>
 #include "LiveExec32Shared.h"
 #include "../../include/LC32GameProfile.h"
 
@@ -1144,11 +1146,116 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
         });
 }
 
+/*
+ * initialPlaybackTime and endPlaybackTime bounded the part of the file a movie
+ * player played; negative (the default) meant the file's own start and end.
+ * Current MediaPlayer hands both to AVKit's player controller, which drops
+ * them while there is no AVPlayerItem. -prepareToPlay creates that item, so
+ * times set before it, the usual order, are lost. A start time never seeks
+ * either; it only bounds reverse playback. Asphalt 5 HD queues its trailer
+ * file twice: up to 7.5 s with touches off, then from 8 s where a tap skips
+ * it. The first part ran through the whole file, and no tap did anything.
+ *
+ * Remember the times on the player and apply them to each new item.
+ */
+const void *LC32MovieInitialTimeKey = &LC32MovieInitialTimeKey;
+const void *LC32MovieEndTimeKey = &LC32MovieEndTimeKey;
+
+// 0 when the app set none (or a negative or undefined one).
+double LC32MovieTimeBound(id player, const void *key) {
+    return [(NSNumber *)objc_getAssociatedObject(player, key) doubleValue];
+}
+
+void LC32SetMovieTimeBound(id player, const void *key, double seconds) {
+    objc_setAssociatedObject(player, key,
+        std::isfinite(seconds) && seconds > 0 ? @(seconds) : nil,
+        OBJC_ASSOCIATION_RETAIN);
+}
+
+// Invalid (no bound) for 0. Built by hand: CoreMedia is not linked here.
+CMTime LC32MovieTime(double seconds) {
+    CMTime time = {};
+    if(seconds <= 0 || seconds > 1e9) return time;
+    time.timescale = 600;
+    time.value = (CMTimeValue)std::llround(seconds * time.timescale);
+    time.flags = kCMTimeFlags_Valid;
+    return time;
+}
+
+id LC32MoviePlayerCurrentItem(id player) {
+    id avPlayer = LC32MoviePlayerAVPlayer(player);
+    return [avPlayer respondsToSelector:@selector(currentItem)]
+        ? ((id (*)(id, SEL))objc_msgSend)(avPlayer, @selector(currentItem))
+        : nil;
+}
+
+void LC32ApplyMovieEndTime(id player, id item) {
+    SEL setEnd = @selector(setForwardPlaybackEndTime:);
+    if(![item respondsToSelector:setEnd]) return;
+    double end = LC32MovieTimeBound(player, LC32MovieEndTimeKey);
+    if(end <= LC32MovieTimeBound(player, LC32MovieInitialTimeKey)) end = 0;
+    ((void (*)(id, SEL, CMTime))objc_msgSend)(item, setEnd,
+        LC32MovieTime(end));
+    if(end > 0) fprintf(stderr, "LC32: movie ends at %.2f s\n", end);
+}
+
+void LC32ApplyMovieInitialTime(id player, id item, bool seek) {
+    // AVKit takes the reverse end as the beginning (replay, repeat).
+    SEL setStart = @selector(setReversePlaybackEndTime:);
+    SEL seekTo = @selector(seekToTime:toleranceBefore:toleranceAfter:);
+    if(![item respondsToSelector:setStart] ||
+            ![item respondsToSelector:seekTo]) return;
+    const double start = LC32MovieTimeBound(player, LC32MovieInitialTimeKey);
+    const CMTime bound = LC32MovieTime(start);
+    ((void (*)(id, SEL, CMTime))objc_msgSend)(item, setStart, bound);
+    if(!seek) return;
+    CMTime zero = {};
+    zero.timescale = 1;
+    zero.flags = kCMTimeFlags_Valid;
+    ((void (*)(id, SEL, CMTime, CMTime, CMTime))objc_msgSend)(item, seekTo,
+        (bound.flags & kCMTimeFlags_Valid) ? bound : zero, zero, zero);
+    if(start > 0) fprintf(stderr, "LC32: movie starts at %.2f s\n", start);
+}
+
+void LC32LegacyMoviePlayerSetInitialPlaybackTime(id self, SEL cmd,
+                                                 NSTimeInterval time) {
+    const double previous = LC32MovieTimeBound(self, LC32MovieInitialTimeKey);
+    LC32SetMovieTimeBound(self, LC32MovieInitialTimeKey, time);
+    const double start = LC32MovieTimeBound(self, LC32MovieInitialTimeKey);
+    id item = LC32MoviePlayerCurrentItem(self);
+    if(!item || start == previous) return;
+    /* It says where playback starts: move a movie still at its old start (or
+     * not loaded yet, NaN), but leave one under way where it is. */
+    const double current = ((double (*)(id, SEL))objc_msgSend)(
+        self, @selector(currentPlaybackTime));
+    const bool underWay = current > 0.05 &&
+        std::fabs(current - previous) > 0.05;
+    LC32ApplyMovieInitialTime(self, item, !underWay);
+    // An end counts only when it is past the start.
+    if(LC32MovieTimeBound(self, LC32MovieEndTimeKey) > 0)
+        LC32ApplyMovieEndTime(self, item);
+}
+
+void LC32LegacyMoviePlayerSetEndPlaybackTime(id self, SEL cmd,
+                                             NSTimeInterval time) {
+    LC32SetMovieTimeBound(self, LC32MovieEndTimeKey, time);
+    if(id item = LC32MoviePlayerCurrentItem(self))
+        LC32ApplyMovieEndTime(self, item);
+}
+
+// Also reached from the native -play, which prepares the player first.
 void LC32LegacyMoviePlayerPrepareToPlay(id self, SEL cmd) {
     LC32SetMoviePlayerStopped(self, false);
     objc_setAssociatedObject(self, LC32MoviePlayerPlayingPostedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    id previousItem = LC32MoviePlayerCurrentItem(self);
     ((void (*)(id, SEL))LC32OriginalMoviePlayerPrepareToPlay)(self, cmd);
+    id item = LC32MoviePlayerCurrentItem(self);
+    if(!item || item == previousItem) return;
+    if(LC32MovieTimeBound(self, LC32MovieInitialTimeKey) > 0)
+        LC32ApplyMovieInitialTime(self, item, true);
+    if(LC32MovieTimeBound(self, LC32MovieEndTimeKey) > 0)
+        LC32ApplyMovieEndTime(self, item);
 }
 
 /*
@@ -1590,6 +1697,16 @@ void LC32InstallLegacyMoviePlayerStopHooks() {
             fullscreen, (IMP)LC32LegacyMoviePlayerSetFullscreen);
         LC32OriginalMoviePlayerSetFullscreenAnimated = method_setImplementation(
             fullscreenAnimated, (IMP)LC32LegacyMoviePlayerSetFullscreenAnimated);
+    }
+    Method initialTime = class_getInstanceMethod(playerClass,
+        @selector(setInitialPlaybackTime:));
+    Method endTime = class_getInstanceMethod(playerClass,
+        @selector(setEndPlaybackTime:));
+    if(initialTime && endTime) {
+        method_setImplementation(initialTime,
+            (IMP)LC32LegacyMoviePlayerSetInitialPlaybackTime);
+        method_setImplementation(endTime,
+            (IMP)LC32LegacyMoviePlayerSetEndPlaybackTime);
     }
     Method viewMethod = class_getInstanceMethod(playerClass, @selector(view));
     if(viewMethod && !LC32OriginalMoviePlayerView) {
