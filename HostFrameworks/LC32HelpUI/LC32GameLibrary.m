@@ -246,6 +246,7 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
             screen.nativeBounds.size.height) / screen.nativeScale - 1024) < 0.5;
         /* The same list as UIKit.mm's knownClassic. */
         const BOOL classic = !families.supportsPhone ||
+            [self.bundleIdentifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [self.bundleIdentifier isEqualToString:@"com.gameloft.9mm"] ||
             [self.bundleIdentifier
                 isEqualToString:@"com.gameloft.ModernCombat4"] ||

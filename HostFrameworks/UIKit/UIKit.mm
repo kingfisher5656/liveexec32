@@ -985,8 +985,10 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
          * own screen, keeping the iPhone 6 model's full resolution. */
         /* Zuma's Revenge HD lays out its 1024x768 iPad screen only. Modern
          * Combat 4 draws landscape into a rootless portrait window sized
-         * from the screen, which only the classic screen turns. */
+         * from the screen, which only the classic screen turns. RAGE HD
+         * hard-codes a 1024-point-wide iPad movie view. */
         const bool knownClassic =
+            [identifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [identifier isEqualToString:@"com.gameloft.9mm"] ||
             [identifier isEqualToString:@"com.gameloft.ModernCombat4"] ||
             [identifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
@@ -2787,6 +2789,8 @@ static void LC32ClearRootlessIPadParentTurn(UIWindow *window) {
  * 768x1024 window space, as for a rootless window. Returns false
  * when the window is not such a window. */
 static bool LC32TransformIsQuarterTurn(CGAffineTransform transform);
+static id LC32SettledFullScreenPresentedController(UIView *child);
+static bool LC32SizeMatchesWindow(CGSize size, CGSize window);
 /* The canvas size this fit gave a root view, so leaving the fit can return
  * that view to the window's size unless something else resized it since. */
 const void *LC32ClassicIPadRootCanvasKey = &LC32ClassicIPadRootCanvasKey;
@@ -2860,6 +2864,96 @@ static bool LC32IsClassicIPadWindowClientView(UIView *view, CGSize windowSize) {
             fabs(bounds.height - windowSize.width) < epsilon);
 }
 
+/* A landscape-only LC32GameProfileLandscapeGLRoot game (RAGE HD). */
+static bool LC32GuestIsLandscapeGLRootGame(void) {
+    return LC32GameProfileLandscapeGLRoot() &&
+        !(LC32GuestInterfacePolicy().declaredOrientations &
+          (UIInterfaceOrientationMaskPortrait |
+           UIInterfaceOrientationMaskPortraitUpsideDown));
+}
+
+/* RAGE HD adds its landscape-only controller's EAGLView to a rootless window
+ * and allocates its only framebuffer a few seconds later, while the intro
+ * movie covers it. iPhone OS had turned that view to 1024x768 by then; current
+ * UIKit turns it only when the movie is dismissed, so the drawable kept a
+ * portrait (or twice autoresized, 682x1708) size and every menu touch was
+ * scaled against the wrong picture. Per game, like the phone canvas rule in
+ * LC32LegacyPhoneCanvasGeometryMode. Whatever size UIKit gave the view, it is
+ * the classic screen's. */
+static bool LC32IsClassicIPadLandscapeGLRoot(UIView *view) {
+    if(!LC32GuestIsLandscapeGLRootGame()) return false;
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    if(![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass]) return false;
+    using ObjectGetter = id (*)(id, SEL);
+    static ObjectGetter nextResponder = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    id owner = nextResponder(view, @selector(nextResponder));
+    if(!owner || !LC32ClassIsUIViewController(object_getClass(owner)))
+        return false;
+    const CGAffineTransform turn = LC32NativeViewTransform(view);
+    return LC32TransformIsQuarterTurn(turn) ||
+        LC32TransformNearlyEquals(turn, CGAffineTransformIdentity);
+}
+
+/* UIKit's own accessors: a guest window may override them. */
+static void LC32BlackenWindowBackground(UIWindow *window) {
+    using Getter = UIColor *(*)(id, SEL);
+    using Setter = void (*)(id, SEL, UIColor *);
+    static Getter getter = reinterpret_cast<Getter>(
+        class_getMethodImplementation(UIWindow.class,
+                                      @selector(backgroundColor)));
+    static Setter setter = reinterpret_cast<Setter>(
+        class_getMethodImplementation(UIWindow.class,
+                                      @selector(setBackgroundColor:)));
+    UIColor *black = UIColor.blackColor;
+    if([getter(window, @selector(backgroundColor)) isEqual:black]) return;
+    setter(window, @selector(setBackgroundColor:), black);
+}
+
+/* Turns a landscape view of the portrait window upright on `side`. */
+static void LC32TurnClassicIPadViewForSide(UIView *view,
+                                           UIInterfaceOrientation side) {
+    if(!UIInterfaceOrientationIsLandscape(side)) return;
+    const CGAffineTransform turn = side == UIInterfaceOrientationLandscapeLeft
+        ? CGAffineTransformMake(0, -1, 1, 0, 0, 0)
+        : CGAffineTransformMake(0, 1, -1, 0, 0, 0);
+    if(!LC32TransformNearlyEquals(LC32NativeViewTransform(view), turn))
+        LC32NativeSetViewTransform(view, turn);
+}
+
+/* Upright on the landscape side the window is shown for; on an upright iPad
+ * the side the game declares, as iPhone OS launched it. */
+static void LC32TurnClassicIPadLandscapeGLRoot(UIView *view,
+                                               UIInterfaceOrientation side) {
+    if(UIInterfaceOrientationIsLandscape(side)) {
+        LC32TurnClassicIPadViewForSide(view, side);
+    } else if(!LC32TransformIsQuarterTurn(LC32NativeViewTransform(view))) {
+        LC32TurnClassicIPadViewForSide(view,
+            LC32GuestInterfacePolicy().preferredOrientation);
+    }
+}
+
+/* The same root in a window that is the classic screen itself (a 768x1024
+ * iPad, where LC32FitClassicIPadSceneWindow has nothing to scale). */
+static void LC32FitClassicIPadLandscapeGLRootInCanvas(UIWindow *window) {
+    if(!LC32GuestUsesClassicIPadScreen() || !LC32GuestIsLandscapeGLRootGame())
+        return;
+    UIWindowScene *scene = window.windowScene;
+    for(UIView *child in LC32NativeViewSubviews(window)) {
+        if(!LC32IsClassicIPadLandscapeGLRoot(child)) continue;
+        LC32TurnClassicIPadLandscapeGLRoot(child, scene
+            ? scene.interfaceOrientation : UIInterfaceOrientationUnknown);
+        if(!CGSizeEqualToSize(LC32NativeViewBounds(child).size,
+                              CGSizeMake(1024, 768))) {
+            LC32NativeSetViewBounds(child, CGRectMake(0, 0, 1024, 768));
+        }
+        if(!CGPointEqualToPoint(LC32NativeViewCenter(child),
+                                CGPointMake(384, 512))) {
+            LC32NativeSetViewCenter(child, CGPointMake(384, 512));
+        }
+    }
+}
+
 /* UIKit's own keyboard windows (UITextEffectsWindow and its
  * UIRemoteKeyboardWindow subclass) lay the keyboard out for the real
  * screen. Once the app has touched one it has a guest wrapper too, and
@@ -2916,7 +3010,14 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
         LC32TransformNearlyEquals(LC32NativeViewTransform(window),
             CGAffineTransformIdentity);
     if(wanted) {
-        const CGFloat scale = MIN(size.width / 768, size.height / 1024);
+        /* A 12.9-inch iPad is 1024x1366 points, a fraction off 4:3: fitting
+         * the short edge left a pixel column of the window's background on
+         * each side (white in RAGE HD). Cover the screen when that cuts off
+         * less than a point. */
+        const CGFloat fitScale = MIN(size.width / 768, size.height / 1024);
+        const CGFloat coverScale = MAX(size.width / 768, size.height / 1024);
+        const CGFloat scale = (coverScale - fitScale) * 1024 < 1
+            ? coverScale : fitScale;
         /* The game draws for the portrait window of an iPad held at the
          * scene's side (9mm flips its own picture when the device turns).
          * UIKit keeps the quarter turn it gave the window for the launch
@@ -2924,6 +3025,8 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
          * leaving the window upside down; add the missing half turn. */
         CGFloat extra = 0;
         CGFloat ancestorAngle = 0;
+        /* The landscape side a quarter-turned window is now shown for. */
+        UIInterfaceOrientation turnedSide = UIInterfaceOrientationUnknown;
         UIWindowScene *scene = window.windowScene;
         if(scene && LC32LegacyWindowAncestorRotation(layer, ancestorAngle)) {
             CGFloat sceneAngle = NAN;
@@ -2934,9 +3037,9 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
                     sceneAngle = M_PI_2; break;
                 default: break;
             }
-            if(isfinite(sceneAngle) && fabs(sin(ancestorAngle)) > 0.5 &&
-                    cos(sceneAngle - ancestorAngle) < -0.5) {
-                extra = M_PI;
+            if(isfinite(sceneAngle) && fabs(sin(ancestorAngle)) > 0.5) {
+                turnedSide = scene.interfaceOrientation;
+                if(cos(sceneAngle - ancestorAngle) < -0.5) extra = M_PI;
             }
         }
         /* sublayerTransform maps about the layer's anchor (its centre):
@@ -2967,8 +3070,65 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         };
         if(rootView) holdCanvas(rootView, rootQuarter);
+        /* A controller presented full screen: UIKit sizes its view to the
+         * scene-sized window and places it through the content scale, so
+         * RAGE HD's intro movie showed cropped in the top right corner. It
+         * covers the classic screen; a size the app gave it since (RAGE's
+         * 1024x786) stays, centred where UIKit put it on iPhone OS. Rootless
+         * windows only: UIKit takes a root controller's view off its window
+         * for such a presentation, which ends this fit (and its scale). */
+        auto fitPresented = [&](UIView *child, id presented) {
+            const CGAffineTransform turn = LC32NativeViewTransform(child);
+            bool quarter = LC32TransformIsQuarterTurn(turn);
+            if(!quarter && !LC32TransformNearlyEquals(turn,
+                    CGAffineTransformIdentity)) return;
+            /* Presented on an upright iPad: sideways like the game's own
+             * root, since RAGE sizes its tap-to-skip overlay from the turned
+             * movie view. */
+            if(!quarter && LC32GuestIsLandscapeGLRootGame()) {
+                LC32TurnClassicIPadViewForSide(child,
+                    LC32GuestInterfacePolicy().preferredOrientation);
+                quarter = LC32TransformIsQuarterTurn(
+                    LC32NativeViewTransform(child));
+            }
+            /* UIKit leaves it turned for the old side when the scene goes to
+             * the other one, which showed the movie upside down. */
+            if(quarter) LC32TurnClassicIPadViewForSide(child, turnedSide);
+            const CGSize shown = LC32NativeViewBounds(child).size;
+            NSValue *held = objc_getAssociatedObject(child,
+                LC32ClassicIPadRootCanvasKey);
+            if(LC32SizeMatchesWindow(shown, size) ||
+                    (held && LC32SizeMatchesWindow(shown, held.CGSizeValue))) {
+                holdCanvas(child, quarter);
+                return;
+            }
+            if(held) objc_setAssociatedObject(child,
+                LC32ClassicIPadRootCanvasKey, nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if(quarter && !CGPointEqualToPoint(LC32NativeViewCenter(child),
+                                               canvasMid)) {
+                LC32NativeSetViewCenter(child, canvasMid);
+                fprintf(stderr, "LC32: presented %s centred on the classic "
+                    "iPad screen\n", object_getClassName(presented));
+            }
+        };
         if(rootless) {
+            /* Bars beside the canvas on an iPad that is not 4:3 show the
+             * window, white in RAGE HD's nib; its GL root or movie covers
+             * the canvas itself. */
+            if(LC32GuestIsLandscapeGLRootGame())
+                LC32BlackenWindowBackground(window);
             for(UIView *child in LC32NativeViewSubviews(window)) {
+                if(id presented =
+                        LC32SettledFullScreenPresentedController(child)) {
+                    fitPresented(child, presented);
+                    continue;
+                }
+                if(LC32IsClassicIPadLandscapeGLRoot(child)) {
+                    LC32TurnClassicIPadLandscapeGLRoot(child, turnedSide);
+                    holdCanvas(child, true);
+                    continue;
+                }
                 if(!LC32IsClassicIPadWindowClientView(child, size)) {
                     /* The app resized a held view: it is the app's again. */
                     objc_setAssociatedObject(child,
@@ -3071,6 +3231,7 @@ extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window) {
 bool LC32FitRootlessIPadWindow(UIWindow *window) {
     if(LC32FitClassicIPadSceneWindow(window)) return true;
     if(!LC32WindowIsRootlessIPadCanvas(window)) return false;
+    LC32FitClassicIPadLandscapeGLRootInCanvas(window);
     CALayer *layer = LC32NativeViewLayer(window);
     CALayer *parent = layer.superlayer;
     UIWindowScene *scene = window.windowScene;
@@ -5124,20 +5285,10 @@ static void LC32CoverLegacyWindowWithRootView(UIWindow *window,
  * colour show inside the canvas, so that layout keeps the guest's colour. */
 static void LC32BlackenPhoneCanvasWindowBackdrop(
         UIWindow *window, LC32LegacyIPadContainerController *container) {
-    using Getter = UIColor *(*)(id, SEL);
-    using Setter = void (*)(id, SEL, UIColor *);
-    static Getter getter = reinterpret_cast<Getter>(
-        class_getMethodImplementation(UIWindow.class,
-                                      @selector(backgroundColor)));
-    static Setter setter = reinterpret_cast<Setter>(
-        class_getMethodImplementation(UIWindow.class,
-                                      @selector(setBackgroundColor:)));
-    UIColor *black = UIColor.blackColor;
     if(!window || !container.isViewLoaded ||
-            ![container.view.backgroundColor isEqual:black] ||
-            [getter(window, @selector(backgroundColor)) isEqual:black])
+            ![container.view.backgroundColor isEqual:UIColor.blackColor])
         return;
-    setter(window, @selector(setBackgroundColor:), black);
+    LC32BlackenWindowBackground(window);
 }
 
 /* UIKit's legacy presentation path (UIWindowController, guest SDK < 8) turns
@@ -5218,6 +5369,13 @@ static void LC32CenterPresentedViewsOnPhoneCanvas(UIWindow *window) {
     }
 }
 
+/* The window's size, either way round. */
+static bool LC32SizeMatchesWindow(CGSize size, CGSize window) {
+    auto near = [](CGFloat a, CGFloat b) { return fabs(a - b) < 0.5; };
+    return (near(size.width, window.width) && near(size.height, window.height)) ||
+           (near(size.width, window.height) && near(size.height, window.width));
+}
+
 /* LegacyRotation.mm's -[UIWindow _setRotatableClient:toOrientation:...]
  * hook. When the scene turns, UIKit rotates the window's rotation client (the
  * canvas container, which presented the controller) and lays out a
@@ -5245,12 +5403,6 @@ struct LC32SavedPresentedGeometry {
     CGAffineTransform transform;
     NSDictionary<NSString *, CAAnimation *> *animations;
 };
-
-bool LC32SizeMatchesWindow(CGSize size, CGSize window) {
-    auto near = [](CGFloat a, CGFloat b) { return fabs(a - b) < 0.5; };
-    return (near(size.width, window.width) && near(size.height, window.height)) ||
-           (near(size.width, window.height) && near(size.height, window.width));
-}
 
 void LC32RestorePresentedPhoneCanvasGeometry(
         const LC32SavedPresentedGeometry &saved, bool keepTransform) {
@@ -9124,6 +9276,7 @@ static void LC32TransitionViewDidComplete(id self, SEL cmd, id transitionView,
         UIWindow *window = LC32NativeViewWindow(toView);
         dispatch_async(dispatch_get_main_queue(), ^{
             LC32CenterPresentedViewsOnPhoneCanvas(window);
+            LC32UIKitFitClassicIPadWindow(window);
         });
     }
     if([toView isKindOfClass:UIView.class]) {

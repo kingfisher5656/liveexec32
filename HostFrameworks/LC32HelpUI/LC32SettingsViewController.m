@@ -86,8 +86,8 @@ static NSString *const LC32IPadFooter =
     @"Old iPad games (built before iOS 9) ran on a 1024×768 screen, which "
     "iOS scaled up on larger iPads; on a 12.9-inch iPad it fills the screen "
     "exactly. iPad-only games and games known to need it (9mm, Modern "
-    "Combat 4, Zuma's Revenge HD; Zen Garden on smaller iPads) get that "
-    "screen by default. This switch gives it to every iPad game; games "
+    "Combat 4, RAGE HD, Zuma's Revenge HD; Zen Garden on smaller iPads) get "
+    "that screen by default. This switch gives it to every iPad game; games "
     "that scale to any screen size (Unity games such as Air Mail) can break "
     "with it. One game can choose under Per-Game Settings: Screen Shape 4:3 "
     "for the 1024×768 screen, Full Screen for this iPad's own.";

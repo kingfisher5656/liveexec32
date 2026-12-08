@@ -650,6 +650,44 @@ void FollowDeviceWhileHosted(UIInterfaceOrientation orientation) {
     }
 }
 
+// A game launched with the iPad upright and turned while it presents a
+// full-screen controller (RAGE HD's intro movie). The presenter's view is off
+// the rootless window then, so UpdateWindow finds no controller to turn, and
+// the scene-era updater skips a window without a root: the portrait window
+// stayed in the corner of the landscape scene until the movie ended. iPhone
+// OS turned the presented controller. Follows the scene, not the sensor, so a
+// rotation lock is respected; later side changes are UIKit.mm's
+// (LC32FitClassicIPadSceneWindow).
+void TurnClassicIPadPresentedController() {
+    if(!startupFinished || !pthread_main_np() ||
+            !LC32NativeLegacyRotationCanCallGuest()) return;
+    for(UIViewController *controller in Controllers().allObjects) {
+        if(!NativePresenting(controller) || NativePresented(controller) ||
+                !UsesLegacyRotationPolicy(object_getClass(controller))) continue;
+        UIView *view = NativeView(controller);
+        UIWindow *window = view ? NativeWindow(view) : nil;
+        if(!window || NativeSuperview(view) != window || NativeRoot(window) ||
+                !LC32UIKitClassicIPadWindowOwnsOrientation(window) ||
+                WindowIsRotating(window)) continue;
+        const UIInterfaceOrientation side = window.windowScene.interfaceOrientation;
+        if(!UIInterfaceOrientationIsLandscape(side) ||
+                !UIInterfaceOrientationIsPortrait(WindowOrientation(window)) ||
+                !QueryRotation(window, controller, side)) continue;
+        RotationRequest request{window, controller, side, YES, activeRequest};
+        activeRequest = &request;
+        @try {
+            [window _setRotatableClient:controller toOrientation:side
+                updateStatusBar:YES duration:0 force:NO isRotating:YES];
+        } @finally {
+            activeRequest = request.previous;
+        }
+        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
+        fprintf(stderr, "LC32: presented %s turned to side %ld with the scene\n",
+            object_getClassName(controller), (long)side);
+        return;
+    }
+}
+
 void InitializeDeviceOrientation() {
     // A scene can launch landscape while the sensor is flat (or portrait in
     // a landscape-only app). Old notification-driven renderers then never
@@ -1423,6 +1461,12 @@ extern "C" void LC32NativeLegacyRotationFollowDevice(void) {
     if(!OrientationBit(orientation)) return;
     UpdateWindows(orientation, false);
     FollowDeviceWhileHosted(orientation);
+    if(UIInterfaceOrientationIsLandscape(orientation)) {
+        // The scene may turn just after the sensor reports.
+        TurnClassicIPadPresentedController();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2),
+            dispatch_get_main_queue(), ^{ TurnClassicIPadPresentedController(); });
+    }
 }
 #else
 extern "C" bool LC32NativeLegacyRotationEnabled(void) { return false; }
