@@ -712,6 +712,42 @@ static void LC32ScheduleGuestDeviceOrientationRecheck(void) {
 }
 @end
 
+/*
+ * iPadOS tells an iPhone-only application that it runs on a phone, and such
+ * games ship iPhone art only. Cut the Rope 2.4.3 keeps its sister iPad
+ * build's branches: given the iPad idiom on a 2x screen it drew its Korean
+ * text at twice the size, over the edges of its buttons and the screen.
+ */
+extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void);
+
+@interface UIDevice (LC32GuestInterfaceIdiom)
+- (UIUserInterfaceIdiom)lc32_guestUserInterfaceIdiom;
+@end
+@implementation UIDevice (LC32GuestInterfaceIdiom)
+- (UIUserInterfaceIdiom)lc32_guestUserInterfaceIdiom {
+    const SEL original = @selector(userInterfaceIdiom);
+    const UIUserInterfaceIdiom native = ((UIUserInterfaceIdiom (*)(id, SEL))
+        LC32NativeHostMethod(self, original))(self, original);
+    if(native != UIUserInterfaceIdiomPad || !LC32UIKitGuestIsPhoneAppOnPad())
+        return native;
+    static std::atomic<bool> logged{false};
+    if(!logged.exchange(true)) {
+        fprintf(stderr, "LC32: iPhone-only game on an iPad: reporting the "
+            "iPhone interface idiom\n");
+    }
+    return UIUserInterfaceIdiomPhone;
+}
+@end
+
+@interface LC32GuestInterfaceIdiomHook : NSObject
+@end
+@implementation LC32GuestInterfaceIdiomHook
++ (void)load {
+    LC32RegisterHostSelectorHook(UIDevice.class, @selector(userInterfaceIdiom),
+        {@selector(lc32_guestUserInterfaceIdiom), nullptr});
+}
+@end
+
 #if LC32_UIKIT_COMPATIBILITY
 #import "LC32LegacyRotation.h"
 

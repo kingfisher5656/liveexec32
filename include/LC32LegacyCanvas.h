@@ -650,4 +650,27 @@ static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
     return result;
 }
 
+/* iPhone-only SDK 8+ games whose "original" and "4:3" shapes are both 320x480
+ * on an iPad. iPadOS of their time ran iPhone applications on that 3.5-inch screen
+ * even with iPhone 5 launch art, and it fills a 4:3 iPad better than 16:9.
+ * Cut the Rope lays out 320x480 and 320x568 only: on the wider 360x480 canvas
+ * its levels and box picker stay 320 points wide at the left edge. */
+static inline BOOL LC32BundleUsesShortPhoneCanvasOnPad(NSBundle *bundle) {
+    return [[bundle bundleIdentifier]
+        isEqualToString:@"com.chillingo.cuttherope"];
+}
+
+/* Applies that rule to a canvas from LC32BundleModernCanvasForHost. */
+static inline LC32ModernCanvas LC32ModernCanvasOnPad(
+        NSBundle *bundle, LC32ModernCanvas canvas, LC32AspectMode mode) {
+    if(canvas.applies && canvas.letterboxed &&
+            (mode == LC32AspectModeOriginal ||
+             mode == LC32AspectModeFourThree) &&
+            LC32BundleUsesShortPhoneCanvasOnPad(bundle)) {
+        canvas.shortEdge = 320;
+        canvas.longEdge = 480;
+    }
+    return canvas;
+}
+
 #endif

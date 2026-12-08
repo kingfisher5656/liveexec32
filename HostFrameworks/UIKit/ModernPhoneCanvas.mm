@@ -62,6 +62,12 @@ CGSize NativeScreenSize() {
         screen, @selector(bounds)).size;
 }
 
+bool HostIsPad() {
+    static const bool pad = UIDevice.currentDevice.userInterfaceIdiom ==
+        UIUserInterfaceIdiomPad;
+    return pad;
+}
+
 /* Whether the guest's screen is landscape now: a single-axis game always
  * sees its own axis (even while our scene still has the launcher's
  * portrait, as iOS 8 launched it straight into landscape, unless
@@ -99,14 +105,25 @@ bool CanvasPlacement(UIWindow *window, Placement *placement) {
     const bool landscape = CanvasLandscape();
     const CGSize canvas = OrientedCanvas(landscape);
     CGSize area = NativeScreenSize();
+    bool sceneKeepsItsShape = false;
     if(UIWindowScene *scene = window.windowScene) {
         const CGSize sceneSize = scene.coordinateSpace.bounds.size;
-        if(sceneSize.width > 0 && sceneSize.height > 0) area = sceneSize;
+        if(sceneSize.width > 0 && sceneSize.height > 0) {
+            area = sceneSize;
+            sceneKeepsItsShape = HostIsPad();
+        }
     }
+    /* A phone's scene turns to the side the game supports; place the canvas
+     * for that even before the turn. An iPad's scene follows the way the
+     * iPad is held whatever the game supports, so fit the canvas into it as
+     * it is: upright and centred. (Cut the Rope on an iPad in landscape was
+     * placed for a portrait scene, its lower third below the screen.) The
+     * scene observer fits it again when the iPad turns. */
     const CGFloat longEdge = MAX(area.width, area.height);
     const CGFloat shortEdge = MIN(area.width, area.height);
-    const CGSize oriented = landscape ? CGSizeMake(longEdge, shortEdge)
-                                      : CGSizeMake(shortEdge, longEdge);
+    const CGSize oriented = sceneKeepsItsShape ? area
+        : landscape ? CGSizeMake(longEdge, shortEdge)
+                    : CGSizeMake(shortEdge, longEdge);
     const CGFloat scale = MIN(oriented.width / canvas.width,
                               oriented.height / canvas.height);
     if(!(scale > 0) || !std::isfinite(scale)) return false;

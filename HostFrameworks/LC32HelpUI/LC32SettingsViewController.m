@@ -78,7 +78,8 @@ static NSString *const LC32ShapeDetail =
     "6). 16:9: never 3:2, so a 320×568 screen even without an iPhone 5 launch "
     "image, for engines that size themselves from the screen. 4:3: the "
     "iPad's shape; an iPhone-only game gets a 360×480 screen (fills a 4:3 "
-    "iPad; only for engines that size themselves from the screen), a game "
+    "iPad; only for engines that size themselves from the screen; Cut the "
+    "Rope gets 320×480 on an iPad), a game "
     "with an iPad layout gets the 1024×768 iPad screen on an iPad. Full "
     "Screen: no black bars; some games draw for a fixed size and break.";
 

@@ -1027,6 +1027,8 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
             modern.shortEdge = 375;
             modern.longEdge = 667;
         }
+        if(result.padHost)
+            modern = LC32ModernCanvasOnPad(bundle, modern, modernAspect);
         /* The same classic iPad screen for SDK 8+ iPad games: only an
          * application built with the iOS 9 SDK and a launch storyboard got
          * an iPad Pro's own screen. UE4 (Zen Garden) picks and turns its
@@ -1146,6 +1148,13 @@ extern "C" bool LC32UIKitGuestKeepsStatusBarHidden(void) {
     // Only while the fixed phone screen is in force (same gate).
     return LC32GuestLegacyCanvasPolicy().padHost &&
         LC32UIKitFixedLandscapePhoneScreen(nullptr, nullptr);
+}
+
+/* GuestSelectorHooks.mm: the guest is an iPhone-only application on an iPad.
+ * (phoneCanvasHost is true on an iPad for exactly those.) */
+extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void) {
+    const LC32LegacyCanvasPolicy &policy = LC32GuestLegacyCanvasPolicy();
+    return policy.padHost && policy.phoneCanvasHost;
 }
 
 bool LC32GuestMayRetainLegacyLandscapePhoneCanvas(void) {

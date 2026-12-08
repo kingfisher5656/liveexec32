@@ -278,6 +278,13 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
         }
         NSString *side = LC32BundleLaunchesLandscape(bundle)
             ? @"landscape" : @"portrait";
+        if(UIDevice.currentDevice.userInterfaceIdiom ==
+                    UIUserInterfaceIdiomPad &&
+                LC32BundleUsesShortPhoneCanvasOnPad(bundle)) {
+            return [NSString stringWithFormat:@"Original shape 3:2 (320×480, "
+                "%@): the screen iPads gave iPhone games. Screen Shape 4:3 "
+                "is the same for this game", side];
+        }
         if(modern.shortEdge > 321) {
             return [NSString stringWithFormat:@"Original shape 16:9 "
                 "(%.0f×%.0f, %@): made for the iPhone 6", modern.shortEdge,

@@ -32,7 +32,8 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
     /* Cut the Rope 2.6 (SDK 8.3) ships only 480 and 568 launch art, so iOS
      * runs it in a 320x568 compatibility window on newer iPhones. Full
      * screen, its menus keep a 320x480 box while the HUD and back button
-     * follow the screen edges, and levels draw in the top-left corner. */
+     * follow the screen edges, and levels draw in the top-left corner.
+     * On an iPad this is 320x480 (LC32BundleUsesShortPhoneCanvasOnPad). */
     {"com.chillingo.cuttherope", "LC32_ASPECT", "original"},
     /* Monster Hunter Freedom Unite 1.00.11 draws its UI at a fixed 2 pixels
      * per unit. At 3x on a full-screen iPhone the text is tiny and so much of
