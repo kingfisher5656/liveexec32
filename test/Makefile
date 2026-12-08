@@ -573,6 +573,9 @@ $(eval $(call lc32_guest_test,lc32-uikit-legacy-string-sizing,uikit_legacy_strin
 $(eval $(call lc32_guest_test,lc32-uikit-legacy-window-root,uikit_legacy_window_root.m,Foundation UIKit CoreGraphics LC32))
 $(eval $(call lc32_guest_test,lc32-uikit-view-load-reentrancy,uikit_view_load_reentrancy.m,Foundation UIKit CoreGraphics LC32))
 
+# CloudKit.
+$(eval $(call lc32_guest_test,lc32-cloudkit-no-account,cloudkit_no_account.m,CloudKit Foundation LC32))
+
 # Security.
 $(eval $(call lc32_guest_test,lc32-security-secitem,security_secitem.m,Foundation Security LC32))
 
@@ -689,6 +692,7 @@ lc32-darwin-eperm_CFLAGS := -Wno-deprecated-declarations
 lc32-darwin-safe-syscalls_CFLAGS := -Wno-deprecated-declarations
 lc32-mremap-encrypted_CFLAGS := -Wno-deprecated-declarations
 lc32-mediaplayer-legacy_CFLAGS := -Wno-deprecated-declarations
+lc32-cloudkit-no-account_CFLAGS := -Wno-deprecated-declarations
 lc32-security-secitem_CFLAGS := -Wno-deprecated-declarations -Wno-nonnull
 lc32-socket-accept-abi_CFLAGS := -Wno-deprecated-declarations
 lc32-uikit-appearance_CFLAGS := -Wno-deprecated-declarations

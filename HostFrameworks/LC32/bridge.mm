@@ -2254,6 +2254,9 @@ u64 LC32Dlsym(u32 guest_name, bool isFunction) {
     return r;
 }
 
+// ../CloudKit/CloudKit.mm
+extern "C" void LC32CloudKitInstallGuestHooks(void);
+
 extern "C" u32 LC32LoadNativeFramework(u32 guestFrameworkName) {
     DynarmicHostString frameworkName(guestFrameworkName);
     if(!frameworkName.hostPtr || !frameworkName.hostPtr[0]) {
@@ -2306,6 +2309,8 @@ extern "C" u32 LC32LoadNativeFramework(u32 guestFrameworkName) {
             ".framework/" + name;
         handle = dlopen(systemPath.c_str(), RTLD_NOW | RTLD_GLOBAL);
     }
+    // Before the cache entry below lets another thread use the framework.
+    if(handle && name == "CloudKit") LC32CloudKitInstallGuestHooks();
 
     {
         /*

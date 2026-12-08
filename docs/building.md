@@ -138,6 +138,10 @@ public ARM32 signatures must still be present in the generator template.
 The guest GameKit build disables implicit property synthesis and treats missing
 accessors as errors to prevent silent guest-only storage.
 
+`gmake -C test cloudkit-no-account` builds the ARM32 CloudKit regression. The
+hosting app has no iCloud entitlement, which native CloudKit answers by killing
+the process, so guests get containers that report no iCloud account.
+
 See [Objective-C proxy bridge](ObjCProxy.md) for the bridge design and
 marshalling contracts.
 
