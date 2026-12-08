@@ -85,17 +85,21 @@ for sdk in 0 7 10 11; do
     for language in en vi; do
         case "$language" in en) languages='(en,vi)'; locale=en_US ;; vi) languages='(vi,en)'; locale=vi_VN ;; esac
         # Isolate each layout case, then run eight mixed animated/nonanimated
-        # presentation/dismissal cycles in one process to check native cleanup.
-        for test_case in plain text untitled titled repeat; do
+        # presentation/dismissal cycles in one process to check native cleanup,
+        # and dismiss an ordinary full-screen controller (completion included).
+        for test_case in plain text untitled titled repeat modal; do
             alert_case=$test_case
             repeat_alerts=NO
+            ordinary_modal=NO
             if [ "$test_case" = repeat ]; then alert_case=plain; repeat_alerts=YES; fi
+            if [ "$test_case" = modal ]; then alert_case=plain; ordinary_modal=YES; fi
             log="$workdir/sdk$sdk-$language-$test_case.log"
             status=0
             bounded "$run_timeout" xcrun simctl launch --console "$device" "$bundle" \
                 -AppleLanguages "$languages" -AppleLocale "$locale" \
                 -LC32ExpectedLanguage "$language" -LC32AlertCase "$alert_case" \
                 -LC32RepeatAlerts "$repeat_alerts" \
+                -LC32OrdinaryModalOnly "$ordinary_modal" \
                 >"$log" 2>&1 || status=$?
             echo "Font test launch SDK$sdk/$language/$test_case status=$status"
             sed -n '1,160p' "$log"

@@ -34,6 +34,8 @@ NativeMethod alertPolicy, publicPresent, modernPresent, viewInit, viewHosting;
 NativeMethod windowPolicy, publicDismiss, privateDismiss, finishDismiss, finishDismissWithController;
 NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
 NativeMethod textEffectsSceneBounds;
+NativeMethod windowTransitionDone, presentationCompletion;
+Ivar dismissalAction, dismissalActionCompletion;
 
 void *CodeAddress(void *address) {
 #if __has_feature(ptrauth_calls)
@@ -100,6 +102,15 @@ __attribute__((noinline)) BOOL TransformPolicy(id self, SEL selector) {
 }
 
 BOOL IsAlert(id object) { return [object isKindOfClass:UIAlertController.class]; }
+
+UIViewController *ChildModal(UIViewController *controller) {
+    SEL selector = sel_registerName("childModalViewController");
+    if(![UIViewController instancesRespondToSelector:selector])
+        selector = @selector(presentedViewController);
+    // UIKit's own implementation: a guest subclass may override the accessor.
+    IMP native = class_getMethodImplementation(UIViewController.class, selector);
+    return ((UIViewController *(*)(id, SEL))native)(controller, selector);
+}
 
 BOOL DismissesAlert(UIViewController *controller) {
     // An ordinary child presented by an alert is not an alert dismissal.
@@ -268,8 +279,33 @@ void FinishDismiss(UIViewController *self, SEL selector) {
 void FinishDismissWithController(UIViewController *self, SEL selector, UIViewController *dismissed) {
     // Newer UIKit passes the dismissed child explicitly; the old no-argument
     // selector is only a notification there. Older releases use the latter.
+    //
+    // Since iOS 26.4 -[UIWindowController transitionViewDidComplete:fromView:
+    // toView:removeFromView:], the pre-iOS-8 presentation path, passes the
+    // controller it returns to (self) instead of the dismissed one. UIKit then
+    // lists the child as presented for good: its orientation mask keeps
+    // deciding for the window, UIKit turns its detached view instead of the
+    // root view and drops every later presentation (Time Tangle's logo movies).
+    // Clean up the child, as the old method did.
+    if(dismissed == self) dismissed = ChildModal(self) ?: dismissed;
     PolicyScope scope(IsAlert(dismissed), finishDismissWithController);
     ((void (*)(id, SEL, UIViewController *))finishDismissWithController.original)(self, selector, dismissed);
+}
+
+// The same path fetches the caller's completion block for a finished dismissal
+// from _presentationCompletionBlock. iOS 26.4 split UIViewController's single
+// pending action in two, and that getter only reads the presentation's: the
+// completion of dismissViewControllerAnimated:completion: never ran. Read the
+// dismissal's for that one caller. Modern presentation controllers (alerts)
+// also use the getter and deliver dismissal completions themselves.
+__attribute__((noinline)) id PresentationCompletion(UIViewController *self, SEL selector) {
+    void *returnPC = CodeAddress(__builtin_extract_return_addr(__builtin_return_address(0)));
+    id block = ((id (*)(id, SEL))presentationCompletion.original)(self, selector);
+    Dl_info info = {};
+    if(block || !dladdr((void *)((uintptr_t)returnPC - 1), &info) ||
+       info.dli_saddr != CodeAddress((void *)windowTransitionDone.original)) return block;
+    id action = object_getIvar(self, dismissalAction);
+    return action ? object_getIvar(action, dismissalActionCompletion) : nil;
 }
 
 void AnimateAlert(id self, SEL selector, id<UIViewControllerContextTransitioning> context,
@@ -294,6 +330,18 @@ void AnimateBuiltin(id self, SEL selector, id context) {
     // animation phases must use the modern context, not legacy view/delegate
     // callbacks that a UIAlertController presentation controller cannot serve.
     ((void (*)(id, SEL, id))builtinAnimator.original)(self, selector, context);
+}
+
+bool PrepareDismissalCompletion(void *nativeImage) {
+    dismissalAction = class_getInstanceVariable(UIViewController.class, "_currentDismissalAction");
+    dismissalActionCompletion = class_getInstanceVariable(
+        NSClassFromString(@"UIViewControllerAction"), "_completion");
+    return dismissalAction && dismissalActionCompletion &&
+        Prepare(windowTransitionDone, NSClassFromString(@"UIWindowController"),
+                "transitionViewDidComplete:fromView:toView:removeFromView:", "v",
+                {"@", "@", "@", "B"}, nativeImage) &&
+        Prepare(presentationCompletion, UIViewController.class,
+                "_presentationCompletionBlock", "@?", {}, nativeImage);
 }
 
 bool PrepareAlertHooks(void *nativeImage) {
@@ -355,6 +403,8 @@ bool PrepareAlertHooks(void *nativeImage) {
     // alert hooks only if this UIKit version (or an earlier hook) has every
     // prerequisite, independent of the keyboard hooks above.
     bool installAlerts = PrepareAlertHooks(nativeImage.dli_fbase);
+    if(PrepareDismissalCompletion(nativeImage.dli_fbase))
+        Replace(presentationCompletion, (IMP)PresentationCompletion);
     if(!installKeyboard && !installAlerts) return;
     if(installKeyboard) {
         Replace(textEffectsPolicy, (IMP)UseModernAlertPolicy);

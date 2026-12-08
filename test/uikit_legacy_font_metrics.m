@@ -14,6 +14,10 @@
 struct FontTestBuildVersion { uint32_t platform, version; };
 extern uint32_t dyld_get_program_sdk_version(void);
 extern bool dyld_program_sdk_at_least(struct FontTestBuildVersion version);
+// LiveExec32Shared and LegacyMoviePlayer.mm, referenced by the linked sources.
+uint32_t LC32GetGuestExecutableSDKVersion(void) { return 0; }
+void LC32NoteEmbeddedMoviePresenterDismissal(__unused UIViewController *presenter) {}
+void LC32RestoreEmbeddedMoviePresenter(__unused UIViewController *presenter) {}
 static unsigned failures;
 static uint32_t originalSDK;
 static BOOL originalAtLeast11;
