@@ -6,17 +6,15 @@
 static NSString *LC32LauncherExecutablePath;
 
 static void LC32ShowLauncherWindow(UIWindow *window) {
-    NSString *message;
-    if (!getenv("LC_HOME_PATH")) {
-        message = @"LiveExec32 app requires to be installed inside LiveContainer.";
-    } else {
-        message = @"LiveExec32 is an 32-bit emulation layer for modern iOS. "
-        "To use 32-bit apps, set LiveExec32 as default and launch your app from LiveContainer.";
-    }
+    NSString *about = @"LiveExec32 is a 32-bit emulation layer for modern iOS. "
+        "To use 32-bit apps, set LiveExec32 as default and launch your app from "
+        "LiveContainer.";
+    NSString *warning = getenv("LC_HOME_PATH") ? nil :
+        @"LiveExec32 has to be installed inside LiveContainer.";
     NSString *path = [LC32EnvFile
         defaultPathForExecutable:LC32LauncherExecutablePath];
     LC32SettingsViewController *settings = [[LC32SettingsViewController alloc]
-        initWithSettingsPath:path message:message];
+        initWithSettingsPath:path about:about warning:warning];
     window.rootViewController = [[UINavigationController alloc]
         initWithRootViewController:settings];
     [window makeKeyAndVisible];
