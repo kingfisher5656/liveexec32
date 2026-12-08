@@ -2,7 +2,6 @@
 #import "LC32ClassicPresentation.h"
 #include "../../include/LC32UIKitCompatibilityConfig.h"
 #if LC32_UIKIT_COMPATIBILITY
-#include "../../include/LC32GameProfile.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <pthread.h>
@@ -39,6 +38,7 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 struct LC32RotationBuildVersion { uint32_t platform, version; };
 extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
+extern "C" bool LC32UIKitReplacesUnityViewTurn(void);
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
@@ -502,7 +502,7 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
                 // came from portrait, as it did on iOS 5 (LC32GameProfile.h).
                 [controller didRotateFromInterfaceOrientation:
                     UIInterfaceOrientationIsLandscape(orientation) &&
-                            LC32GameProfileUnityViewTurn()
+                            LC32UIKitReplacesUnityViewTurn()
                         ? UIInterfaceOrientationPortrait : orientation];
             }
         } else {

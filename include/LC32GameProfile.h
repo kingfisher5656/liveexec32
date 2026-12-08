@@ -162,7 +162,8 @@ inline bool LC32GameProfileTallPhoneCanvas() {
 }
 
 /* LC32_LANDSCAPE_GL_ROOT=1 tries the landscape canvas for a pre-iOS-6 GL
- * root on another game; =0 turns it off. */
+ * root on another game; =0 turns it off, also where the game's controller
+ * asks for it (below); =auto ignores this table and only asks. */
 inline bool LC32GameProfileLandscapeGLRoot() {
     if(const char *forced = getenv("LC32_LANDSCAPE_GL_ROOT"))
         return forced[0] == '1';
@@ -170,13 +171,26 @@ inline bool LC32GameProfileLandscapeGLRoot() {
     return profile && profile->landscapeGLRoot;
 }
 
+/* Games without a profile: ask the GL root's controller which sides it
+ * accepts (LC32LegacyGLRootTurnsLandscape). */
+inline bool LC32AsksLandscapeGLRoot() {
+    const char *forced = getenv("LC32_LANDSCAPE_GL_ROOT");
+    return !forced || strcmp(forced, "auto") == 0;
+}
+
 /* LC32_UNITY_VIEW_TURN=1 (with LC32_LANDSCAPE_GL_ROOT=1) tries the Unity 3.4
- * launch turn on another game; =0 turns it off. */
+ * launch turn on another game; =0 turns it off, also for a Unity root turned
+ * because its controller asked for it; =auto ignores this table. */
 inline bool LC32GameProfileUnityViewTurn() {
     if(const char *forced = getenv("LC32_UNITY_VIEW_TURN"))
         return forced[0] == '1';
     const LC32GameProfile *profile = LC32CurrentGameProfile();
     return profile && profile->unityViewTurn;
+}
+
+inline bool LC32AllowsAutomaticUnityViewTurn() {
+    const char *forced = getenv("LC32_UNITY_VIEW_TURN");
+    return !forced || strcmp(forced, "auto") == 0;
 }
 
 /* LC32_MOVIE_STOP_FINISH=1 tries the synchronous DidFinish on another game;

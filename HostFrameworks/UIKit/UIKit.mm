@@ -5065,6 +5065,101 @@ bool LC32NavigationRootTurnsLandscape(UIViewController *controller) {
            UIInterfaceOrientationMaskPortraitUpsideDown));
 }
 
+/* @YES or @NO once a controller was asked; see below. */
+static char LC32LegacyGLRootTurnsLandscapeKey;
+/* The rule below turned a UnityViewController's GL root. */
+static bool LC32TurnedUnityGLRoot;
+
+/* Before iOS 6, UIKit asked the root's controller which sides it accepts as
+ * soon as the window showed its view, and turned and resized that view to the
+ * launch side, also when it was the GL view itself. An engine that draws its
+ * landscape picture unturned relies on that (RAGE HD, Prince of Persia
+ * Classic, Ancient War) and answers landscape only. One that turns the picture
+ * in its projection keeps the old default answer, portrait only, by not
+ * implementing the method (DOOM Resurrection), or refuses landscape too.
+ *
+ * The answer is needed before the first drawable allocation, so this does not
+ * wait for LC32CanQueryGuestOrientation; the canvas is chosen when old UIKit
+ * asked as well (root assignment, makeKeyAndVisible, or the end of launch for
+ * a main-nib window). Asking can change the engine's state (RAGE HD
+ * recalibrates its accelerometer), so ask only once, the launch side last.
+ *
+ * Not covered: a main-nib game that allocates its only drawable inside its
+ * launch method, before the postponed adoption (LC32FitPostponedNibGLRoot
+ * keeps that view portrait). Its engine may not be able to answer yet. */
+bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
+                                    UIView *contentView) {
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    const SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(!LC32AsksLandscapeGLRoot() ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            (policy.declaredOrientations &
+             (UIInterfaceOrientationMaskPortrait |
+              UIInterfaceOrientationMaskPortraitUpsideDown)) ||
+            ![LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass] ||
+            !LC32ObjectUsesGuestClass(controller) ||
+            !LC32GuestClassHierarchyDefinesSelector(
+                object_getClass(controller), should)) return false;
+    NSNumber *answer = objc_getAssociatedObject(
+        controller, &LC32LegacyGLRootTurnsLandscapeKey);
+    if(!answer) {
+        static bool asking = false;
+        if(asking || !pthread_main_np() || LC32SuppressGuestOrientationQuery ||
+                !Dynarmic_guest_thread_is_registered()) return false;
+        /* The launch side; a plist with only a list names none. */
+        const UIInterfaceOrientationMask declared = policy.declaredOrientations;
+        UIInterfaceOrientation side = policy.preferredOrientation;
+        if(!UIInterfaceOrientationIsLandscape(side)) {
+            side = declared & UIInterfaceOrientationMaskLandscapeRight
+                ? UIInterfaceOrientationLandscapeRight
+                : UIInterfaceOrientationLandscapeLeft;
+        }
+        BOOL portrait, landscape;
+        asking = true;
+        @try {
+            LC32GuestOrientationQueryScope queryScope;
+            using Accepts = BOOL (*)(id, SEL, UIInterfaceOrientation);
+            const Accepts accepts = reinterpret_cast<Accepts>(objc_msgSend);
+            portrait = accepts(controller, should,
+                UIInterfaceOrientationPortrait);
+            landscape = !portrait && accepts(controller, should, side);
+            const UIInterfaceOrientation other =
+                side == UIInterfaceOrientationLandscapeRight
+                    ? UIInterfaceOrientationLandscapeLeft
+                    : UIInterfaceOrientationLandscapeRight;
+            if(!portrait && !landscape &&
+                    (declared & LC32MaskForInterfaceOrientation(other))) {
+                side = other;
+                landscape = accepts(controller, should, side);
+            }
+        } @finally {
+            asking = false;
+        }
+        answer = @(landscape);
+        objc_setAssociatedObject(controller,
+            &LC32LegacyGLRootTurnsLandscapeKey, answer,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        fprintf(stderr, "LC32: GL root controller %s %s\n",
+            object_getClassName(controller),
+            portrait ? "accepts portrait; not turned"
+                : landscape ? "accepts landscape only; turned"
+                : "refuses portrait and landscape; not turned");
+    }
+    /* A view that blocks UIKit's turn kept its portrait drawable. */
+    if(!answer.boolValue ||
+            LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true))
+        return false;
+    for(Class cls = object_getClass(controller);
+            cls && cls != UIViewController.class;
+            cls = class_getSuperclass(cls)) {
+        if(strcmp(class_getName(cls), "UnityViewController") == 0)
+            LC32TurnedUnityGLRoot = true;
+    }
+    return true;
+}
+
 LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
         UIViewController *controller) {
     if(LC32ControllerIsMoviePlayer(controller)) {
@@ -5089,9 +5184,9 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
     if(loaded && LC32GameProfileLandscapeGLRoot()) {
         /* iOS 4 turned and resized a landscape-only root controller's view
          * even when it was the GL view itself (as iOS 6+ does below). RAGE
-         * HD draws a 480x320 picture unturned and relies on that; most
-         * older GL roots rotate in their projection instead, so this is a
-         * per-game opt-in rather than a rule for every pre-iOS-6 root. */
+         * HD draws a 480x320 picture unturned and relies on that; other
+         * old GL roots rotate in their projection instead, so without this
+         * per-game opt-in the controller is asked (below). */
         static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
         if([LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass] &&
                 !(LC32GuestInterfacePolicy().declaredOrientations &
@@ -5100,6 +5195,8 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
             return LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
         }
     }
+    if(loaded && LC32LegacyGLRootTurnsLandscape(controller, contentView))
+        return LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
     if(loaded) {
         const CGRect bounds = LC32NativeViewBounds(contentView);
         const CGFloat shortEdge = MIN(
@@ -7284,7 +7381,12 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
             LC32PhoneCanvasGeometryModeWasGuessed(controller)) {
         /* The root was installed before its view existed (Zenonia 4), so
          * the portrait canvas was only a default. Classify the loaded view. */
-        _geometryMode = LC32LegacyPhoneCanvasGeometryMode(controller);
+        const LC32LegacyIPadGeometryMode loadedMode =
+            LC32LegacyPhoneCanvasGeometryMode(controller);
+        /* Classifying can ask the guest, which can replace the root. */
+        if(generation != _guestContentGeneration ||
+                controller != _guestContentController) return;
+        _geometryMode = loadedMode;
     }
     if(_geometryMode ==
             LC32LegacyIPadGeometryModePreservePhonePortraitCanvas) {
@@ -7438,13 +7540,18 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
         /* The portrait canvas was only the fallback for a GL root whose
          * -setTransform: could not be probed at install; it forwards the
          * turn, so classify it as at install with the verdict known. The
-         * verdict is cached, so this does not call guest code. */
+         * verdict is cached, so this does not call guest code; a controller
+         * not asked for its sides by now (a root assigned off the main
+         * thread) is not asked from a layout pass either. */
+        const bool previousSuppress = LC32SuppressGuestOrientationQuery;
+        LC32SuppressGuestOrientationQuery = true;
         UIView *currentView = nil;
         const LC32LegacyIPadGeometryMode mode =
             LC32NativeViewIfLoaded(_guestContentController, &currentView) &&
                 currentView == contentView
             ? LC32LegacyPhoneCanvasGeometryMode(_guestContentController)
             : _geometryMode;
+        LC32SuppressGuestOrientationQuery = previousSuppress;
         if(mode == LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
             _geometryMode = mode;
             _canonicalGuestBounds =
@@ -7626,7 +7733,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     return YES;
 }
 
-/* LC32GameProfileUnityViewTurn: the game turned its GL root to a landscape
+/* LC32UIKitReplacesUnityViewTurn: the game turned its GL root to a landscape
  * side itself. The canvas already shows that side, and the landscape bounds
  * the game sets next match it. */
 - (void)dropGuestRootQuarterTurn {
@@ -8471,9 +8578,17 @@ static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
     LC32OriginalViewSetFrame(self, _cmd, frame);
 }
 
+/* Unity's own launch turn must be replaced (see unityViewTurn in
+ * LC32GameProfile.h): by its profile, or because its root was turned without
+ * one. */
+extern "C" bool LC32UIKitReplacesUnityViewTurn(void) {
+    return LC32GameProfileUnityViewTurn() ||
+        (LC32TurnedUnityGLRoot && LC32AllowsAutomaticUnityViewTurn());
+}
+
 /* GuestSelectorHooks.mm, after a guest -setTransform: on any view. */
 extern "C" void LC32UIKitDidSetGuestTransform(id object) {
-    if(!LC32GameProfileUnityViewTurn() || !pthread_main_np()) return;
+    if(!pthread_main_np() || !LC32UIKitReplacesUnityViewTurn()) return;
     UIView *view = (UIView *)object;
     if(![LC32NativeViewSuperview(view)
             isKindOfClass:LC32LegacyCanvasWrapperView.class]) return;
