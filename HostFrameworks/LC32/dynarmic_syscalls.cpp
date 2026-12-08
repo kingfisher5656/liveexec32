@@ -419,6 +419,60 @@ static void HideGuestLinkAddresses(const int *name, u_int namelen,
     }
 }
 
+/*
+ * The kernel answers hw.pagesize (getpagesize, sysconf) with the calling
+ * process's page size. That is the host's 16 KiB here, while the guest's
+ * memory is mapped, and its commpage and host_page_size describe it, in
+ * 4 KiB pages. Boehm's collector in Unity 3's Mono rounds every thread's
+ * stack top up to getpagesize() and scans up to it, so 16 KiB made it read
+ * past the stack's mapping (Robo5 crashed in its first collection). The
+ * kernel returns an int or a 64-bit value, whichever the buffer holds.
+ */
+static void ReportGuestPageSize(GuestSysctlStorage &storage) {
+    const size_t length = std::min(storage.hostOldLength,
+        storage.hostOldCapacity);
+    if(length == sizeof(int32_t)) {
+        const int32_t pageSize = DYN_PAGE_SIZE;
+        memcpy(storage.hostOldBytes.data(), &pageSize, sizeof(pageSize));
+    } else if(length == sizeof(int64_t)) {
+        const int64_t pageSize = DYN_PAGE_SIZE;
+        memcpy(storage.hostOldBytes.data(), &pageSize, sizeof(pageSize));
+    }
+}
+
+/* {CTL_HW, HW_PAGESIZE}, or the dynamic OID sysctlnametomib() gives a name. */
+static bool MibIsGuestPageSize(const int *name, u_int namelen) {
+    if(namelen != 2) return false;
+    if(name[0] == CTL_HW && name[1] == HW_PAGESIZE) return true;
+    struct Mib { int name[2]; bool valid; };
+    static const auto known = [] {
+        const char *const names[] = {
+            "hw.pagesize", "hw.pagesize32", "vm.pagesize",
+        };
+        std::array<Mib, 3> mibs = {};
+        for(size_t i = 0; i < mibs.size(); i++) {
+            size_t length = 2;
+            mibs[i].valid = sysctlnametomib(names[i],
+                mibs[i].name, &length) == 0 && length == 2;
+        }
+        return mibs;
+    }();
+    for(const Mib &mib : known) {
+        if(mib.valid && mib.name[0] == name[0] && mib.name[1] == name[1])
+            return true;
+    }
+    return false;
+}
+
+/* Through the OID, for the kernel's other spellings (hw.pagesize_compat). */
+static bool NameIsGuestPageSize(const char *name) {
+    int mib[CTL_MAXNAME];
+    size_t length = CTL_MAXNAME;
+    return strstr(name, "pagesize") &&
+        sysctlnametomib(name, mib, &length) == 0 &&
+        MibIsGuestPageSize(mib, static_cast<u_int>(length));
+}
+
 int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
         u32 guest_oldlenp, u32 guest_newp, size_t newlen) {
     // TODO: fake stuff like CPU architecture and KERN_USRSTACK32
@@ -539,8 +593,10 @@ int guest___sysctl(u32 guest_name, u_int namelen, u32 guest_oldp,
         guest_oldlenp ? &storage.hostOldLength : nullptr,
         guest_newp ? storage.hostNewBytes.data() : nullptr, newlen,
         0);
-    if(result == 0 && guest_oldp)
+    if(result == 0 && guest_oldp) {
         HideGuestLinkAddresses(host_name, namelen, storage);
+        if(MibIsGuestPageSize(host_name, namelen)) ReportGuestPageSize(storage);
+    }
 
     const int completionError = CompleteGuestSysctlStorage(
         result, guest_oldp, guest_oldlenp, storage);
@@ -590,6 +646,8 @@ int guest___sysctlbyname(u32 guest_name, u_int namelen, u32 guest_oldp,
         guest_oldlenp ? &storage.hostOldLength : nullptr,
         guest_newp ? storage.hostNewBytes.data() : nullptr, newlen,
         0);
+    if(result == 0 && guest_oldp && NameIsGuestPageSize(host_name.data()))
+        ReportGuestPageSize(storage);
 
     const int completionError = CompleteGuestSysctlStorage(
         result, guest_oldp, guest_oldlenp, storage);
