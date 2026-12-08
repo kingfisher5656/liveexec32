@@ -1859,6 +1859,8 @@ struct MappedBufferEntry {
     size_t length = 0;
     bool writable = false;
     bool flushExplicit = false;
+    /* The upload becomes the buffer's CPU copy; see DispatchMapBuffer. */
+    bool keepsContents = false;
 };
 
 std::mutex mappedBufferMutex;
@@ -2740,10 +2742,17 @@ std::unordered_map<uintptr_t, std::unordered_map<GLuint,
  * CPU copies of buffers uploaded through GL_ELEMENT_ARRAY_BUFFER. Reading an
  * index range back from GL stalls until the GPU is done with the buffer,
  * which costs a frame's worth of time when a game rewrites its index buffers
- * every frame, so the bridge keeps the bytes it uploaded.
+ * every frame, so the bridge keeps the bytes it uploaded. The table also holds
+ * the last contents of buffers mapped with GL_MAP_INVALIDATE_BUFFER_BIT (see
+ * DispatchMapBuffer). Index scans do not use those: another context can still
+ * have a deleted index buffer of the same name bound.
  */
-std::unordered_map<uintptr_t, std::unordered_map<GLuint,
-    std::vector<uint8_t>>> elementShadows;
+struct BufferShadow {
+    std::vector<uint8_t> bytes;
+    bool scansIndices = false;
+};
+std::unordered_map<uintptr_t, std::unordered_map<GLuint, BufferShadow>>
+    elementShadows;
 
 struct ActiveElementScan {
     uintptr_t sharegroupKey = 0;
@@ -2858,12 +2867,29 @@ void ForgetElementRangesForTransformFeedback(uintptr_t sharegroupKey) {
 #endif
 }
 
-// glBufferData: called after a verified non-NULL GL_ELEMENT_ARRAY_BUFFER upload.
+// glBufferData: called after a verified non-NULL GL_ELEMENT_ARRAY_BUFFER upload
+// (scansIndices).
+// glUnmapBufferOES: called after a whole-buffer invalidating map was uploaded.
 void RecordBufferData(uintptr_t sharegroupKey, GLuint buffer,
-                      const std::vector<uint8_t> &bytes) {
+                      std::vector<uint8_t> bytes, bool scansIndices) {
     std::lock_guard<std::mutex> lock(elementRangeMutex);
     ForgetElementRangesLocked(sharegroupKey, buffer);
-    elementShadows[sharegroupKey][buffer] = bytes;
+    elementShadows[sharegroupKey][buffer] =
+        {std::move(bytes), scansIndices};
+}
+
+// Moves a complete CPU copy out; the caller is about to rewrite the buffer.
+bool TakeBufferShadow(uintptr_t sharegroupKey, GLuint buffer, size_t size,
+                      std::vector<uint8_t> &bytes) {
+    std::lock_guard<std::mutex> lock(elementRangeMutex);
+    auto shadows = elementShadows.find(sharegroupKey);
+    if(shadows == elementShadows.end()) return false;
+    auto shadow = shadows->second.find(buffer);
+    if(shadow == shadows->second.end() || shadow->second.bytes.size() != size)
+        return false;
+    bytes = std::move(shadow->second.bytes);
+    ForgetElementRangesLocked(sharegroupKey, buffer);
+    return true;
 }
 
 // glBufferSubData: atomically invalidate ranges and patch (or populate on full
@@ -2873,25 +2899,26 @@ void RecordBufferSubData(uintptr_t sharegroupKey, GLuint buffer, size_t offset,
                          GLint fullElementBufferSize = -1) {
     std::lock_guard<std::mutex> lock(elementRangeMutex);
     ForgetElementRangesLocked(sharegroupKey, buffer, /*keepShadow=*/true);
+    if(offset == 0 && !bytes.empty() && fullElementBufferSize >= 0 &&
+       bytes.size() == static_cast<size_t>(fullElementBufferSize)) {
+        elementShadows[sharegroupKey][buffer] = {bytes, true};
+        return;
+    }
     auto shadows = elementShadows.find(sharegroupKey);
     if(shadows != elementShadows.end()) {
         auto shadow = shadows->second.find(buffer);
         if(shadow != shadows->second.end()) {
-            if(offset > shadow->second.size() ||
-               bytes.size() > shadow->second.size() - offset) {
+            std::vector<uint8_t> &contents = shadow->second.bytes;
+            if(offset > contents.size() ||
+               bytes.size() > contents.size() - offset) {
                 shadows->second.erase(shadow);
                 return;
             }
             if(!bytes.empty()) {
-                memcpy(shadow->second.data() + offset, bytes.data(),
-                       bytes.size());
+                memcpy(contents.data() + offset, bytes.data(), bytes.size());
             }
             return;
         }
-    }
-    if(offset == 0 && !bytes.empty() && fullElementBufferSize >= 0 &&
-       bytes.size() == static_cast<size_t>(fullElementBufferSize)) {
-        elementShadows[sharegroupKey][buffer] = bytes;
     }
 }
 
@@ -3066,9 +3093,10 @@ bool BoundElementBufferMaximumIndex(LC32EAGLContextStateLifetime *lifetime,
             if(shadows != elementShadows.end()) {
                 auto shadow = shadows->second.find(buffer);
                 if(shadow != shadows->second.end() &&
-                   offset <= shadow->second.size() &&
-                   byteCount <= shadow->second.size() - offset) {
-                    if(scanBuffer(shadow->second.data() + offset)) {
+                   shadow->second.scansIndices &&
+                   offset <= shadow->second.bytes.size() &&
+                   byteCount <= shadow->second.bytes.size() - offset) {
+                    if(scanBuffer(shadow->second.bytes.data() + offset)) {
                         auto &ranges = elementRanges[sharegroupKey][buffer];
                         if(ranges.size() > 4096) ranges.clear();
                         ranges[key] = {maximumIndex, hasIndex};
@@ -3963,6 +3991,7 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
     bool writable = false;
     bool readable = false;
     bool flushExplicit = false;
+    bool keepsContents = false;
     if(range) {
         const int32_t offset = SlotI32(call, 1);
         const GLbitfield access = SlotU32(call, 3);
@@ -3995,8 +4024,26 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
                 static_cast<size_t>(nativeLength) &&
             length <= static_cast<size_t>(nativeLength) -
                 static_cast<size_t>(offset);
+        /* GL leaves an invalidated buffer undefined, but the drivers of iOS
+         * 5-7 evidently kept its bytes: Unity 4.3 maps a whole vertex buffer
+         * with INVALIDATE_BUFFER each frame and rewrites only the position
+         * stream (Honkai Gakuen's level and characters lost their texture
+         * coordinates). Hand the guest the old bytes. They come from the
+         * previous unmap's upload, because reading them back from GL can wait
+         * for the GPU; only the first such map does that. Partial,
+         * unsynchronized and explicitly flushed maps name what they write. */
+        keepsContents = guestPointer && validAccess && writes &&
+            invalidates && offset == 0 && signedLength == nativeLength &&
+            !(access & (GL_MAP_UNSYNCHRONIZED_BIT_EXT |
+                        GL_MAP_FLUSH_EXPLICIT_BIT_EXT));
+        std::vector<uint8_t> contents;
+        const bool haveContents = keepsContents &&
+            TakeBufferShadow(sharegroupKey, buffer, length, contents);
+        if(haveContents &&
+           !WriteGuestBytes(guestPointer, contents.data(), length)) return 0;
         if(guestPointer && validAccess && writes && !reads &&
-           !invalidates && rangeInBounds) {
+           (!invalidates || (keepsContents && !haveContents)) &&
+           rangeInBounds) {
             GLvoid *snapshot = glMapBufferRangeEXT(target, offset,
                 signedLength, GL_MAP_READ_BIT_EXT);
             if(!snapshot) return 0;
@@ -4074,7 +4121,7 @@ uint32_t DispatchMapBuffer(const LC32OpenGLESCall &call, bool range) {
     try {
         mappedBuffers.push_back({sharegroupKey, target, buffer, nativePointer,
             guestPointer, static_cast<size_t>(signedLength), writable,
-            flushExplicit});
+            flushExplicit, keepsContents});
     } catch(const std::bad_alloc &) {
         cleanupUnmap();
         SetBridgeError(GL_OUT_OF_MEMORY);
@@ -5799,7 +5846,8 @@ static uint32_t DispatchOpenGLESCall(uint32_t opcode, uint32_t guestCall,
                     glGetBufferParameteriv(GL_ELEMENT_ARRAY_BUFFER,
                         GL_BUFFER_SIZE, &actualSize);
                     if(actualSize == signedSize) {
-                        RecordBufferData(sharegroupKey, buffer, bytes);
+                        RecordBufferData(sharegroupKey, buffer,
+                            std::move(bytes), /*scansIndices=*/true);
                         recordedShadow = true;
                     }
                 }
@@ -6533,22 +6581,27 @@ static uint32_t DispatchOpenGLESCall(uint32_t opcode, uint32_t guestCall,
             ForgetElementRanges(sharegroupKey, buffer);
             {
                 std::lock_guard<std::mutex> lock(mappedBufferMutex);
+                std::vector<uint8_t> bytes;
+                bool keepsContents = false;
                 auto mapped = FindMappedBufferLocked(sharegroupKey, U(0),
                     buffer);
                 if(mapped != mappedBuffers.end()) {
                     guestPointer = mapped->guestPointer;
                     if(mapped->writable && !mapped->flushExplicit &&
                        mapped->length) {
-                        std::vector<uint8_t> bytes;
                         copySucceeded = ReadGuestBytes(mapped->guestPointer,
                             mapped->length, bytes);
                         if(copySucceeded)
                             memcpy(mapped->nativePointer, bytes.data(),
                                 mapped->length);
+                        keepsContents = copySucceeded && mapped->keepsContents;
                     }
                     mappedBuffers.erase(mapped);
                 }
                 result = glUnmapBufferOES(U(0));
+                if(keepsContents && result != GL_FALSE)
+                    RecordBufferData(sharegroupKey, buffer, std::move(bytes),
+                        /*scansIndices=*/false);
             }
             WriteGuestArray(U(1), &guestPointer, 1);
             return copySucceeded ? result : GL_FALSE;

@@ -185,6 +185,39 @@ static void test_mapped_buffers(void) {
                   "mapped-buffer-post-flush-read-unmap");
         }
     }
+
+    /* Unity 4.3 maps a whole vertex buffer with INVALIDATE_BUFFER every frame
+     * and rewrites only one of its streams; iOS 5-7 kept the other one. The
+     * first map reads the buffer back, the second gets the bytes of the first
+     * one's upload, which the glBufferSubData in between must have updated
+     * (no other map in between: any unmap drops that copy). */
+    const GLubyte streamPatch[2][4] = {{0x01, 0x02, 0x03, 0x04},
+                                       {0x05, 0x06, 0x07, 0x08}};
+    const GLubyte laterUpload[2] = {0x5a, 0xa5};
+    for(int pass = 0; pass < 2; pass++) {
+        GLubyte *streamShadow = (GLubyte *)glMapBufferRangeEXT(
+            GL_ARRAY_BUFFER, 0, sizeof(expected),
+            GL_MAP_WRITE_BIT_EXT | GL_MAP_INVALIDATE_BUFFER_BIT_EXT);
+        CHECK(streamShadow != NULL, "map-buffer-range-invalidate-allocation");
+        if(!streamShadow) break;
+        CHECK(memcmp(streamShadow, expected, sizeof(expected)) == 0,
+              pass ? "mapped-buffer-invalidate-shows-last-upload"
+                   : "mapped-buffer-invalidate-shows-old-bytes");
+        memcpy(streamShadow, streamPatch[pass], sizeof(streamPatch[pass]));
+        memcpy(expected, streamPatch[pass], sizeof(streamPatch[pass]));
+        CHECK(glUnmapBufferOES(GL_ARRAY_BUFFER) == GL_TRUE,
+              "mapped-buffer-invalidate-unmap");
+        if(pass == 0) {
+            glBufferSubData(GL_ARRAY_BUFFER, 12, sizeof(laterUpload),
+                            laterUpload);
+            memcpy(expected + 12, laterUpload, sizeof(laterUpload));
+        }
+    }
+    readShadow = (GLubyte *)glMapBufferRangeEXT(
+        GL_ARRAY_BUFFER, 0, sizeof(expected), GL_MAP_READ_BIT_EXT);
+    CHECK(readShadow && memcmp(readShadow, expected, sizeof(expected)) == 0,
+          "mapped-buffer-invalidate-keeps-untouched-bytes");
+    if(readShadow) glUnmapBufferOES(GL_ARRAY_BUFFER);
     gl_ok("mapped-buffer-range-shadow-error");
 
 cleanup:
