@@ -294,6 +294,7 @@ extern "C" void LC32NoteHostTerminating(void);
 @end
 
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void);
+extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
 extern "C" bool LC32UIKitGuestKeepsStatusBarHidden(void);
 extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(UIWindow *);
 extern "C" bool LC32UIKitRootlessStatusBarOrientationFollowsGuest(UIWindow *);
@@ -585,6 +586,48 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
 }
 @end
 
+/*
+ * Before iOS 8 a controller whose view is in no window yet answered with the
+ * application's orientation. Modern UIKit asks the scene, which stays portrait
+ * for a landscape game started upright. Unity 4 sizes its surface from its
+ * splash controller, in the window and landscape, and then from the in-game
+ * one, not shown yet: told portrait, it went back to a portrait surface while
+ * the first scene laid out its controls (Honkai Gakuen: zoomed and cut off).
+ */
+@interface UIViewController (LC32GuestInterfaceOrientation)
+- (UIInterfaceOrientation)lc32_guestInterfaceOrientation;
+@end
+@implementation UIViewController (LC32GuestInterfaceOrientation)
++ (void)load {
+    LC32RegisterHostSelectorHook(self, @selector(interfaceOrientation),
+        {@selector(lc32_guestInterfaceOrientation), nullptr});
+}
+
+- (UIInterfaceOrientation)lc32_guestInterfaceOrientation {
+    const SEL original = @selector(interfaceOrientation);
+    using GetOrientation = UIInterfaceOrientation (*)(id, SEL);
+    const UIInterfaceOrientation native = ((GetOrientation)
+        LC32NativeHostMethod(self, original))(self, original);
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(!pthread_main_np() || UIInterfaceOrientationIsLandscape(native) ||
+            sdk < 0x60000 || sdk >= 0x80000) return native;
+    const NSInteger hosted = LC32UIKitPortraitHostedStatusBarOrientation();
+    if(!hosted) return native;
+    // UIKit's own getters: nothing here may run guest overrides.
+    using ObjectGetter = id (*)(id, SEL);
+    const auto get = [](Class cls, id object, SEL selector) -> id {
+        return ((ObjectGetter)class_getMethodImplementation(cls, selector))(
+            object, selector);
+    };
+    if(get(UIViewController.class, self, @selector(parentViewController)) ||
+            get(UIViewController.class, self,
+                @selector(presentingViewController))) return native;
+    UIView *view = get(UIViewController.class, self, @selector(viewIfLoaded));
+    if(view && get(UIView.class, view, @selector(window))) return native;
+    return (UIInterfaceOrientation)hosted;
+}
+@end
+
 static CGAffineTransform LC32GuestNativeViewTransform(UIView *view) {
     using Getter = CGAffineTransform (*)(id, SEL);
     static Getter getter = reinterpret_cast<Getter>(
@@ -592,7 +635,6 @@ static CGAffineTransform LC32GuestNativeViewTransform(UIView *view) {
     return view ? getter(view, @selector(transform))
                 : CGAffineTransformIdentity;
 }
-extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
 
 /*
  * iPhone OS autorotated a landscape game to the side the device was held in,

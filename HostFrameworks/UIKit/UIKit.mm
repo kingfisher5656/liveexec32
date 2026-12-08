@@ -5449,6 +5449,24 @@ static void LC32CoverLegacyWindowWithRootView(UIWindow *window,
         CGRectGetMidX(windowBounds), CGRectGetMidY(windowBounds)));
 }
 
+/* A landscape scene is shown one of two ways: by a landscape window, or, once
+ * UIKit's legacy backing (_updateTransformLayer) has run, by a portrait window
+ * under a quarter-turned layer with the root view turned back inside it. A
+ * refit outside a rotation (the game coming back from the home screen) must
+ * keep the second arrangement: a landscape window there showed the game
+ * sideways and cut off until the next turn (Time Tangle, Honkai Gakuen). */
+static CGRect LC32PhoneCanvasWindowFrame(UIWindow *window, UIView *rootView,
+                                         CGRect sceneFrame) {
+    if(LC32NativeLegacyRotationEnabled() && rootView &&
+            sceneFrame.size.width > sceneFrame.size.height &&
+            fabs(LC32NativeViewTransform(rootView).b) > 0.5 &&
+            LC32LegacyWindowAncestorsSwapAxes(LC32NativeViewLayer(window))) {
+        sceneFrame.size = CGSizeMake(
+            sceneFrame.size.height, sceneFrame.size.width);
+    }
+    return sceneFrame;
+}
+
 /* The canvas container's black view covers the whole window, so the guest
  * window's own background (white from RAGE HD's MainWindow.nib) never shows
  * until a full-screen presentation takes the container off screen: then it
@@ -5745,7 +5763,8 @@ void LC32ScaleLegacyIPadWindow(UIWindow *window) {
             viewportBounds.size = CGSizeMake(
                 viewportBounds.size.height, viewportBounds.size.width);
         }
-        LC32NativeSetWindowFrame(window, viewportBounds);
+        LC32NativeSetWindowFrame(window, LC32PhoneCanvasWindowFrame(
+            window, container.view, viewportBounds));
         LC32CoverLegacyWindowWithRootView(window, container.view);
         const CGRect viewport = LC32LegacyViewportInView(
             window, container.view);
@@ -5765,7 +5784,8 @@ void LC32ScaleLegacyIPadWindow(UIWindow *window) {
             sceneBounds.size = CGSizeMake(
                 sceneBounds.size.height, sceneBounds.size.width);
         }
-        LC32NativeSetWindowFrame(window, sceneBounds);
+        LC32NativeSetWindowFrame(window, LC32PhoneCanvasWindowFrame(
+            window, container.view, sceneBounds));
         LC32CoverLegacyWindowWithRootView(window, container.view);
         const CGRect viewport = LC32LegacyViewportInView(
             window, container.view);
@@ -6310,6 +6330,10 @@ id LC32ObjectProperty(id object, const char *name) {
     }
 }
 
+/* Set while the launch delegate runs and the adoption pass after it is still
+ * to come. */
+bool LC32LaunchAdoptionPending = false;
+
 bool LC32InstallLegacyDirectSubviewRoot(UIWindow *window) {
     if(!window || LC32NativeWindowRootViewController(window)) return false;
 
@@ -6372,9 +6396,20 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
         if(controller) break;
     }
 
+    /* iOS never made up a root controller. An empty window shown during launch
+     * by an iOS 6+ game gets its own in the same launch method: Unity 4.3
+     * (Honkai Gakuen) shows the window first, then installs its splash
+     * controller. The delegate's rootViewController is the in-game one, whose
+     * supportedInterfaceOrientations reads engine state created later. The
+     * pass after launch still adopts a window that is left without a root. */
+    const bool rootStillExpected = LC32LaunchAdoptionPending &&
+        LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
+        !window.subviews.count;
+
     id delegate = UIApplication.sharedApplication.delegate;
     UIWindow *delegateWindow = LC32ObjectProperty(delegate, "window");
-    if(!controller && (!delegateWindow || delegateWindow == window)) {
+    if(!controller && !rootStillExpected &&
+            (!delegateWindow || delegateWindow == window)) {
         static const char *const candidateProperties[] = {
             "rootViewController", "viewController", "mainViewController",
             "navigationController",
@@ -9108,11 +9143,13 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
 #if LC32_UIKIT_COMPATIBILITY
     static id launchObserver;
     if(LC32UIKitLegacyCompatibilityEnabled() || LC32NativeLegacyRotationEnabled()) {
+        LC32LaunchAdoptionPending = true;
         launchObserver = [NSNotificationCenter.defaultCenter
             addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil
                          queue:nil
                     usingBlock:^(__unused NSNotification *notification) {
+            LC32LaunchAdoptionPending = false;
             if(LC32UIKitLegacyCompatibilityEnabled() ||
                     LC32UIKitLegacyIPadCanvasEnabled() ||
                     LC32UIKitNativeFixedPhoneCanvasEnabled())
