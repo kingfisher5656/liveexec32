@@ -108,6 +108,7 @@ NSRange NSRangeFromString(NSString *string) {
 
 static pthread_once_t LC32PopCapBundleCompatibilityOnce = PTHREAD_ONCE_INIT;
 static BOOL LC32UsesPopCapBundleCompatibility;
+static BOOL LC32UsesLegacyDeviceLanguages;
 
 static void LC32ResolvePopCapBundleCompatibility(void) {
     const uint64_t getter = LC32Dlsym(
@@ -122,12 +123,59 @@ static void LC32ResolvePopCapBundleCompatibility(void) {
     LC32UsesPopCapBundleCompatibility =
         (sdkVersion >> 16) <= 6 &&
         [bundleIdentifier hasPrefix:@"com.popcap."];
+
+    /* The same cutoff as +[NSLocale preferredLanguages] (LegacyLocale.mm). */
+    LC32UsesLegacyDeviceLanguages = sdkVersion < 0x00090000;
 }
 
 static BOOL LC32GuestUsesPopCapBundleCompatibility(void) {
     pthread_once(&LC32PopCapBundleCompatibilityOnce,
         LC32ResolvePopCapBundleCompatibility);
     return LC32UsesPopCapBundleCompatibility;
+}
+
+/*
+ * Before iOS 9 the device's language list named every language iOS shipped,
+ * without regions.  Passing it to +preferredLocalizationsFromArray: therefore
+ * gave the user's best language among the app's own localizations.  It is now
+ * only the languages the user chose ("ko-KR"), so the result can be one the
+ * app has no files for: Plants vs. Zombies HD opens <result>.lproj for all of
+ * its text and shows "<Missing >" instead.
+ *
+ * Returns nil unless the list is the device's and the app ships a matching
+ * .lproj folder.
+ */
+static NSArray<NSString *> *LC32LegacyLocalizationsForDeviceLanguages(
+        NSArray<NSString *> *languages) {
+    pthread_once(&LC32PopCapBundleCompatibilityOnce,
+        LC32ResolvePopCapBundleCompatibility);
+    if(!LC32UsesLegacyDeviceLanguages || [languages count] == 0) return nil;
+
+    /* Not +[NSLocale preferredLanguages]: its region-less names ("en") could
+     * also be the localizations of some other bundle. */
+    if(![languages isEqual:[[NSUserDefaults standardUserDefaults]
+            objectForKey:@"AppleLanguages"]]) {
+        return nil;
+    }
+
+    NSBundle *guestBundle = [NSBundle mainBundle];
+    NSArray<NSString *> *localizations = [guestBundle localizations];
+    if([localizations count] == 0) return nil;
+
+    /* -preferredLocalizations would also depend on the languages of the
+     * native host application; this form only looks at its arguments. */
+    NSArray<NSString *> *preferences = languages;
+    NSString *developmentLocalization = [guestBundle developmentLocalization];
+    if(developmentLocalization) {
+        preferences = [languages
+            arrayByAddingObject:developmentLocalization];
+    }
+    NSArray<NSString *> *selected = [NSBundle
+        preferredLocalizationsFromArray:localizations
+        forPreferences:preferences];
+    NSString *localization = [selected firstObject];
+    return localization && [guestBundle pathForResource:localization
+        ofType:@"lproj"] ? selected : nil;
 }
 
 /*
@@ -230,7 +278,9 @@ static id LC32BundleCachedHostObject(NSBundle *bundle, SEL command,
         LC32ReturnBorrowedGuestObject(hostResult);
 
     if(!LC32GuestUsesPopCapBundleCompatibility()) {
-        return preferred;
+        NSArray<NSString *> *legacy =
+            LC32LegacyLocalizationsForDeviceLanguages(localizationsArray);
+        return legacy ?: preferred;
     }
 
     NSBundle *guestBundle = [NSBundle mainBundle];
