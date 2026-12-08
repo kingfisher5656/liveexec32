@@ -2,6 +2,7 @@
 #import "LC32ClassicPresentation.h"
 #include "../../include/LC32UIKitCompatibilityConfig.h"
 #if LC32_UIKIT_COMPATIBILITY
+#include "../../include/LC32GameProfile.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <pthread.h>
@@ -497,7 +498,12 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
             if(initialSync) {
                 objc_setAssociatedObject(controller, CompletedOrientationKey, @(orientation),
                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                [controller didRotateFromInterfaceOrientation:orientation];
+                // Unity 3.4 keeps its portrait surface unless the launch turn
+                // came from portrait, as it did on iOS 5 (LC32GameProfile.h).
+                [controller didRotateFromInterfaceOrientation:
+                    UIInterfaceOrientationIsLandscape(orientation) &&
+                            LC32GameProfileUnityViewTurn()
+                        ? UIInterfaceOrientationPortrait : orientation];
             }
         } else {
             [UIViewController attemptRotationToDeviceOrientation];

@@ -68,6 +68,7 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 - (void)fitGuestCanvasSiblings;
 - (BOOL)applyGuestRootFrame:(CGRect)frame;
 - (BOOL)isGuestContentView:(UIView *)view;
+- (void)dropGuestRootQuarterTurn;
 - (UIView *)guestCanvasView;
 - (BOOL)restoreGuestContentView:(UIView *)view;
 - (void)refitAfterLockedPortraitGLRootProbe;
@@ -7625,6 +7626,18 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     return YES;
 }
 
+/* LC32GameProfileUnityViewTurn: the game turned its GL root to a landscape
+ * side itself. The canvas already shows that side, and the landscape bounds
+ * the game sets next match it. */
+- (void)dropGuestRootQuarterTurn {
+    UIView *contentView = _guestContentView;
+    if(!contentView || _geometryMode !=
+            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas()) return;
+    if(LC32TransformIsQuarterTurn(LC32NativeViewTransform(contentView)))
+        LC32NativeSetViewTransform(contentView, CGAffineTransformIdentity);
+}
+
 /* LC32ProbePendingLockedPortraitGLRoots found that the GL root installed on
  * the portrait canvas (the conservative answer while its -setTransform:
  * override could not be probed) forwards rotations after all; the refit
@@ -8456,6 +8469,17 @@ static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
         }
     }
     LC32OriginalViewSetFrame(self, _cmd, frame);
+}
+
+/* GuestSelectorHooks.mm, after a guest -setTransform: on any view. */
+extern "C" void LC32UIKitDidSetGuestTransform(id object) {
+    if(!LC32GameProfileUnityViewTurn() || !pthread_main_np()) return;
+    UIView *view = (UIView *)object;
+    if(![LC32NativeViewSuperview(view)
+            isKindOfClass:LC32LegacyCanvasWrapperView.class]) return;
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForWindow(LC32NativeViewWindow(view));
+    if([container isGuestContentView:view]) [container dropGuestRootQuarterTurn];
 }
 
 static void (*LC32OriginalWindowAddSubview)(id, SEL, UIView *);

@@ -773,10 +773,15 @@ extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void);
     auto geometryChanged = [](id view, const uint64_t *) {
         LC32UIKitScheduleLegacyOverlayLayout(view, nil);
     };
-    const SEL geometry[] = {@selector(setTransform:), @selector(setBounds:),
-        @selector(setCenter:), @selector(setFrame:)};
+    const SEL geometry[] = {@selector(setBounds:), @selector(setCenter:),
+        @selector(setFrame:)};
     for(SEL selector : geometry)
         LC32RegisterHostSelectorHook(UIView.class, selector, {nullptr, geometryChanged});
+    LC32RegisterHostSelectorHook(UIView.class, @selector(setTransform:),
+        {nullptr, [](id view, const uint64_t *) {
+            LC32UIKitDidSetGuestTransform(view);
+            LC32UIKitScheduleLegacyOverlayLayout(view, nil);
+        }});
     LC32RegisterHostSelectorHook(UIView.class, @selector(addSubview:),
         {nullptr, [](id view, const uint64_t *args) {
             LC32UIKitScheduleLegacyOverlayLayout(view, (__bridge id)(void *)(uintptr_t)args[0]);

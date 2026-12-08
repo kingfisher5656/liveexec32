@@ -135,6 +135,7 @@ u32 LC32UIKitNativeFixedPhoneCanvasEnabled(void);
 void LC32UIKitPrepareGuestClass(Class cls);
 bool LC32UIKitGetViewDuringGuestLoad(id controller, id *view);
 void LC32UIKitScheduleLegacyOverlayLayout(id object, id addedSubview);
+void LC32UIKitDidSetGuestTransform(id view);
 void LC32UIKitDidSetGuestAutoresizingMask(id object);
 
 __END_DECLS

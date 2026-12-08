@@ -37,7 +37,14 @@ struct LC32GameProfile {
     /* The app's -[MPMoviePlayerController stop] must deliver
      * MPMoviePlayerPlaybackDidFinishNotification before it returns, as the
      * old framework did; current MediaPlayer posts nothing for it. */
-    bool movieStopPostsFinish;
+    bool movieStopPostsFinish = false;
+    /* Unity 3.4's UnityViewController, with landscapeGLRoot. It reallocates
+     * its GL surface only for a turn didRotate reports from portrait, as
+     * iOS 5 did at every launch. When no willRotate follows a side that
+     * shouldAutorotate accepted, its next frame turns the GL view itself.
+     * The landscape canvas is turned already, so report the launch turn from
+     * portrait and drop that transform. */
+    bool unityViewTurn = false;
 };
 
 inline const LC32GameProfile *LC32CurrentGameProfile() {
@@ -62,6 +69,9 @@ inline const LC32GameProfile *LC32CurrentGameProfile() {
          * cocos2d-x always calls enableRetinaDisplay(true), but the bundle
          * has no -hd art, so at 2x every sprite drew at half size. */
         { "UBI-048-WW", nullptr, 1.0, 0, false, false, true },
+        /* Robo5 (Unity 3.4.1, SDK 5.0): landscape-only EAGLView root. On the
+         * portrait canvas its 960x640 picture was cropped or sideways. */
+        { "com.yuguosoft.robo5", nullptr, 0, 0, false, true, false, true },
     };
     static const LC32GameProfile none = {};
     static std::atomic<const LC32GameProfile *> cached{nullptr};
@@ -154,6 +164,15 @@ inline bool LC32GameProfileLandscapeGLRoot() {
         return forced[0] == '1';
     const LC32GameProfile *profile = LC32CurrentGameProfile();
     return profile && profile->landscapeGLRoot;
+}
+
+/* LC32_UNITY_VIEW_TURN=1 (with LC32_LANDSCAPE_GL_ROOT=1) tries the Unity 3.4
+ * launch turn on another game; =0 turns it off. */
+inline bool LC32GameProfileUnityViewTurn() {
+    if(const char *forced = getenv("LC32_UNITY_VIEW_TURN"))
+        return forced[0] == '1';
+    const LC32GameProfile *profile = LC32CurrentGameProfile();
+    return profile && profile->unityViewTurn;
 }
 
 /* LC32_MOVIE_STOP_FINISH=1 tries the synchronous DidFinish on another game;
