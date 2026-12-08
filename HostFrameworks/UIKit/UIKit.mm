@@ -3511,12 +3511,27 @@ LC32LegacyPortraitAnchorOwners(void) {
     return owners;
 }
 
+/* UIKit read the game window's mask when the window was shown, before
+ * LC32InstallLegacyPortraitWindowMask could answer, and asks again only
+ * through a root controller. Where that window and not the anchor speaks for
+ * the scene (Zenonia 3), the system kept the old mask with both landscape
+ * sides, and turned the scene under the portrait canvas when the player came
+ * back to the game with the phone held sideways. */
+static void LC32RefreshLegacyPortraitWindowMask(UIWindow *window) {
+    static SEL update =
+        sel_registerName("_updateOrientationPreferencesAnimated:");
+    if([UIWindow instancesRespondToSelector:update])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(window, update, NO);
+}
+
 static void LC32InstallLegacyPortraitAnchor(UIWindow *window) {
     UIWindowScene *scene = window.windowScene;
     if(!scene) return;
     LC32InstallLegacyPortraitWindowMask();
     NSMapTable<UIWindowScene *, UIWindow *> *anchors =
         LC32LegacyPortraitAnchors();
+    const bool newOwner =
+        [LC32LegacyPortraitAnchorOwners() objectForKey:scene] != window;
     [LC32LegacyPortraitAnchorOwners() setObject:window forKey:scene];
     UIWindow *existing = [anchors objectForKey:scene];
     if(existing) {
@@ -3527,6 +3542,7 @@ static void LC32InstallLegacyPortraitAnchor(UIWindow *window) {
                     setNeedsUpdateOfSupportedInterfaceOrientations];
             fprintf(stderr, "LC32: portrait anchor window restored\n");
         }
+        if(newOwner) LC32RefreshLegacyPortraitWindowMask(window);
         return;
     }
     UIWindow *anchor = [[UIWindow alloc] initWithWindowScene:scene];
@@ -3542,6 +3558,7 @@ static void LC32InstallLegacyPortraitAnchor(UIWindow *window) {
     [anchors setObject:anchor forKey:scene];
     if(@available(iOS 16.0, *))
         [controller setNeedsUpdateOfSupportedInterfaceOrientations];
+    LC32RefreshLegacyPortraitWindowMask(window);
     fprintf(stderr, "LC32: portrait anchor window installed for a "
         "portrait-only rootless legacy window\n");
 #if !__has_feature(objc_arc)
@@ -3615,6 +3632,47 @@ extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window) {
     dispatch_async(dispatch_get_main_queue(), ^{
         LC32RetireStaleLegacyPortraitAnchor(scene);
     });
+}
+
+/* LegacyRotation.mm, after UIKit told a window its scene's orientation. UIKit
+ * hands that on to the window's rotation client, and a rootless window has
+ * none: started with the phone held sideways, it stayed a landscape window
+ * after the scene went back to portrait (LC32RestoreLegacyPortraitScene). Its
+ * old layers happened to show it in the right place until the player left the
+ * game and came back; UIKit then rebuilt them with the quarter turn between
+ * the two orientations, and the picture stood turned and cut off at one end
+ * (H.A.W.X, Modern Conflict). Zenonia 3, whose controller we turn inside the
+ * canvas (no client either), showed that from the start when its scene went
+ * back to portrait only after its launch work. Record the side the scene
+ * really has, which is how an upright launch leaves the window. An iOS 6/7
+ * game's controller may still get its first turn from LegacyRotation.mm's
+ * UpdateWindow, which compares with the window's side: leave those alone. */
+extern "C" void LC32UIKitSyncLegacyPortraitWindow(
+        UIWindow *window, bool hasController) {
+    UIWindowScene *scene = pthread_main_np() ? window.windowScene : nil;
+    if(!scene || scene.interfaceOrientation != UIInterfaceOrientationPortrait ||
+            LC32GuestUsesClassicIPadScreen() ||
+            (hasController && LC32GetGuestExecutableSDKVersion() >= 0x60000) ||
+            !LC32WindowKeepsLegacyPortrait(window)) return;
+    static SEL get = sel_registerName("_windowInterfaceOrientation");
+    static SEL set = sel_registerName("_setWindowInterfaceOrientation:");
+    static SEL client = sel_registerName("_delegateViewController");
+    static SEL update = sel_registerName("_updateTransformLayer");
+    for(SEL selector : {get, set, client, update})
+        if(![UIWindow instancesRespondToSelector:selector]) return;
+    const UIInterfaceOrientation stale =
+        ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(window, get);
+    if(!UIInterfaceOrientationIsLandscape(stale) ||
+            ((id (*)(id, SEL))objc_msgSend)(window, client)) return;
+    // The picture does not move: no part of the scene's turn to animate.
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    ((void (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
+        window, set, UIInterfaceOrientationPortrait);
+    ((void (*)(id, SEL))objc_msgSend)(window, update);
+    [CATransaction commit];
+    fprintf(stderr, "LC32: portrait-only rootless window follows its scene "
+        "back to portrait (was %ld)\n", (long)stale);
 }
 
 namespace {
@@ -4803,6 +4861,15 @@ void LC32ScheduleRootlessWindowLayerLayout(UIWindow *window) {
             nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         LC32FitLegacyDirectWindowLayers(window);
     });
+}
+
+/* LegacyRotation.mm, after UIKit rebuilt the transform layers of a window
+ * without a guest controller. It drops the quarter turn 9mm's window got while
+ * its logo movie was the root. A device turn is followed by a refit, but UIKit
+ * also rebuilds them when the player comes back to the game, and the picture
+ * then stood sideways and cut off until the phone was turned. */
+extern "C" void LC32UIKitWindowLayersRebuilt(UIWindow *window) {
+    if(pthread_main_np()) LC32ScheduleRootlessWindowLayerLayout(window);
 }
 
 static char LC32PhoneCanvasGeometryGuessKey;

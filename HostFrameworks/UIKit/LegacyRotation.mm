@@ -53,6 +53,9 @@ extern "C" bool LC32UIKitFixedPortraitPhoneCanvasSize(CGSize *size);
 extern "C" bool LC32UIKitPortraitCanvasTurnsController(
     UIWindow *window, UIViewController *controller);
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window);
+extern "C" void LC32UIKitSyncLegacyPortraitWindow(
+    UIWindow *window, bool hasController);
+extern "C" void LC32UIKitWindowLayersRebuilt(UIWindow *window);
 extern "C" void LC32UIKitNoteRootlessControllerOrientation(
     UIViewController *controller, UIInterfaceOrientation orientation);
 extern "C" bool LC32UIKitHoldsRendererLaunchRotation(
@@ -1293,6 +1296,8 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         : UIInterfaceOrientationUnknown;
     [self lc32_updateToInterfaceOrientation:orientation duration:duration force:force];
     if(legacy) ((void (*)(id, SEL))objc_msgSend)(self, refresh);
+    // Without a rotation client UIKit turned nothing, not even the window.
+    LC32UIKitSyncLegacyPortraitWindow(self, backingController != nil);
     if(rotating && WindowOrientation(self) != orientation)
         ResyncLandscapeSideAfterRotation(self);
     if(legacy && startupFinished && pthread_main_np()) {
@@ -1338,6 +1343,7 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
             configuringLegacyWindow = previous;
         }
         LC32RefitPortraitPhoneCanvasWindowNow(self);
+        LC32UIKitWindowLayersRebuilt(self);
         return;
     }
     // The pre-iOS-8 compositor rotates the client in portrait window space.

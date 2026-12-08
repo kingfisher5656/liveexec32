@@ -39,6 +39,8 @@ extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void) { return 
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation) {}
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *) { return false; }
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *) {}
+extern "C" void LC32UIKitSyncLegacyPortraitWindow(UIWindow *, bool) {}
+extern "C" void LC32UIKitWindowLayersRebuilt(UIWindow *) {}
 extern "C" bool LC32UIKitHoldsRendererLaunchRotation(UIWindow *, UIViewController *) {
     return false;
 }
