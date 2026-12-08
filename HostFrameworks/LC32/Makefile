@@ -76,7 +76,7 @@ LiveExec32Shared_FILES = \
 	../Security/Security.mm ../CoreGraphics/CoreGraphics.mm \
 	../SystemConfiguration/SystemConfiguration.mm \
 	../ImageIO/ImageIO.mm \
-	../CoreText/CoreText.mm ../CoreMedia/CoreMedia.mm ../CoreVideo/CoreVideo.mm \
+	../CoreText/CoreText.mm ../CoreText/LegacyFontFolder.mm ../CoreMedia/CoreMedia.mm ../CoreVideo/CoreVideo.mm \
 	../AudioToolbox/AudioToolbox.mm \
 	../Accelerate/Accelerate.mm ../CloudKit/CloudKit.mm \
 	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../Metal/Metal.mm ../UIKit/UIKit.mm \

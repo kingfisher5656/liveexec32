@@ -8,7 +8,12 @@
 
 using namespace std;
 
+extern "C" const char *LC32LegacyFontFolder(void);
+
 namespace {
+
+// Where iOS kept its font files until iOS 7 (CoreText/LegacyFontFolder.mm).
+const string LegacyFontFolder = "/System/Library/Fonts/Cache";
 
 bool NormalizeGuestAbsolutePath(const char *input, char output[PATH_MAX]) {
     if(input == nullptr || output == nullptr) {
@@ -211,6 +216,17 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
         }
     } else if(!NormalizeGuestAbsolutePath(input, normalizedPath)) {
         return false;
+    }
+    if(isSubpath(normalizedPath, LegacyFontFolder)) {
+        if(const char *folder = LC32LegacyFontFolder()) {
+            const int length = snprintf(output, PATH_MAX, "%s%s", folder,
+                normalizedPath + LegacyFontFolder.size());
+            if(length < 0 || length >= PATH_MAX) {
+                errno = ENAMETOOLONG;
+                return false;
+            }
+            return true;
+        }
     }
     for(size_t index = 0; index < guestAliasVec.size(); index++) {
         const string &alias = guestAliasVec[index];
