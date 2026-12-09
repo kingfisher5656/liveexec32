@@ -869,6 +869,34 @@ public:
              "PvZ2 3.0.1 Wwise AAC task keeps derived vtable before enqueuing",
              PvZ2_301AsyncAACTaskCodeIntact},
             /*
+             * PvZ2 (Chinese 1.0.3): 0x51bab8 splits the system version into
+             * numbers. It copies the text into a stack buffer of its length
+             * rounded up to 4, with no room for the terminating zero. Four
+             * characters ("27.2") fill the buffer, and the zero clears the
+             * low byte of the std::string pointer above it. Freeing that
+             * string then usually aborts at launch ("pointer being freed was
+             * not allocated"). Versions of its time had 3 or 5 characters.
+             * Make room for the zero:
+             *   51baf4 adds r0, #4       (was adds r0, #3)
+             *   51baf6 bic  r0, r0, #3   (as shipped)
+             */
+            {0x1151baf4, 0x0c0cf850, 0xf0203003, 0xebad0003, 0xf0203004,
+             "PvZ2 system version buffer has room for its terminating zero"},
+            /*
+             * Time Tangle 1.0.1 (Unity 4.5.2, ARM, iOS 7 SDK): OrientView
+             * (0x6a4ef4) turns the GL view to the launch side before the
+             * first level loads. On a system version of 8 or later it turns
+             * the view relative to its controller. That is wrong for an app
+             * built with the iOS 7 SDK, which keeps the old rotation rules:
+             * the controller is landscape already, so the 320x568 view stayed
+             * upright, and the main menu placed its corner buttons for an
+             * upright screen. Always take the iOS 7 branch:
+             *   6a4f64 cmp r0, #0        (_ios80orNewer)
+             *   6a4f68 b   0x6a4f7c      (was beq)
+             */
+            {0x116a4f68, 0xe3500000, 0x0a000003, 0xe28d0088, 0xea000003,
+             "Time Tangle turns its view by the iOS 7 rules it was built for"},
+            /*
              * LEGO Ninjago: Skybound 12.6.38: DownloadRequest.parseDownloadTime
              * loops over the Cache-Control directives, but on "max-age=N" it
              * stores the split "max-age", "N" in the array it is looping
