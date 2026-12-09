@@ -14,6 +14,8 @@
 - (void)setMovieControlMode:(NSInteger)mode;
 - (UIColor *)backgroundColor;
 - (void)setBackgroundColor:(UIColor *)color;
+- (UIImage *)thumbnailImageAtTime:(NSTimeInterval)time
+                       timeOption:(MPMovieTimeOption)option;
 @end
 
 static void LC32StopMovie(MPMoviePlayerController *self, SEL selector);
@@ -30,6 +32,17 @@ static char LC32PendingMovieStopKey;
 
 - (void)setBackgroundColor:(UIColor *)color {
     self.backgroundView.backgroundColor = color;
+}
+
+/* The generated shims have no bridge for this one, and the current host
+ * answers nil. Prince of Persia Classic lays such a still over its menu movie
+ * when the player leaves the game; without one the paused movie's own last
+ * frame stays on screen. */
+- (UIImage *)thumbnailImageAtTime:(NSTimeInterval)time
+                       timeOption:(MPMovieTimeOption)option {
+    (void)time;
+    (void)option;
+    return nil;
 }
 
 - (BOOL)useApplicationAudioSession {
