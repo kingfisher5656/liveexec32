@@ -2812,10 +2812,11 @@ static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize,
     NSValue *canvas = objc_getAssociatedObject(view,
         LC32ClassicIPadRootCanvasKey);
     if(!canvas) return;
+    const CGSize held = canvas.CGSizeValue; // clearing the key frees the value
     objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if(!resized && !CGSizeEqualToSize(LC32NativeViewBounds(view).size,
-                                      canvas.CGSizeValue)) return;
+                                      held)) return;
     /* Swapped axes (any translation aside) keep the window's swapped size. */
     const CGAffineTransform turn = LC32NativeViewTransform(view);
     const bool swapped = fabs(turn.a) < 0.01 && fabs(turn.d) < 0.01 &&
@@ -5954,10 +5955,11 @@ UIInterfaceOrientation LC32LegacyRootWindowGeometry(
 void LC32FitLegacyControllerRoot(UIView *view) {
     NSNumber *recorded = objc_getAssociatedObject(
         view, LC32LegacyRootWindowGeometryKey);
+    if(!recorded) return;
+    const NSInteger geometry = recorded.integerValue;
     objc_setAssociatedObject(view, LC32LegacyRootWindowGeometryKey,
         nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if(!recorded || LC32LegacyRootWindowGeometry(view, false) !=
-            recorded.integerValue) return;
+    if(LC32LegacyRootWindowGeometry(view, false) != geometry) return;
     /* A pre-iOS-8 controller can explicitly rotate a landscape bounds rect
      * into the old portrait window. Modern UIWindow has already rotated;
      * its next root layout would transpose those bounds a second time.
@@ -8023,6 +8025,23 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
     const UIInterfaceOrientationMask mask =
         [self supportedInterfaceOrientations];
+    /* UIKit turns a legacy window to this answer whenever a movie over it is
+     * dismissed, without turning the scene. A game that asked for no side
+     * (Time Tangle) stays on the one the scene is on; the fixed fallback
+     * order put it upside down. */
+    const UIInterfaceOrientation requested = (UIInterfaceOrientation)
+        LC32LegacyRequestedOrientation.load(std::memory_order_relaxed);
+    if(!LC32MaskForInterfaceOrientation(requested) &&
+            LC32SettledLegacyOrientation(_guestContentController,
+                UIInterfaceOrientationMaskAll) ==
+                UIInterfaceOrientationUnknown) {
+        /* The movie's view took this one's place in the window. */
+        UIWindowScene *scene =
+            LC32NativeViewWindow(self.viewIfLoaded).windowScene;
+        const UIInterfaceOrientation current =
+            (scene ?: _observedScene).interfaceOrientation;
+        if(LC32MaskForInterfaceOrientation(current) & mask) return current;
+    }
     const UIInterfaceOrientation target =
         LC32LegacyTargetOrientation(_guestContentController);
     return LC32MaskForInterfaceOrientation(target) & mask
@@ -8541,14 +8560,17 @@ static void LC32LoadMainInterfaceFile(id self, SEL _cmd) {
  * 1704x786 picture, and kept LC32LegacyPhoneCanvasGeometryMode from
  * recognising the 320x568 GL root, so it got the portrait canvas: an
  * upright, squeezed picture. Other landscape-canvas roots keep the native
- * frame; their classification depends on it. */
+ * frame; their classification depends on it. On the classic iPad screen that
+ * controller expects 768x1024; with the iPad held sideways the native answer
+ * is landscape already, and the swapped size stretched the picture. */
 static CGRect (*LC32OriginalDefaultInitialViewFrame)(id, SEL);
 
 static bool LC32NibGLRootNeedsGuestInitialFrame(UIViewController *controller) {
     /* Landscape-only by an explicit supported-orientations list: a lone
      * landscape UIInterfaceOrientation is only the launch side. */
     const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
-    if(!LC32GuestUsesFixedLandscapePhoneCanvas() ||
+    if(!(LC32GuestUsesFixedLandscapePhoneCanvas() ||
+                LC32GuestUsesClassicIPadScreen()) ||
             LC32GetGuestExecutableSDKVersion() < 0x60000 ||
             !policy.constrainsControllerOrientations ||
             (policy.declaredOrientations &
@@ -8569,7 +8591,8 @@ static CGRect LC32DefaultInitialViewFrame(id self, SEL _cmd) {
                     (UIViewController *)self)) &&
             LC32ObjectUsesGuestClass(self) &&
             !((UIViewController *)self).parentViewController &&
-            LC32UIKitFixedLandscapePhoneScreen(&bounds, &applicationFrame)) {
+            (LC32UIKitFixedLandscapePhoneScreen(&bounds, &applicationFrame) ||
+             LC32UIKitClassicIPadScreen(&bounds, &applicationFrame))) {
         const SEL fullScreen = NSSelectorFromString(@"wantsFullScreenLayout");
         const bool wantsFullScreen = [self respondsToSelector:fullScreen] &&
             ((BOOL (*)(id, SEL))objc_msgSend)(self, fullScreen);
