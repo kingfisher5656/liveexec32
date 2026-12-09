@@ -27,7 +27,7 @@ extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     if(rotate) rotate();
 }
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void) { return false; }
-extern "C" bool LC32UIKitReplacesUnityViewTurn(void) { return false; }
+extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(UIViewController *) { return false; }
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *) {
     return false;
 }

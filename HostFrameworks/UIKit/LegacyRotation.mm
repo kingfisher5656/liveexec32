@@ -38,7 +38,7 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 struct LC32RotationBuildVersion { uint32_t platform, version; };
 extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
-extern "C" bool LC32UIKitReplacesUnityViewTurn(void);
+extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(UIViewController *controller);
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
@@ -501,11 +501,11 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
             if(initialSync) {
                 objc_setAssociatedObject(controller, CompletedOrientationKey, @(orientation),
                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                // Unity 3.4 keeps its portrait surface unless the launch turn
+                // Unity 3 keeps its portrait surface unless the launch turn
                 // came from portrait, as it did on iOS 5 (LC32GameProfile.h).
                 [controller didRotateFromInterfaceOrientation:
                     UIInterfaceOrientationIsLandscape(orientation) &&
-                            LC32UIKitReplacesUnityViewTurn()
+                            LC32UIKitReportsLaunchTurnFromPortrait(controller)
                         ? UIInterfaceOrientationPortrait : orientation];
             }
         } else {

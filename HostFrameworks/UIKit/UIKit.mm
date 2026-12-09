@@ -5138,6 +5138,16 @@ static char LC32LegacyGLRootTurnsLandscapeKey;
 /* The rule below turned a UnityViewController's GL root. */
 static bool LC32TurnedUnityGLRoot;
 
+/* Unity 3's controller, or a subclass (Unity 3.5's UnityViewController_IOS6). */
+static bool LC32IsUnityViewController(UIViewController *controller) {
+    for(Class cls = object_getClass(controller);
+            cls && cls != UIViewController.class;
+            cls = class_getSuperclass(cls)) {
+        if(strcmp(class_getName(cls), "UnityViewController") == 0) return true;
+    }
+    return false;
+}
+
 /* Before iOS 6, UIKit asked the root's controller which sides it accepts as
  * soon as the window showed its view, and turned and resized that view to the
  * launch side, also when it was the GL view itself. An engine that draws its
@@ -5219,12 +5229,7 @@ bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
     if(!answer.boolValue ||
             LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true))
         return false;
-    for(Class cls = object_getClass(controller);
-            cls && cls != UIViewController.class;
-            cls = class_getSuperclass(cls)) {
-        if(strcmp(class_getName(cls), "UnityViewController") == 0)
-            LC32TurnedUnityGLRoot = true;
-    }
+    if(LC32IsUnityViewController(controller)) LC32TurnedUnityGLRoot = true;
     return true;
 }
 
@@ -8706,9 +8711,26 @@ static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
 /* Unity's own launch turn must be replaced (see unityViewTurn in
  * LC32GameProfile.h): by its profile, or because its root was turned without
  * one. */
-extern "C" bool LC32UIKitReplacesUnityViewTurn(void) {
+static bool LC32UIKitReplacesUnityViewTurn(void) {
     return LC32GameProfileUnityViewTurn() ||
         (LC32TurnedUnityGLRoot && LC32AllowsAutomaticUnityViewTurn());
+}
+
+/* LegacyRotation.mm: report a sideways start to this controller as a turn from
+ * portrait. Unity 3 reallocates its GL surface in didRotate only when the turn
+ * went between portrait and landscape. On the classic iPad screen the first
+ * surface can be portrait although the scene is landscape: the engine sizes it
+ * from -interfaceOrientation before its window is shown, which can still
+ * answer portrait then, and UIKit turns the view without a callback when the
+ * window appears. WWE Rumblers then showed its 768x1024 surface stretched over
+ * the landscape screen. A surface that was landscape already is only made
+ * again. LC32_UNITY_VIEW_TURN=0 turns this off too. */
+extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(
+        UIViewController *controller) {
+    return LC32UIKitReplacesUnityViewTurn() ||
+        (LC32GuestUsesClassicIPadScreen() &&
+         LC32AllowsAutomaticUnityViewTurn() &&
+         LC32IsUnityViewController(controller));
 }
 
 /* GuestSelectorHooks.mm, after a guest -setTransform: on any view. */
