@@ -222,6 +222,139 @@ static void invocationLongEncodings(void) {
     }
 }
 
+static unsigned undoTargetDeallocations, undoItemDeallocations;
+
+@interface LC32UndoTestItem : NSObject {
+    int _tag;
+}
+- (instancetype)initWithTag:(int)tag;
+- (int)tag;
+@end
+@implementation LC32UndoTestItem
+- (instancetype)initWithTag:(int)tag {
+    if((self = [super init])) _tag = tag;
+    return self;
+}
+- (int)tag { return _tag; }
+- (void)dealloc { ++undoItemDeallocations; [super dealloc]; }
+@end
+
+@interface LC32UndoTestTarget : NSObject {
+    NSUndoManager *_undoManager;
+    int _balance;
+    int _transactions;
+    NSMutableArray *_items;
+}
+- (instancetype)initWithUndoManager:(NSUndoManager *)undoManager;
+- (int)balance;
+- (int)transactions;
+- (NSArray *)items;
+- (void)undoTransaction;
+- (void)redoTransaction;
+- (void)payAmount:(int)amount;
+- (void)addItem:(LC32UndoTestItem *)item toContainer:(NSMutableArray *)container;
+- (void)removeItem:(LC32UndoTestItem *)item fromContainer:(NSMutableArray *)container;
+@end
+@implementation LC32UndoTestTarget
+- (instancetype)initWithUndoManager:(NSUndoManager *)undoManager {
+    if((self = [super init])) {
+        _undoManager = [undoManager retain];
+        _items = [[NSMutableArray alloc] init];
+    }
+    return self;
+}
+- (int)balance { return _balance; }
+- (int)transactions { return _transactions; }
+- (NSArray *)items { return _items; }
+- (void)undoTransaction {
+    --_transactions;
+    [[_undoManager prepareWithInvocationTarget:self] redoTransaction];
+}
+- (void)redoTransaction {
+    ++_transactions;
+    [[_undoManager prepareWithInvocationTarget:self] undoTransaction];
+}
+- (void)payAmount:(int)amount {
+    _balance += amount;
+    [[_undoManager prepareWithInvocationTarget:self] payAmount:-amount];
+}
+- (void)addItem:(LC32UndoTestItem *)item toContainer:(NSMutableArray *)container {
+    [container addObject:item];
+    [[_undoManager prepareWithInvocationTarget:self] removeItem:item fromContainer:container];
+}
+- (void)removeItem:(LC32UndoTestItem *)item fromContainer:(NSMutableArray *)container {
+    [container removeObjectIdenticalTo:item];
+    [[_undoManager prepareWithInvocationTarget:self] addItem:item toContainer:container];
+}
+- (void)dealloc {
+    ++undoTargetDeallocations;
+    [_items release];
+    [_undoManager release];
+    [super dealloc];
+}
+@end
+
+static void undoManagerProxyForwarding(void) {
+    const unsigned previousTargetDeallocations = undoTargetDeallocations;
+    const unsigned previousItemDeallocations = undoItemDeallocations;
+    // Use a bridged NSAutoreleasePool rather than guest-only @autoreleasepool
+    // so host-autoreleased NSInvocation objects (which called retainArguments)
+    // drain deterministically before the deallocation balance check.
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSUndoManager *undoManager = [[NSUndoManager alloc] init];
+    [undoManager setGroupsByEvent:NO];
+    LC32UndoTestTarget *target =
+        [[LC32UndoTestTarget alloc] initWithUndoManager:undoManager];
+    LC32UndoTestItem *item = [[LC32UndoTestItem alloc] initWithTag:77];
+
+    [undoManager beginUndoGrouping];
+    [[undoManager prepareWithInvocationTarget:target] undoTransaction];
+    [target payAmount:250];
+    [target addItem:item toContainer:(NSMutableArray *)target.items];
+    [undoManager endUndoGrouping];
+
+    check("undo-can-undo-after-proxy-record", [undoManager canUndo]);
+    check("undo-initial-state",
+        target.balance == 250 && target.transactions == 0 &&
+        target.items.count == 1 && target.items[0] == item);
+
+    // Unknown selector must still return nil without throwing natively.
+    id unknownProxy = [undoManager prepareWithInvocationTarget:target];
+    check("undo-unknown-selector-has-no-signature",
+        [unknownProxy methodSignatureForSelector:
+            sel_registerName("lc32UnknownUndoSelector_99123")] == nil);
+
+    [undoManager undo];
+    check("undo-reverted-state",
+        target.balance == 0 && target.transactions == -1 &&
+        target.items.count == 0 && [undoManager canRedo]);
+
+    [undoManager redo];
+    check("undo-redone-state",
+        target.balance == 250 && target.transactions == 0 &&
+        target.items.count == 1 &&
+        [(LC32UndoTestItem *)target.items[0] tag] == 77);
+
+    [undoManager removeAllActions];
+#ifndef LC32_NSPROXY_NATIVE_CHECK
+    // A bare guest [NSProxy alloc] that has been bridged to a native base
+    // NSProxy must not invoke native -[NSProxy methodSignatureForSelector:]
+    // (which raises NSInvalidArgumentException).
+    id bareProxy = [NSProxy alloc];
+    check("bare-proxy-host-self", [bareProxy host_self] != 0);
+    check("bare-proxy-unknown-signature-is-nil",
+        [bareProxy methodSignatureForSelector:@selector(undoTransaction)] == nil);
+    [(id)bareProxy release];
+#endif
+    [item release];
+    [target release];
+    [undoManager release];
+    [pool drain];
+    check("undo-ownership-balanced",
+        undoTargetDeallocations == previousTargetDeallocations + 1 &&
+        undoItemDeallocations == previousItemDeallocations + 1);
+}
+
 static void directForwarding(void) {
     unsigned before = forwardedCalls, previousDeallocations = deallocations;
     @autoreleasepool {
@@ -370,6 +503,7 @@ int main(void) {
     check("both-proxies-deallocated-once", deallocations == 2);
 #endif
     directForwarding();
+    undoManagerProxyForwarding();
     printf("NSProxy bridge summary: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

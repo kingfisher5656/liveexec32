@@ -21,6 +21,16 @@ extern id _objc_rootAlloc(Class cls);
 extern id _objc_rootAllocWithZone(Class cls, NSZone *zone);
 extern void _objc_rootDealloc(id object);
 
+@interface NSProxy (LC32NativeProxyForwarding)
+- (NSMethodSignature *)LC32_nativeProxyMethodSignatureForSelector:(SEL)selector;
+- (BOOL)LC32_nativeProxyForwardInvocation:(NSInvocation *)invocation;
+@end
+
+static uint64_t LC32HostBackedNSProxy(id object) {
+    if(object_getClass(object) != [NSProxy class]) return 0;
+    return [object LC32_rawHostSelf];
+}
+
 @implementation NSProxy
 
 + (id)alloc {
@@ -106,11 +116,32 @@ extern void _objc_rootDealloc(id object);
 }
 
 - (void)forwardInvocation:(NSInvocation *)invocation {
+    const uint64_t hostProxy = LC32HostBackedNSProxy(self);
+    if(hostProxy && invocation) {
+        static uint64_t hostSelector __attribute__((aligned(8)));
+        const uint64_t selector = LC32CachedHostSelector(&hostSelector,
+            @selector(LC32_nativeProxyForwardInvocation:), NO);
+        if(LC32InvokeHostSelector(
+                hostProxy, selector, [invocation host_self], (uint64_t)0)) {
+            return;
+        }
+    }
     [self doesNotRecognizeSelector:invocation.selector];
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
     if(!selector) return nil;
+    const uint64_t hostProxy = LC32HostBackedNSProxy(self);
+    if(hostProxy) {
+        static uint64_t hostSelector __attribute__((aligned(8)));
+        const uint64_t nativeSelector = LC32CachedHostSelector(&hostSelector,
+            @selector(LC32_nativeProxyMethodSignatureForSelector:), NO);
+        NSMethodSignature *nativeSignature = LC32ReturnBorrowedGuestObject(
+            LC32InvokeHostObjectSelector(
+                hostProxy, nativeSelector, LC32GetHostSelector(selector),
+                (uint64_t)0));
+        if(nativeSignature) return nativeSignature;
+    }
     const Method method = class_getInstanceMethod(
         object_getClass(self), selector);
     const char *types = method ? method_getTypeEncoding(method) : NULL;

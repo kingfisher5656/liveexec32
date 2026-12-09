@@ -22,9 +22,19 @@ static void check(const char *name, BOOL result) {
 @property(nonatomic, retain) NSString *URL;
 @property(nonatomic, retain) NSNumber *timestamp;
 @property(nonatomic, retain) LC32ManagedRecord *partner;
+@property(nonatomic, retain) NSSet *units;
+@property(nonatomic, retain, readonly) NSSet *tags;
+@end
+@interface LC32ManagedRecord (CoreDataGeneratedAccessors)
+- (void)addUnitsObject:(NSManagedObject *)value;
+- (void)removeUnitsObject:(NSManagedObject *)value;
+- (void)addUnits:(NSSet *)values;
+- (void)removeUnits:(NSSet *)values;
+- (void)addTagsObject:(NSManagedObject *)value;
+- (void)removeTagsObject:(NSManagedObject *)value;
 @end
 @implementation LC32ManagedRecord
-@dynamic URL, timestamp, partner;
+@dynamic URL, timestamp, partner, units, tags;
 @end
 
 /* Accessors no class declares: the entity alone defines them. */
@@ -39,6 +49,11 @@ static void check(const char *name, BOOL result) {
 - (id)UID;
 - (id)parent;
 - (void)setParent:(id)value;
+- (NSSet *)children;
+- (void)addChildrenObject:(id)value;
+- (void)removeChildrenObject:(id)value;
+- (void)addChildren:(NSSet *)values;
+- (void)removeChildren:(NSSet *)values;
 - (id)notModeled;
 @end
 
@@ -305,6 +320,127 @@ int main(void) {
         [item setEvent_id:nil];
         check("plain-nil-setter", [item event_id] == nil && item.isUpdated);
         [objectID release];
+    }
+
+    @autoreleasepool {
+        /* Battleship Craft pattern: to-many NSSet relationships (both @dynamic
+         * subclass properties, including readonly, and undeclared entity
+         * relationships) with inverse updates. */
+        NSEntityDescription *shipEntity = [[[NSEntityDescription alloc] init] autorelease];
+        NSEntityDescription *unitEntity = [[[NSEntityDescription alloc] init] autorelease];
+        NSEntityDescription *plainEntity = [[[NSEntityDescription alloc] init] autorelease];
+        shipEntity.name = @"Ship";
+        shipEntity.managedObjectClassName = @"LC32ManagedRecord";
+        unitEntity.name = @"Unit";
+        plainEntity.name = @"PlainNode";
+
+        NSRelationshipDescription *unitsRel = [[[NSRelationshipDescription alloc] init] autorelease];
+        unitsRel.name = @"units";
+        unitsRel.destinationEntity = unitEntity;
+        unitsRel.minCount = 0;
+        unitsRel.maxCount = 0;
+        unitsRel.optional = YES;
+
+        NSRelationshipDescription *shipRel = [[[NSRelationshipDescription alloc] init] autorelease];
+        shipRel.name = @"ship";
+        shipRel.destinationEntity = shipEntity;
+        shipRel.minCount = 0;
+        shipRel.maxCount = 1;
+        shipRel.optional = YES;
+
+        unitsRel.inverseRelationship = shipRel;
+        shipRel.inverseRelationship = unitsRel;
+
+        NSRelationshipDescription *tagsRel = [[[NSRelationshipDescription alloc] init] autorelease];
+        tagsRel.name = @"tags";
+        tagsRel.destinationEntity = unitEntity;
+        tagsRel.minCount = 0;
+        tagsRel.maxCount = 0;
+        tagsRel.optional = YES;
+
+        shipEntity.properties = @[unitsRel, tagsRel];
+        unitEntity.properties = @[shipRel];
+
+        NSRelationshipDescription *childrenRel = [[[NSRelationshipDescription alloc] init] autorelease];
+        childrenRel.name = @"children";
+        childrenRel.destinationEntity = plainEntity;
+        childrenRel.minCount = 0;
+        childrenRel.maxCount = 0;
+        childrenRel.optional = YES;
+
+        NSRelationshipDescription *parentRel = [[[NSRelationshipDescription alloc] init] autorelease];
+        parentRel.name = @"parent";
+        parentRel.destinationEntity = plainEntity;
+        parentRel.minCount = 0;
+        parentRel.maxCount = 1;
+        parentRel.optional = YES;
+
+        childrenRel.inverseRelationship = parentRel;
+        parentRel.inverseRelationship = childrenRel;
+        plainEntity.properties = @[childrenRel, parentRel];
+
+        NSManagedObjectModel *model = [[[NSManagedObjectModel alloc] init] autorelease];
+        model.entities = @[shipEntity, unitEntity, plainEntity];
+        NSPersistentStoreCoordinator *coordinator = [[[NSPersistentStoreCoordinator alloc]
+            initWithManagedObjectModel:model] autorelease];
+        NSError *error = nil;
+        check("tomany-store", [coordinator addPersistentStoreWithType:NSInMemoryStoreType
+            configuration:nil URL:nil options:nil error:&error] != nil && !error);
+        NSManagedObjectContext *context = [[[NSManagedObjectContext alloc]
+            initWithConcurrencyType:NSMainQueueConcurrencyType] autorelease];
+        context.persistentStoreCoordinator = coordinator;
+
+        LC32ManagedRecord *ship = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Ship" inManagedObjectContext:context];
+        NSManagedObject *u1 = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Unit" inManagedObjectContext:context];
+        NSManagedObject *u2 = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Unit" inManagedObjectContext:context];
+        NSManagedObject *u3 = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Unit" inManagedObjectContext:context];
+
+        [ship addUnitsObject:u1];
+        check("tomany-add-object", ship.units.count == 1 &&
+            [ship.units containsObject:u1] && [u1 valueForKey:@"ship"] == ship);
+        [ship addUnits:[NSSet setWithObjects:u2, u3, nil]];
+        check("tomany-add-set", ship.units.count == 3 &&
+            [u2 valueForKey:@"ship"] == ship && [u3 valueForKey:@"ship"] == ship);
+        [ship removeUnitsObject:u2];
+        check("tomany-remove-object", ship.units.count == 2 &&
+            ![ship.units containsObject:u2] && [u2 valueForKey:@"ship"] == nil);
+        [ship removeUnits:ship.units];
+        check("tomany-remove-all-self-set", ship.units.count == 0 &&
+            [u1 valueForKey:@"ship"] == nil && [u3 valueForKey:@"ship"] == nil);
+        [ship addUnitsObject:nil];
+        [ship removeUnitsObject:nil];
+        [ship addUnits:nil];
+        [ship removeUnits:nil];
+        check("tomany-nil-safe", ship.units.count == 0);
+
+        [ship addTagsObject:u1];
+        check("tomany-readonly-add-remove", ship.tags.count == 1 &&
+            [ship.tags containsObject:u1]);
+        [ship removeTagsObject:u1];
+        check("tomany-readonly-removed", ship.tags.count == 0);
+
+        NSManagedObject *root = [NSEntityDescription
+            insertNewObjectForEntityForName:@"PlainNode" inManagedObjectContext:context];
+        NSManagedObject *c1 = [NSEntityDescription
+            insertNewObjectForEntityForName:@"PlainNode" inManagedObjectContext:context];
+        NSManagedObject *c2 = [NSEntityDescription
+            insertNewObjectForEntityForName:@"PlainNode" inManagedObjectContext:context];
+        [root addChildrenObject:c1];
+        check("plain-tomany-add-object", [[root children] count] == 1 &&
+            [c1 parent] == root);
+        [root addChildren:[NSSet setWithObject:c2]];
+        check("plain-tomany-add-set", [[root children] count] == 2 &&
+            [c2 parent] == root);
+        [root removeChildrenObject:c1];
+        check("plain-tomany-remove-object", [[root children] count] == 1 &&
+            [c1 parent] == nil);
+        [root removeChildren:[NSSet setWithObject:c2]];
+        check("plain-tomany-remove-set", [[root children] count] == 0 &&
+            [c2 parent] == nil);
     }
     printf("coredata-dynamic: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

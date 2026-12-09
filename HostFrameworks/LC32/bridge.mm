@@ -7789,6 +7789,32 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
     return types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
 }
 
+/* Native NSProxy subclasses such as NSUndoManagerProxy (returned by
+ * -[NSUndoManager prepareWithInvocationTarget:]) are wrapped as plain guest
+ * NSProxy instances. Guard against base NSProxy (whose default methods raise
+ * NSInvalidArgumentException) and guest-defined NSProxy subclasses (which
+ * forward in the guest runtime) before delegating to the native proxy. */
+- (NSMethodSignature *)LC32_nativeProxyMethodSignatureForSelector:(SEL)selector {
+    if(!selector || object_isClass(self)) return nil;
+    Class physicalClass = LC32NativeProxyPhysicalClass(self);
+    if(!physicalClass || physicalClass == LC32NativeNSProxyClass ||
+            [(id)physicalClass isGuestClass]) {
+        return nil;
+    }
+    return [self methodSignatureForSelector:selector];
+}
+
+- (BOOL)LC32_nativeProxyForwardInvocation:(NSInvocation *)invocation {
+    if(!invocation || object_isClass(self)) return NO;
+    Class physicalClass = LC32NativeProxyPhysicalClass(self);
+    if(!physicalClass || physicalClass == LC32NativeNSProxyClass ||
+            [(id)physicalClass isGuestClass]) {
+        return NO;
+    }
+    [self forwardInvocation:invocation];
+    return YES;
+}
+
 - (void)setGuestClass:(BOOL)value {
     return objc_setAssociatedObject(self, kGuestClass, @(value), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -8721,6 +8747,8 @@ static void LC32InstallNativeNSProxyBridge() {
     static const char *const selectors[] = {
         "setGuestClass:", "isGuestClass", "setGuest_self:",
         "LC32_nativeMethodSignatureForSelector:instanceMethods:",
+        "LC32_nativeProxyMethodSignatureForSelector:",
+        "LC32_nativeProxyForwardInvocation:",
         "guest_selfOrNull", "LC32_bindGuestSelfIfAbsent:",
         "LC32_clearGuestSelfIfEqual:", "guest_self",
     };

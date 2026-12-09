@@ -13,6 +13,16 @@ static NSString *LC32ManagedAccessorKey(id object, SEL selector) {
     return nil;
 }
 
+typedef enum {
+    LC32ManagedAccessorNone = 0,
+    LC32ManagedAccessorGetter,
+    LC32ManagedAccessorSetter,
+    LC32ManagedAccessorAddObject,
+    LC32ManagedAccessorRemoveObject,
+    LC32ManagedAccessorAddSet,
+    LC32ManagedAccessorRemoveSet,
+} LC32ManagedAccessorKind;
+
 static id LC32ManagedObjectValue(NSManagedObject *object, NSString *key) {
     [object willAccessValueForKey:key];
     id value = [object primitiveValueForKey:key];
@@ -26,6 +36,44 @@ static void LC32ManagedObjectSetValue(NSManagedObject *object, NSString *key, id
     [object didChangeValueForKey:key];
 }
 
+static void LC32ManagedObjectMutateSetObject(NSManagedObject *object,
+        NSString *key, NSKeyValueSetMutationKind mutation, id value) {
+    if(!value) return;
+    NSSet *changed = [[NSSet alloc] initWithObjects:&value count:1];
+    [object willChangeValueForKey:key
+                  withSetMutation:mutation
+                     usingObjects:changed];
+    NSMutableSet *primitive = [object primitiveValueForKey:key];
+    if(mutation == NSKeyValueUnionSetMutation) {
+        [primitive addObject:value];
+    } else {
+        [primitive removeObject:value];
+    }
+    [object didChangeValueForKey:key
+                 withSetMutation:mutation
+                    usingObjects:changed];
+    [changed release];
+}
+
+static void LC32ManagedObjectMutateSet(NSManagedObject *object,
+        NSString *key, NSKeyValueSetMutationKind mutation, NSSet *values) {
+    if(!values) return;
+    NSSet *changed = [values copy];
+    [object willChangeValueForKey:key
+                  withSetMutation:mutation
+                     usingObjects:changed];
+    NSMutableSet *primitive = [object primitiveValueForKey:key];
+    if(mutation == NSKeyValueUnionSetMutation) {
+        [primitive unionSet:changed];
+    } else {
+        [primitive minusSet:changed];
+    }
+    [object didChangeValueForKey:key
+                 withSetMutation:mutation
+                    usingObjects:changed];
+    [changed release];
+}
+
 static id LC32ManagedObjectGetter(NSManagedObject *object, SEL selector) {
     return LC32ManagedObjectValue(object, LC32ManagedAccessorKey(object, selector));
 }
@@ -34,28 +82,120 @@ static void LC32ManagedObjectSetter(NSManagedObject *object, SEL selector, id va
     LC32ManagedObjectSetValue(object, LC32ManagedAccessorKey(object, selector), value);
 }
 
-/* The key read or written by an accessor which only the object's entity
- * defines, or nil. */
+static void LC32ManagedObjectAddObject(NSManagedObject *object, SEL selector, id value) {
+    LC32ManagedObjectMutateSetObject(object, LC32ManagedAccessorKey(object, selector),
+        NSKeyValueUnionSetMutation, value);
+}
+
+static void LC32ManagedObjectRemoveObject(NSManagedObject *object, SEL selector, id value) {
+    LC32ManagedObjectMutateSetObject(object, LC32ManagedAccessorKey(object, selector),
+        NSKeyValueMinusSetMutation, value);
+}
+
+static void LC32ManagedObjectAddSet(NSManagedObject *object, SEL selector, NSSet *values) {
+    LC32ManagedObjectMutateSet(object, LC32ManagedAccessorKey(object, selector),
+        NSKeyValueUnionSetMutation, values);
+}
+
+static void LC32ManagedObjectRemoveSet(NSManagedObject *object, SEL selector, NSSet *values) {
+    LC32ManagedObjectMutateSet(object, LC32ManagedAccessorKey(object, selector),
+        NSKeyValueMinusSetMutation, values);
+}
+
+static BOOL LC32SelectorMatchesAffixedKey(const char *selectorName,
+        const char *prefix, const char *keyName, const char *suffix) {
+    const size_t prefixLen = strlen(prefix);
+    const size_t keyLen = strlen(keyName);
+    const size_t suffixLen = strlen(suffix);
+    if(!keyLen || strlen(selectorName) != prefixLen + keyLen + suffixLen) {
+        return NO;
+    }
+    if(strncmp(selectorName, prefix, prefixLen) != 0) return NO;
+    if((unsigned char)selectorName[prefixLen] !=
+            (unsigned char)toupper((unsigned char)keyName[0])) {
+        return NO;
+    }
+    if(keyLen > 1 &&
+            strncmp(selectorName + prefixLen + 1, keyName + 1, keyLen - 1) != 0) {
+        return NO;
+    }
+    return strcmp(selectorName + prefixLen + keyLen, suffix) == 0;
+}
+
+static NSString *LC32MatchCapitalizedEntityKey(NSDictionary *dictionary,
+        const char *start, size_t length) {
+    if(!length) return nil;
+    /* Like native Core Data, -setUID: / -addURLsObject: prefer the capitalized
+     * acronym key before lowercasing the first character. */
+    NSString *key = [[[NSString alloc] initWithBytes:start
+                                              length:length
+                                            encoding:NSUTF8StringEncoding]
+        autorelease];
+    if([dictionary objectForKey:key]) return key;
+    NSString *lowered = [[[key substringToIndex:1] lowercaseString]
+        stringByAppendingString:[key substringFromIndex:1]];
+    return [dictionary objectForKey:lowered] ? lowered : nil;
+}
+
+static NSString *LC32MatchToManySetRelationship(NSDictionary *relationships,
+        const char *start, size_t length) {
+    NSString *key = LC32MatchCapitalizedEntityKey(relationships, start, length);
+    if(!key) return nil;
+    NSRelationshipDescription *relationship = [relationships objectForKey:key];
+    return (relationship && relationship.isToMany && !relationship.isOrdered)
+        ? key : nil;
+}
+
+/* The key and kind for an accessor which only the object's entity defines,
+ * or nil. */
 static NSString *LC32ManagedEntityAccessorKey(NSManagedObject *object,
-        SEL selector, BOOL *isSetter) {
+        SEL selector, LC32ManagedAccessorKind *kindOut) {
     const char *name = sel_getName(selector);
     const size_t length = strlen(name);
     const char *colon = strchr(name, ':');
-    *isSetter = colon != NULL;
-    if(colon && (colon != name + length - 1 || length < 5 ||
-            strncmp(name, "set", 3) != 0)) return nil;
+    *kindOut = LC32ManagedAccessorNone;
+    if(colon && colon != name + length - 1) return nil;
 
-    NSDictionary *properties = object.entity.propertiesByName;
-    NSString *key = [NSString stringWithUTF8String:name];
-    if(*isSetter) {
-        /* Like native Core Data, -setUID: prefers "UID" to "uID". */
-        key = [key substringWithRange:NSMakeRange(3, key.length - 4)];
-        if(![properties objectForKey:key]) {
-            key = [[[key substringToIndex:1] lowercaseString]
-                stringByAppendingString:[key substringFromIndex:1]];
+    NSEntityDescription *entity = object.entity;
+    NSString *key = nil;
+    LC32ManagedAccessorKind kind = LC32ManagedAccessorNone;
+    if(!colon) {
+        NSString *candidate = [NSString stringWithUTF8String:name];
+        if([entity.propertiesByName objectForKey:candidate]) {
+            key = candidate;
+            kind = LC32ManagedAccessorGetter;
+        }
+    } else {
+        if(length >= 5 && strncmp(name, "set", 3) == 0) {
+            key = LC32MatchCapitalizedEntityKey(
+                entity.propertiesByName, name + 3, length - 4);
+            if(key) kind = LC32ManagedAccessorSetter;
+        }
+        if(!key) {
+            NSDictionary *relationships = entity.relationshipsByName;
+            if(length >= 11 && strncmp(name, "add", 3) == 0 &&
+                    strcmp(name + length - 7, "Object:") == 0) {
+                key = LC32MatchToManySetRelationship(
+                    relationships, name + 3, length - 10);
+                if(key) kind = LC32ManagedAccessorAddObject;
+            } else if(length >= 14 && strncmp(name, "remove", 6) == 0 &&
+                    strcmp(name + length - 7, "Object:") == 0) {
+                key = LC32MatchToManySetRelationship(
+                    relationships, name + 6, length - 13);
+                if(key) kind = LC32ManagedAccessorRemoveObject;
+            }
+            if(!key && length >= 5 && strncmp(name, "add", 3) == 0) {
+                key = LC32MatchToManySetRelationship(
+                    relationships, name + 3, length - 4);
+                if(key) kind = LC32ManagedAccessorAddSet;
+            } else if(!key && length >= 8 && strncmp(name, "remove", 6) == 0) {
+                key = LC32MatchToManySetRelationship(
+                    relationships, name + 6, length - 7);
+                if(key) kind = LC32ManagedAccessorRemoveSet;
+            }
         }
     }
-    if(![properties objectForKey:key]) return nil;
+    if(!key) return nil;
 
     /* A property declared by a guest class fixes the accessor's ARM32 types:
      * a scalar must not be read or returned as an object pointer here. */
@@ -64,10 +204,12 @@ static NSString *LC32ManagedEntityAccessorKey(NSManagedObject *object,
         objc_property_t property = class_getProperty(cls, key.UTF8String);
         if(!property) continue;
         char *type = property_copyAttributeValue(property, "T");
-        const BOOL object = type && type[0] == '@' && type[1] != '?';
+        const BOOL objectType = type && type[0] == '@' && type[1] != '?';
         free(type);
-        return object ? key : nil;
+        if(!objectType) return nil;
+        break;
     }
+    *kindOut = kind;
     return key;
 }
 
@@ -78,6 +220,7 @@ static NSString *LC32ManagedEntityAccessorKey(NSManagedObject *object,
      * guest half of object-valued @dynamic accessors using Core Data's custom
      * accessor protocol, preserving faulting and change notifications. Never
      * treat a native IMP (or an arbitrary scalar property) as a guest method. */
+    const char *selectorName = sel_getName(selector);
     for(Class cls = self; cls && cls != [NSManagedObject class];
             cls = class_getSuperclass(cls)) {
         unsigned count = 0;
@@ -87,39 +230,51 @@ static NSString *LC32ManagedEntityAccessorKey(NSManagedObject *object,
             char *dynamic = property_copyAttributeValue(property, "D");
             char *type = property_copyAttributeValue(property, "T");
             BOOL supported = dynamic && type && type[0] == '@' && type[1] != '?';
+            BOOL isSetProperty = supported && strcmp(type, "@\"NSSet\"") == 0;
             free(dynamic);
             free(type);
             if(!supported) continue;
 
             const char *name = property_getName(property);
             char *getter = property_copyAttributeValue(property, "G");
-            BOOL isGetter = !strcmp(sel_getName(selector), getter ?: name);
+            BOOL isGetter = !strcmp(selectorName, getter ?: name);
             free(getter);
             char *readonly = property_copyAttributeValue(property, "R");
             char *setter = property_copyAttributeValue(property, "S");
-            if(!setter) {
-                size_t length = strlen(name);
-                setter = malloc(length + 5);
-                if(setter) {
-                    memcpy(setter, "set", 3);
-                    memcpy(setter + 3, name, length);
-                    setter[3] = toupper((unsigned char)setter[3]);
-                    setter[length + 3] = ':';
-                    setter[length + 4] = 0;
-                }
+            BOOL isSetter = NO;
+            if(!readonly) {
+                isSetter = setter
+                    ? !strcmp(selectorName, setter)
+                    : LC32SelectorMatchesAffixedKey(selectorName, "set", name, ":");
             }
-            BOOL isSetter = !readonly && setter && !strcmp(sel_getName(selector), setter);
             free(readonly);
             free(setter);
-            if(!isGetter && !isSetter) continue;
+
+            IMP imp = NULL;
+            const char *encoding = "v12@0:4@8";
+            if(isGetter) {
+                imp = (IMP)LC32ManagedObjectGetter;
+                encoding = "@8@0:4";
+            } else if(isSetter) {
+                imp = (IMP)LC32ManagedObjectSetter;
+            } else if(isSetProperty) {
+                if(LC32SelectorMatchesAffixedKey(selectorName, "add", name, "Object:")) {
+                    imp = (IMP)LC32ManagedObjectAddObject;
+                } else if(LC32SelectorMatchesAffixedKey(selectorName, "remove", name, "Object:")) {
+                    imp = (IMP)LC32ManagedObjectRemoveObject;
+                } else if(LC32SelectorMatchesAffixedKey(selectorName, "add", name, ":")) {
+                    imp = (IMP)LC32ManagedObjectAddSet;
+                } else if(LC32SelectorMatchesAffixedKey(selectorName, "remove", name, ":")) {
+                    imp = (IMP)LC32ManagedObjectRemoveSet;
+                }
+            }
+            if(!imp) continue;
 
             /* Bind the exact property name before publishing the IMP. Do not
              * infer it from setURL:, custom accessors, or an inherited method. */
             objc_setAssociatedObject(self, selector,
                 [NSString stringWithUTF8String:name], OBJC_ASSOCIATION_RETAIN);
-            BOOL added = class_addMethod(self, selector, isGetter
-                ? (IMP)LC32ManagedObjectGetter : (IMP)LC32ManagedObjectSetter,
-                isGetter ? "@8@0:4" : "v12@0:4@8");
+            BOOL added = class_addMethod(self, selector, imp, encoding);
             free(properties);
             return added;
         }
@@ -135,19 +290,45 @@ static NSString *LC32ManagedEntityAccessorKey(NSManagedObject *object,
      * to one entity, so they cannot be added to the shared guest class;
      * -respondsToSelector: and -methodSignatureForSelector: already reach the
      * native object, which knows its entity. */
-    BOOL isSetter = NO;
-    NSString *key = LC32ManagedEntityAccessorKey(self, invocation.selector, &isSetter);
+    LC32ManagedAccessorKind kind = LC32ManagedAccessorNone;
+    NSString *key = LC32ManagedEntityAccessorKey(self, invocation.selector, &kind);
     if(!key) {
         [super forwardInvocation:invocation];
         return;
     }
     id value = nil;
-    if(isSetter) {
-        [invocation getArgument:&value atIndex:2];
-        LC32ManagedObjectSetValue(self, key, value);
-    } else {
-        value = LC32ManagedObjectValue(self, key);
-        [invocation setReturnValue:&value];
+    switch(kind) {
+        case LC32ManagedAccessorGetter:
+            value = LC32ManagedObjectValue(self, key);
+            [invocation setReturnValue:&value];
+            break;
+        case LC32ManagedAccessorSetter:
+            [invocation getArgument:&value atIndex:2];
+            LC32ManagedObjectSetValue(self, key, value);
+            break;
+        case LC32ManagedAccessorAddObject:
+            [invocation getArgument:&value atIndex:2];
+            LC32ManagedObjectMutateSetObject(
+                self, key, NSKeyValueUnionSetMutation, value);
+            break;
+        case LC32ManagedAccessorRemoveObject:
+            [invocation getArgument:&value atIndex:2];
+            LC32ManagedObjectMutateSetObject(
+                self, key, NSKeyValueMinusSetMutation, value);
+            break;
+        case LC32ManagedAccessorAddSet:
+            [invocation getArgument:&value atIndex:2];
+            LC32ManagedObjectMutateSet(
+                self, key, NSKeyValueUnionSetMutation, value);
+            break;
+        case LC32ManagedAccessorRemoveSet:
+            [invocation getArgument:&value atIndex:2];
+            LC32ManagedObjectMutateSet(
+                self, key, NSKeyValueMinusSetMutation, value);
+            break;
+        default:
+            [super forwardInvocation:invocation];
+            break;
     }
 }
 
