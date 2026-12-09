@@ -634,8 +634,28 @@ void FollowDeviceWhileHosted(UIInterfaceOrientation orientation) {
             UIViewController *root = NativeRoot(window);
             UIViewController *content =
                 root ? LC32NativeLegacyRotationContentController(root) : nil;
+            // A native presented controller (Modern Combat 4's leftover AVKit
+            // movie) keeps the window as it is. One the game presented full
+            // screen turns with it, as iPhone OS turned it: Battleship Craft's
+            // landscape navigation screens stayed on the launch side, upside
+            // down once the phone was turned over.
+            // The topmost one is visible; any native one in the chain (a movie
+            // the game presented over its own modal) keeps the window as is.
+            UIViewController *presented = nil;
+            bool nativePresented = false;
+            unsigned depth = 0;
+            for(UIViewController *next = root ? NativePresented(root) : nil; next;
+                    next = NativePresented(next)) {
+                if(++depth > 16 || !RegisteredClass(object_getClass(next))) {
+                    nativePresented = true;
+                    break;
+                }
+                presented = next;
+            }
             if(!content || !RegisteredClass(object_getClass(content)) ||
-                    NativePresented(root) || ![window respondsToSelector:update]) continue;
+                    nativePresented ||
+                    (presented && !LC32NativeLegacyRotationCanCallGuest()) ||
+                    ![window respondsToSelector:update]) continue;
             if(WindowOrientation(window) == orientation) {
                 // Already turned (by UpdateWindows, or while the guest could
                 // not be called): at most the announcement is missing.
@@ -651,8 +671,10 @@ void FollowDeviceWhileHosted(UIInterfaceOrientation orientation) {
                 if(!nativeRotationQuery(window, shouldAutorotate, orientation, YES,
                         &disabled) || disabled) continue;
             }
-            if(UsesLegacyRotationPolicy(object_getClass(content)) &&
-                    !QueryRotation(window, content, orientation)) continue;
+            // The visible controller decides, not the one it covers.
+            UIViewController *policy = presented ? presented : content;
+            if(UsesLegacyRotationPolicy(object_getClass(policy)) &&
+                    !QueryRotation(window, policy, orientation)) continue;
             ((void (*)(id, SEL, UIInterfaceOrientation, NSTimeInterval, BOOL))objc_msgSend)(
                 window, update, orientation, 0, NO);
         }
@@ -779,6 +801,14 @@ extern "C" bool LC32NativeLegacyRotationEnabled(void) {
             !dyld_program_sdk_at_least({2, 0x00080000});
     }();
     return enabled;
+}
+
+/* Whether a guest controller class keeps the pre-iOS-6 policy
+ * (shouldAutorotateToInterfaceOrientation: only), whose
+ * -supportedInterfaceOrientations here is LegacySupportedOrientations: the
+ * plist's sides, not the controller's own. */
+extern "C" bool LC32NativeLegacyRotationUsesLegacyPolicy(Class cls) {
+    return cls && UsesLegacyRotationPolicy(cls);
 }
 
 extern "C" void LC32PrepareNativeLegacyRotationClass(Class cls) {
@@ -1482,6 +1512,7 @@ extern "C" void LC32NativeLegacyRotationFollowDevice(void) {
 }
 #else
 extern "C" bool LC32NativeLegacyRotationEnabled(void) { return false; }
+extern "C" bool LC32NativeLegacyRotationUsesLegacyPolicy(Class) { return false; }
 extern "C" void LC32PrepareNativeLegacyRotationClass(Class) {}
 extern "C" bool LC32NativeLegacyRotationStartupSceneReady(void) { return true; }
 extern "C" id LC32LegacyStartupDisplayLinkTarget(id target, SEL *) { return target; }
