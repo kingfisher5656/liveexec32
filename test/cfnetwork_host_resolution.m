@@ -4,6 +4,9 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -130,10 +133,96 @@ static void testInvalidHostname(void) {
     CFRelease(host);
 }
 
+static BOOL waitReadable(int fd) {
+    struct pollfd entry = {fd, POLLIN, 0};
+    return poll(&entry, 1, 5000) == 1;
+}
+
+/* Battleship Craft opens its socket with CFStreamCreatePairWithSocketToCFHost. */
+static void testSocketStreamPairToCFHost(void) {
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {0};
+    address.sin_len = sizeof(address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    BOOL listening = server >= 0 &&
+        bind(server, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+        listen(server, 1) == 0 &&
+        getsockname(server, (struct sockaddr *)&address, &length) == 0;
+    check("cfhost-stream-listener", listening);
+    if(!listening) {
+        if(server >= 0) close(server);
+        return;
+    }
+
+    CFHostRef host = CFHostCreateWithName(kCFAllocatorDefault, CFSTR("127.0.0.1"));
+    struct { uint32_t before; CFReadStreamRef stream; uint32_t after; } read =
+        {0xa5a5a5a5u, (CFReadStreamRef)(uintptr_t)0x1234, 0x5a5a5a5au};
+    struct { uint32_t before; CFWriteStreamRef stream; uint32_t after; } write =
+        {0xa5a5a5a5u, (CFWriteStreamRef)(uintptr_t)0x1234, 0x5a5a5a5au};
+    CFStreamCreatePairWithSocketToCFHost(kCFAllocatorDefault, host,
+        ntohs(address.sin_port), &read.stream, &write.stream);
+    check("cfhost-stream-pair-created", read.stream && write.stream &&
+        CFGetTypeID(read.stream) == CFReadStreamGetTypeID() &&
+        CFGetTypeID(write.stream) == CFWriteStreamGetTypeID());
+    check("cfhost-stream-pair-canaries", read.before == 0xa5a5a5a5u &&
+        read.after == 0x5a5a5a5au && write.before == 0xa5a5a5a5u &&
+        write.after == 0x5a5a5a5au);
+
+    BOOL roundTrip = NO;
+    if(read.stream && write.stream &&
+       CFReadStreamOpen(read.stream) && CFWriteStreamOpen(write.stream) &&
+       waitReadable(server)) {
+        int peer = accept(server, NULL, NULL);
+        const UInt8 ping[] = "ping";
+        UInt8 received[8] = {0};
+        const UInt8 pong[] = "pong";
+        UInt8 reply[8] = {0};
+        roundTrip = peer >= 0 &&
+            CFWriteStreamWrite(write.stream, ping, 4) == 4 &&
+            waitReadable(peer) && recv(peer, received, sizeof(received), 0) == 4 &&
+            memcmp(received, "ping", 4) == 0 &&
+            send(peer, pong, 4, 0) == 4 &&
+            CFReadStreamRead(read.stream, reply, sizeof(reply)) == 4 &&
+            memcmp(reply, "pong", 4) == 0;
+        if(peer >= 0) close(peer);
+    }
+    check("cfhost-stream-pair-round-trip", roundTrip);
+    if(read.stream) {
+        CFReadStreamClose(read.stream);
+        CFRelease(read.stream);
+    }
+    if(write.stream) {
+        CFWriteStreamClose(write.stream);
+        CFRelease(write.stream);
+    }
+
+    CFWriteStreamRef onlyWrite = (CFWriteStreamRef)(uintptr_t)0x1234;
+    CFStreamCreatePairWithSocketToCFHost(kCFAllocatorDefault, host,
+        ntohs(address.sin_port), NULL, &onlyWrite);
+    check("cfhost-stream-write-only", onlyWrite &&
+        CFGetTypeID(onlyWrite) == CFWriteStreamGetTypeID());
+    if(onlyWrite) CFRelease(onlyWrite);
+
+#ifndef LC32_CFHOST_NATIVE_CHECK
+    /* Native CFNetwork does not accept a NULL host; the guest clears outputs. */
+    CFReadStreamRef nullHost = (CFReadStreamRef)(uintptr_t)0x1234;
+    CFHostRef volatile noHost = NULL;
+    CFStreamCreatePairWithSocketToCFHost(kCFAllocatorDefault, noHost, 1,
+        &nullHost, NULL);
+    check("cfhost-stream-null-host", nullHost == NULL);
+#endif
+
+    if(host) CFRelease(host);
+    close(server);
+}
+
 int main(void) {
     NSAutoreleasePool *pool = [NSAutoreleasePool new];
     testNumericLoopback();
     testInvalidHostname();
+    testSocketStreamPairToCFHost();
     [pool drain];
     return failures != 0;
 }

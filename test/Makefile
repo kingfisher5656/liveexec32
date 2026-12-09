@@ -466,6 +466,7 @@ $(eval $(call lc32_guest_test,lc32-corevideo-buffers,corevideo_buffers.m,CoreVid
 $(eval $(call lc32_guest_test,lc32-coredata-merge-policy,coredata_merge_policy.m,CoreData Foundation CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-coredata-dynamic-accessors,coredata_dynamic_accessors.m,CoreData Foundation CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-coredata-section-info,coredata_section_info.m,CoreData Foundation CoreFoundation LC32))
+$(eval $(call lc32_guest_test,lc32-coredata-init-entity,coredata_init_entity.m,CoreData Foundation CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-cxx-lifecycle,cxx_lifecycle.mm,Foundation UIKit LC32))
 $(eval $(call lc32_guest_test,lc32-data-bytes,data_bytes.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-fast-enumeration,fast_enumeration.m,Foundation))

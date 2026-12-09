@@ -513,6 +513,33 @@ u32 LC32_CFNetwork_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             if(!WriteGuestBoolean(guestResolved, resolved)) return 0;
             return GuestForBorrowedObject(result);
         }
+        case LC32CFNetworkOpStreamCreatePairWithSocketToCFHost: {
+            if(!RequireSlots(call, 4)) return 0;
+            CFHostRef host = SlotHostObject<CFHostRef>(call, 0);
+            const SInt32 port = static_cast<SInt32>(SlotU32(call, 1));
+            const u32 guestReadStream = SlotU32(call, 2);
+            const u32 guestWriteStream = SlotU32(call, 3);
+            if(!host || (!guestReadStream && !guestWriteStream) ||
+               (guestReadStream && guestWriteStream &&
+                    guestReadStream == guestWriteStream) ||
+               !WriteGuestCreatedObject(guestReadStream, nullptr) ||
+               !WriteGuestCreatedObject(guestWriteStream, nullptr)) {
+                return 0;
+            }
+
+            CFReadStreamRef readStream = nullptr;
+            CFWriteStreamRef writeStream = nullptr;
+            CFStreamCreatePairWithSocketToCFHost(
+                kCFAllocatorDefault, host, port,
+                guestReadStream ? &readStream : nullptr,
+                guestWriteStream ? &writeStream : nullptr);
+
+            if(!WriteGuestCreatedObject(guestReadStream, readStream)) {
+                if(writeStream) CFRelease(writeStream);
+                return 0;
+            }
+            return WriteGuestCreatedObject(guestWriteStream, writeStream);
+        }
         case LC32CFNetworkOpNetServiceGetTypeID:
             return RequireSlots(call, 0)
                 ? static_cast<u32>(CFNetServiceGetTypeID()) : 0;

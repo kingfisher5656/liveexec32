@@ -443,6 +443,24 @@ CFDataRef CFHostGetReachability(CFHostRef host,
         LC32_CFNETWORK_U32((uintptr_t)hasBeenResolved)) : NULL;
 }
 
+/* Socket streams to a CFHost (Battleship Craft). The host writes each created
+ * stream to the guest pointer, or NULL on failure, like
+ * CFStreamCreatePairWithSocketToHost in CoreFoundation's bridge. */
+void CFStreamCreatePairWithSocketToCFHost(CFAllocatorRef allocator,
+                                          CFHostRef host, SInt32 port,
+                                          CFReadStreamRef *readStream,
+                                          CFWriteStreamRef *writeStream) {
+    (void)allocator;
+    if(readStream) *readStream = NULL;
+    if(writeStream) *writeStream = NULL;
+    if(!host || (!readStream && !writeStream)) return;
+
+    LC32_CFNETWORK_CALL(LC32CFNetworkOpStreamCreatePairWithSocketToCFHost,
+        LC32_CFNETWORK_HOST(host), LC32_CFNETWORK_U32(port),
+        LC32_CFNETWORK_U32((uintptr_t)readStream),
+        LC32_CFNETWORK_U32((uintptr_t)writeStream));
+}
+
 CFTypeID CFNetServiceGetTypeID(void) {
     return (CFTypeID)LC32_CFNETWORK_CALL0(
         LC32CFNetworkOpNetServiceGetTypeID);

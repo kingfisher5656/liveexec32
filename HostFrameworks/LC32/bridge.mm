@@ -2483,6 +2483,22 @@ static id LC32AllocateGuestClassMirror(Class cls) {
 static Class LC32HostClassForGuestNamedClass(Class nativeClass,
                                              const char *name,
                                              u32 guestClass);
+static bool LC32ClassInheritsFromManagedObject(Class cls);
+
+/*
+ * +[NSManagedObject allocWithZone:] answers every subclass with one immortal
+ * placeholder per class; -initWithEntity:insertIntoManagedObjectContext: then
+ * returns a new instance of Core Data's generated subclass (GAIProperty ->
+ * GAIProperty_GAIProperty_) and leaves the placeholder alone. Pinning the
+ * placeholder to the guest allocation would leak that guest object forever,
+ * refuse the initializer's real result, and collide with the next +alloc
+ * (Google Analytics 2.x in Battleship Craft). Treat it like a native
+ * class-cluster placeholder: the initializer result is pinned when it is
+ * bound, as LC32_bindGuestSelfIfAbsent: does for every init shim.
+ */
+static bool LC32GuestClassMirrorIsSharedPlaceholder(Class cls) {
+    return LC32ClassInheritsFromManagedObject(cls);
+}
 
 u64 LC32GetHostObject(u32 guest_self, u32 guest_className, bool returnClass) {
     DynarmicHostString host_className(guest_className);
@@ -2508,7 +2524,7 @@ u64 LC32GetHostObject(u32 guest_self, u32 guest_className, bool returnClass) {
     [obj setGuest_self:guest_self];
     LC32OperationTraceLiveObject(
         "guest-created-host-peer", obj, guest_self);
-    if(isGuestClass) {
+    if(isGuestClass && !LC32GuestClassMirrorIsSharedPlaceholder(cls)) {
         // Dynamic guest classes have unique native allocations but no native
         // initializer shim where the final mirror can be pinned.
         LC32PinGuestObjectToHost(obj, guest_self, true);

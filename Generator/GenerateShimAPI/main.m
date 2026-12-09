@@ -1381,6 +1381,19 @@ static BOOL LC32MethodHasIndirectObjectBuffer(NSString *className,
         // skip alloc
         self.skippedFilteredMethods++;
         return;
+    } else if(!method.isInstanceMethod && !strcmp(selectorName, "alloc") &&
+              [self.className isEqualToString:@"NSManagedObject"]) {
+        /*
+         * Core Data answers +alloc on every NSManagedObject subclass with one
+         * shared, immortal placeholder per class; the designated initializer
+         * returns the real object. Forwarding +alloc gave every guest
+         * allocation of a class that same placeholder and its one guest
+         * proxy (Google Analytics 2.x GAIProperty in Battleship Craft).
+         * Allocate on the guest side like other bridged classes; the host
+         * peer is made on first use and the initializer result adopted.
+         */
+        self.skippedFilteredMethods++;
+        return;
     } else if(!method.isInstanceMethod && !strcmp(selectorName, "load")) {
         /*
          * The native dyld invokes +load while loading the host framework.
