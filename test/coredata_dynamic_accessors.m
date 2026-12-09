@@ -27,6 +27,21 @@ static void check(const char *name, BOOL result) {
 @dynamic URL, timestamp, partner;
 @end
 
+/* Accessors no class declares: the entity alone defines them. */
+@interface NSObject (LC32UndeclaredAccessors)
+- (id)event_id;
+- (void)setEvent_id:(id)value;
+- (id)payload;
+- (void)setPayload:(id)value;
+- (NSNumber *)retries;
+- (void)setRetries:(id)value;
+- (void)setUID:(id)value;
+- (id)UID;
+- (id)parent;
+- (void)setParent:(id)value;
+- (id)notModeled;
+@end
+
 static unsigned sqliteRecordDeallocCount;
 
 @interface LC32ManagedSQLiteHit : LC32ManagedRecordBase
@@ -223,6 +238,73 @@ int main(void) {
         [fm removeItemAtPath:storePath error:nil];
         [fm removeItemAtPath:[storePath stringByAppendingString:@"-wal"] error:nil];
         [fm removeItemAtPath:[storePath stringByAppendingString:@"-shm"] error:nil];
+    }
+
+    @autoreleasepool {
+        /* PartyTrack's pattern: a model made in code, no managed object class. */
+        NSEntityDescription *action = [[[NSEntityDescription alloc] init] autorelease];
+        NSEntityDescription *other = [[[NSEntityDescription alloc] init] autorelease];
+        action.name = @"Action";
+        other.name = @"Other";
+        NSAttributeDescription *retries = attribute(@"retries", NSInteger32AttributeType);
+        retries.defaultValue = @7;
+        NSRelationshipDescription *parent = [[[NSRelationshipDescription alloc] init] autorelease];
+        parent.name = @"parent";
+        parent.destinationEntity = action;
+        parent.minCount = 0;
+        parent.maxCount = 1;
+        parent.optional = YES;
+        action.properties = @[
+            attribute(@"event_id", NSStringAttributeType),
+            attribute(@"payload", NSTransformableAttributeType),
+            attribute(@"UID", NSStringAttributeType),
+            attribute(@"uID", NSStringAttributeType), retries, parent];
+        other.properties = @[attribute(@"title", NSStringAttributeType)];
+        NSManagedObjectModel *model = [[[NSManagedObjectModel alloc] init] autorelease];
+        model.entities = @[action, other];
+        NSPersistentStoreCoordinator *coordinator = [[[NSPersistentStoreCoordinator alloc]
+            initWithManagedObjectModel:model] autorelease];
+        NSError *error = nil;
+        check("plain-store", [coordinator addPersistentStoreWithType:NSInMemoryStoreType
+            configuration:nil URL:nil options:nil error:&error] != nil && !error);
+        NSManagedObjectContext *context = [[[NSManagedObjectContext alloc]
+            initWithConcurrencyType:NSMainQueueConcurrencyType] autorelease];
+        context.persistentStoreCoordinator = coordinator;
+        NSManagedObject *item = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Action" inManagedObjectContext:context];
+        NSManagedObject *unrelated = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Other" inManagedObjectContext:context];
+        check("plain-responds", [item respondsToSelector:@selector(setEvent_id:)] &&
+            [item respondsToSelector:@selector(event_id)]);
+        check("plain-entity-scoped", ![unrelated respondsToSelector:@selector(setEvent_id:)] &&
+            ![item respondsToSelector:@selector(notModeled)]);
+        check("plain-nil-getter", [item event_id] == nil);
+        check("plain-default", [[item retries] intValue] == 7);
+        [item setEvent_id:@"event-one"];
+        [item setRetries:[NSNumber numberWithInt:3]];
+        [item setPayload:@{@"k": @"v"}];
+        [item setUID:@"uid-one"];
+        check("plain-string", [[item event_id] isEqual:@"event-one"] &&
+            [[item valueForKey:@"event_id"] isEqual:@"event-one"]);
+        check("plain-number", [[item retries] intValue] == 3);
+        check("plain-transformable", [[[item payload] objectForKey:@"k"] isEqual:@"v"]);
+        check("plain-uppercase-key", [[item UID] isEqual:@"uid-one"] &&
+            [item valueForKey:@"uID"] == nil);
+        check("plain-perform", [[item performSelector:@selector(event_id)]
+            isEqual:@"event-one"]);
+        NSManagedObject *child = [NSEntityDescription
+            insertNewObjectForEntityForName:@"Action" inManagedObjectContext:context];
+        [child setParent:item];
+        check("plain-relationship", [child parent] == item);
+        check("plain-save", [context save:&error] && !error);
+        NSManagedObjectID *objectID = [[item objectID] retain];
+        [context reset];
+        item = [context objectWithID:objectID];
+        check("plain-fault", item.isFault && [[item event_id] isEqual:@"event-one"] &&
+            [[item retries] intValue] == 3);
+        [item setEvent_id:nil];
+        check("plain-nil-setter", [item event_id] == nil && item.isUpdated);
+        [objectID release];
     }
     printf("coredata-dynamic: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
