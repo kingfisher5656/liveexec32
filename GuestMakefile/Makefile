@@ -177,6 +177,11 @@ OpenGLES_LDFLAGS = \
   -compatibility_version 1.0.0 \
   -current_version 1.0.0
 
+# Apps were linked against IOKit 275 and later.
+IOKit_LDFLAGS = \
+  -compatibility_version 1.0.0 \
+  -current_version 275.0.0
+
 QuartzCore_FRAMEWORKS = LC32 CoreGraphics
 QuartzCore_LDFLAGS = \
   -compatibility_version 1.6.0 \

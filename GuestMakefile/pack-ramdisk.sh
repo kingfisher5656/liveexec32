@@ -275,6 +275,24 @@ else
     ln -s "$avfaudio_target" "$avfaudio_link"
 fi
 
+# Apps load IOKit through its versioned install name,
+# IOKit.framework/Versions/A/IOKit.
+iokit_version_dir="$RAMDISK_ROOT/System/Library/Frameworks/IOKit.framework/Versions/A"
+iokit_link="$iokit_version_dir/IOKit"
+iokit_target=../../IOKit
+install -d -m 0755 "$iokit_version_dir"
+if [ -L "$iokit_link" ]; then
+    if [ "$(readlink "$iokit_link")" != "$iokit_target" ]; then
+        echo "Unexpected IOKit compatibility symlink: $iokit_link" >&2
+        exit 1
+    fi
+elif [ -e "$iokit_link" ]; then
+    echo "Refusing to replace non-symlink path: $iokit_link" >&2
+    exit 1
+else
+    ln -s "$iokit_target" "$iokit_link"
+fi
+
 libiconv_source="$BUILD_ROOT/libiconv.2.dylib"
 libiconv_destination="$RAMDISK_ROOT/usr/lib/libiconv.2.dylib"
 charset_alias_source="$BUILD_ROOT/charset.alias"
