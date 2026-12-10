@@ -76,6 +76,14 @@ inline const LC32GameProfile *LC32CurrentGameProfile() {
          * controller that accepts only landscape right, drawn unturned at
          * 480x320; the portrait canvas showed it upright and cut off. */
         { "com.trinitigame.ancientwar", nullptr, 0, 0, false, true },
+        /* 1942: First Strike (Capcom, SDK 4.1): tap-to-skip in VideoControlsView
+         * calls -[EAGLViewController stopMovie] -> -[MPMoviePlayerController stop]
+         * on iOS 4+ (multiTaskingSupported) and waits for DidFinish to fade out
+         * and remove the embedded movie/controls views and clear m_moviePlaying.
+         * Without DidFinish from -stop, VideoControlsView stays over EAGLView
+         * swallowing all menu touches and the stale AVPlayerViewController turns
+         * black when system volume changes. */
+        { "com.capcommobile.1942", nullptr, 0, 0, false, false, true },
     };
     static const LC32GameProfile none = {};
     static std::atomic<const LC32GameProfile *> cached{nullptr};
