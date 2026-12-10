@@ -1108,6 +1108,15 @@ void CGContextDrawLayerAtPoint(CGContextRef context, CGPoint point,
         LC32_CG_F32(point.x), LC32_CG_F32(point.y), LC32_CG_HOST(layer));
 }
 
+void CGContextDrawLayerInRect(CGContextRef context, CGRect rect,
+        CGLayerRef layer) {
+    if(context && layer) LC32_CG_CALL(
+        LC32CoreGraphicsOpContextDrawLayerInRect, LC32_CG_HOST(context),
+        LC32_CG_F32(rect.origin.x), LC32_CG_F32(rect.origin.y),
+        LC32_CG_F32(rect.size.width), LC32_CG_F32(rect.size.height),
+        LC32_CG_HOST(layer));
+}
+
 void CGContextClosePath(CGContextRef context) {
     if(context) LC32_CG_CALL(LC32CoreGraphicsOpContextClosePath,
         LC32_CG_HOST(context));

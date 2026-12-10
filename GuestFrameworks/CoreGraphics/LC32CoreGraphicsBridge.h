@@ -232,6 +232,7 @@ typedef enum : uint32_t {
     LC32CoreGraphicsOpContextSetLineDash = 214,
     LC32CoreGraphicsOpPathAddArc = 215,
     LC32CoreGraphicsOpPathCreateWithRect = 216,
+    LC32CoreGraphicsOpContextDrawLayerInRect = 217,
 } LC32CoreGraphicsOpcode;
 
 #endif

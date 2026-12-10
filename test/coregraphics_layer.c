@@ -32,6 +32,19 @@ int main(void) {
         else unexpected += p[3] != 0;
     }
     failures += check("layer-draw-at-point-syncs-bitmap", red == 16 && unexpected == 0);
+    CGContextClearRect(bitmap, CGRectMake(0, 0, 8, 8));
+    pixels[3] = 255;
+    CGContextDrawLayerInRect(bitmap, CGRectMake(1, 1, 6, 6), retained);
+    int scaledRed = 0, scaledUnexpected = 0;
+    for(int y = 0; y < 8; ++y) for(int x = 0; x < 8; ++x) {
+        uint8_t *p = pixels + (y * 8 + x) * 4;
+        if(x >= 1 && x < 7 && y >= 1 && y < 7)
+            scaledRed += p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255;
+        else if(x == 0 && y == 0)
+            scaledUnexpected += !(p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 255);
+        else scaledUnexpected += p[3] != 0;
+    }
+    failures += check("layer-draw-in-rect-syncs-bitmap", scaledRed == 36 && scaledUnexpected == 0);
     CGLayerRelease(retained);
     CGContextClearRect(bitmap, CGRectMake(0, 0, 8, 8));
     CGContextSetShouldAntialias(bitmap, false);

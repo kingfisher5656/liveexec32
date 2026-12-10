@@ -432,6 +432,8 @@ bool OpcodeWritesBitmap(LC32CoreGraphicsOpcode opcode) {
         case LC32CoreGraphicsOpBitmapContextCreateImage:
         case LC32CoreGraphicsOpBitmapContextGetData:
         case LC32CoreGraphicsOpContextClearRect:
+        case LC32CoreGraphicsOpContextDrawLayerAtPoint:
+        case LC32CoreGraphicsOpContextDrawLayerInRect:
         case LC32CoreGraphicsOpContextDrawLinearGradient:
         case LC32CoreGraphicsOpContextDrawPath:
         case LC32CoreGraphicsOpContextDrawRadialGradient:
@@ -1233,6 +1235,15 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!context || !layer) return 0;
             CGContextDrawLayerAtPoint(context,
                 CGPointMake(SlotCGFloat(call, 1), SlotCGFloat(call, 2)), layer);
+            SyncBitmapBacking(context, FindBitmapBacking(context));
+            return 1;
+        }
+        case LC32CoreGraphicsOpContextDrawLayerInRect: {
+            if(!RequireCoreGraphicsSlots(call, 6)) return 0;
+            CGContextRef context = SlotHostObject<CGContextRef>(call, 0);
+            CGLayerRef layer = SlotHostObject<CGLayerRef>(call, 5);
+            if(!context || !layer) return 0;
+            CGContextDrawLayerInRect(context, SlotRect(call, 1), layer);
             SyncBitmapBacking(context, FindBitmapBacking(context));
             return 1;
         }
