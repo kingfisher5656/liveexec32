@@ -2528,7 +2528,7 @@ LC32FullScreenRootlessShape LC32ClassifyFullScreenRootlessWindow(
  * portrait canvas, which shares the turn itself). */
 void LC32RotateFullScreenRootlessController(
         UIWindow *window, UIInterfaceOrientation orientation,
-        bool fullScreen = true);
+        bool fullScreen = true, bool allowDuringLaunch = false);
 
 
 // TEMP device diagnostics for the Air Mail/Starfront landscape report.
@@ -4215,10 +4215,13 @@ void LC32RepairMissedLandscapeTurnLater(UIWindow *window, UIView *view,
 
 void LC32RotateFullScreenRootlessController(
         UIWindow *window, UIInterfaceOrientation orientation,
-        bool fullScreen) {
+        bool fullScreen, bool allowDuringLaunch) {
     /* iPhone OS delivered the launch rotation after startup; Unity resizes
      * its surface on didRotate only once rendering has begun. */
-    if(!LC32CanQueryGuestOrientation()) return;
+    if(!allowDuringLaunch && !LC32CanQueryGuestOrientation()) return;
+    if(allowDuringLaunch && (!pthread_main_np() ||
+            LC32SuppressGuestOrientationQuery ||
+            !Dynarmic_guest_thread_is_registered())) return;
     UIView *view = LC32NativeViewSubviews(window).firstObject;
     UIResponder *next = view.nextResponder;
     if(!view || ![next isKindOfClass:UIViewController.class] ||
@@ -4242,9 +4245,11 @@ void LC32RotateFullScreenRootlessController(
             !LC32TransformNearlyEquals(current, CGAffineTransformInvert(target)))
         return;
     SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
-    if([controller respondsToSelector:should] &&
-            !((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
+    if([controller respondsToSelector:should]) {
+        LC32GuestOrientationQueryScope queryScope;
+        if(!((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
                 controller, should, orientation)) return;
+    }
     NSNumber *previous = objc_getAssociatedObject(
         controller, LC32FullScreenRootlessControllerOrientationKey);
     const UIInterfaceOrientation from = previous
@@ -4253,16 +4258,30 @@ void LC32RotateFullScreenRootlessController(
     objc_setAssociatedObject(controller,
         LC32FullScreenRootlessControllerOrientationKey, @(orientation),
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [controller willRotateToInterfaceOrientation:orientation duration:0];
-    const CGRect windowBounds = LC32NativeViewBounds(window);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    LC32NativeSetViewTransform(view, target);
-    LC32NativeSetViewBounds(view, CGRectMake(0, 0,
-        windowBounds.size.height, windowBounds.size.width));
-    LC32NativeSetViewCenter(view, CGPointMake(
-        CGRectGetMidX(windowBounds), CGRectGetMidY(windowBounds)));
-    [CATransaction commit];
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        @try {
+            [controller willRotateToInterfaceOrientation:orientation duration:0];
+            if(LC32NativeViewSuperview(view) == window &&
+                    view.nextResponder == controller) {
+                const CGRect windowBounds = LC32NativeViewBounds(window);
+                LC32NativeSetViewTransform(view, target);
+                LC32NativeSetViewBounds(view, CGRectMake(0, 0,
+                    windowBounds.size.height, windowBounds.size.width));
+                LC32NativeSetViewCenter(view, CGPointMake(
+                    CGRectGetMidX(windowBounds), CGRectGetMidY(windowBounds)));
+            }
+        } @finally {
+            [CATransaction commit];
+        }
+    }];
+    if(allowDuringLaunch && Dynarmic_guest_thread_is_registered() &&
+            LC32NativeViewSuperview(view) == window &&
+            view.nextResponder == controller) {
+        LC32NativeSetViewNeedsLayout(view);
+        LC32NativeLayoutViewIfNeeded(view);
+    }
     [controller didRotateFromInterfaceOrientation:from];
 }
 
@@ -4731,19 +4750,24 @@ void LC32FitPortraitPhoneCanvasWindow(UIWindow *window) {
         LC32FitPortraitPhoneCanvasRootView(window, canvas);
         return;
     }
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if(!CGSizeEqualToSize(bounds.size, canvas)) {
-        LC32NativeSetViewBounds(window,
-            CGRectMake(bounds.origin.x, bounds.origin.y,
-                       canvas.width, canvas.height));
-    }
-    LC32NativeSetViewTransform(window, target);
-    LC32NativeSetViewCenter(window, center);
-    // After the window: shrinking a window UIKit had stretched (320x696)
-    // also shrinks an autoresizing root by the same amount.
-    LC32FitPortraitPhoneCanvasRootView(window, canvas);
-    [CATransaction commit];
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        @try {
+            if(!CGSizeEqualToSize(bounds.size, canvas)) {
+                LC32NativeSetViewBounds(window,
+                    CGRectMake(bounds.origin.x, bounds.origin.y,
+                               canvas.width, canvas.height));
+            }
+            LC32NativeSetViewTransform(window, target);
+            LC32NativeSetViewCenter(window, center);
+            // After the window: shrinking a window UIKit had stretched (320x696)
+            // also shrinks an autoresizing root by the same amount.
+            LC32FitPortraitPhoneCanvasRootView(window, canvas);
+        } @finally {
+            [CATransaction commit];
+        }
+    }];
 }
 
 /* UIKit's legacy backing setup (_updateTransformLayer ->
@@ -4767,6 +4791,7 @@ extern "C" bool LC32UIKitPortraitCanvasTurnsController(
     SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
     if(![controller respondsToSelector:should]) return false;
     auto accepts = [&](UIInterfaceOrientation orientation) {
+        LC32GuestOrientationQueryScope queryScope;
         return ((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
             controller, should, orientation) != NO;
     };
@@ -4825,15 +4850,20 @@ static void LC32NotePortraitCanvasGuestSide(UIView *view, bool singleSide) {
     LC32UpdatePortraitCanvasHalfTurn();
 }
 
-void LC32RotatePortraitPhoneCanvasController(UIWindow *window) {
-    if(!LC32GuestUsesFixedPortraitPhoneCanvas() ||
-            !LC32CanQueryGuestOrientation()) return;
+void LC32RotatePortraitPhoneCanvasController(
+        UIWindow *window, bool allowDuringLaunch = false) {
+    if(!LC32GuestUsesFixedPortraitPhoneCanvas()) return;
+    if(!allowDuringLaunch && !LC32CanQueryGuestOrientation()) return;
+    if(allowDuringLaunch && (!pthread_main_np() ||
+            LC32SuppressGuestOrientationQuery ||
+            !Dynarmic_guest_thread_is_registered())) return;
     UIView *view = LC32NativeViewSubviews(window).firstObject;
     UIResponder *next = view.nextResponder;
     if(![next isKindOfClass:UIViewController.class] ||
             !LC32ObjectUsesGuestClass(next)) return;
     SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
     auto accepts = [&](UIInterfaceOrientation orientation) {
+        LC32GuestOrientationQueryScope queryScope;
         return ((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
             next, should, orientation) != NO;
     };
@@ -4843,8 +4873,15 @@ void LC32RotatePortraitPhoneCanvasController(UIWindow *window) {
         LC32NotePortraitCanvasGuestSide(view, false);
         return;
     }
-    const bool right = accepts(UIInterfaceOrientationLandscapeRight);
-    const bool left = accepts(UIInterfaceOrientationLandscapeLeft);
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    const bool right = (!policy.constrainsControllerOrientations ||
+            (policy.declaredOrientations &
+                UIInterfaceOrientationMaskLandscapeRight)) &&
+        accepts(UIInterfaceOrientationLandscapeRight);
+    const bool left = (!policy.constrainsControllerOrientations ||
+            (policy.declaredOrientations &
+                UIInterfaceOrientationMaskLandscapeLeft)) &&
+        accepts(UIInterfaceOrientationLandscapeLeft);
     if(!right && !left) {
         LC32NotePortraitCanvasGuestSide(view, false);
         return;
@@ -4861,8 +4898,53 @@ void LC32RotatePortraitPhoneCanvasController(UIWindow *window) {
     }
     // The last question iPhone OS asked was about the side it turned to.
     (void)accepts(side);
-    LC32RotateFullScreenRootlessController(window, side, false);
+    if(LC32NativeViewSubviews(window).firstObject != view ||
+            view.nextResponder != next) return;
+    LC32RotateFullScreenRootlessController(window, side, false,
+        allowDuringLaunch);
     LC32NotePortraitCanvasGuestSide(view, !(right && left));
+}
+
+bool LC32PhoneCanvasHasLockedPortraitGLRoot(
+    UIView *contentView, bool allowProbe);
+
+/* Pre-iOS-6 UIKit synchronously rotated a rootless window's first-subview
+ * controller during makeKeyAndVisible and laid its view out. Cocos2d games
+ * without a plist orientation (RoomBreak 4) cache CCDirector.winSize right
+ * after makeKeyAndVisible; waiting for the post-launch gate leaves winSize
+ * portrait (320x480) after EAGLView later turns to 480x320, offsetting every
+ * sprite. Match LC32LegacyGLRootTurnsLandscape: only for a pre-iOS-6 rootless
+ * GL-view controller on the fixed portrait canvas, outside nib load. */
+static void LC32RotatePortraitPhoneCanvasGLRootAtLaunch(UIWindow *window) {
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    static bool rotating = false;
+    if(rotating || !window || !window.guest_selfOrNull ||
+            !LC32GuestUsesFixedPortraitPhoneCanvas() ||
+            !(LC32AsksLandscapeGLRoot() || LC32GameProfileLandscapeGLRoot()) ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            LC32NativeWindowRootViewController(window)) return;
+    const CGRect windowBounds = LC32NativeViewBounds(window);
+    if(!(windowBounds.size.width > 0) ||
+            !(windowBounds.size.width < windowBounds.size.height)) return;
+    UIView *view = LC32NativeViewSubviews(window).firstObject;
+    if(!view || ![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass] ||
+            !LC32TransformNearlyEquals(
+                LC32NativeViewTransform(view), CGAffineTransformIdentity) ||
+            LC32PhoneCanvasHasLockedPortraitGLRoot(view, false))
+        return;
+    UIResponder *next = view.nextResponder;
+    if(![next isKindOfClass:UIViewController.class] ||
+            !LC32ObjectUsesGuestClass(next) ||
+            !LC32GuestClassHierarchyDefinesSelector(
+                object_getClass(next),
+                @selector(shouldAutorotateToInterfaceOrientation:)))
+        return;
+    rotating = true;
+    @try {
+        LC32RotatePortraitPhoneCanvasController(window, true);
+    } @finally {
+        rotating = false;
+    }
 }
 
 /* The gate is open: ask portrait-canvas roots on a fixed landscape canvas
@@ -9190,6 +9272,9 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
         if(LC32GuestUsesFixedPortraitPhoneCanvas()) {
             LC32FitPortraitPhoneCanvasWindow(self);
             LC32WatchPortraitPhoneCanvasWindow(self);
+            if(!LC32MainInterfaceLoadDepth) {
+                LC32RotatePortraitPhoneCanvasGLRootAtLaunch(self);
+            }
             /* The renderer and root view may be added or resized after
              * this call; UIKit can also re-size a rooted window once. */
             for(double delay : {0.0, 0.5, 2.0}) {

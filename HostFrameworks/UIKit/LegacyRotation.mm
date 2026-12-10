@@ -398,6 +398,17 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
     // fixed portrait canvas window on portrait returns after landscape).
     if(!initialOnly && !initializing && !legacyPolicy &&
             WindowOrientation(window) == orientation) return;
+    // A fixed portrait phone canvas turns a rootless landscape-only controller
+    // itself (UIKit.mm). Once the window is already synced with its portrait
+    // scene, skip the backing refreshes below so every sensor change does not
+    // stretch and re-fit the canvas window for a turn UpdateWindow will skip.
+    if(!initialOnly && !initializing && legacyPolicy && !NativeRoot(window) &&
+            WindowOrientation(window) == UIInterfaceOrientationPortrait &&
+            window.windowScene.interfaceOrientation ==
+                UIInterfaceOrientationPortrait &&
+            LC32NativeLegacyRotationCanCallGuest() &&
+            LC32UIKitPortraitCanvasTurnsController(window, controller))
+        return;
     // Synchronize the portrait window extent before a guest rotation callback
     // sizes its renderer from UIScreen. Resizing afterwards applies the same
     // scene-size delta a second time through the view's autoresizing mask.
