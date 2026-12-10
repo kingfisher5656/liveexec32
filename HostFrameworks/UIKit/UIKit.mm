@@ -991,12 +991,14 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
         /* Zuma's Revenge HD lays out its 1024x768 iPad screen only. Modern
          * Combat 4 draws landscape into a rootless portrait window sized
          * from the screen, which only the classic screen turns. RAGE HD
-         * hard-codes a 1024-point-wide iPad movie view. */
+         * hard-codes a 1024-point-wide iPad movie view. RoomBreak 4 enters
+         * iPad mode only when CCDirector.winSize is 1024x768 at launch. */
         const bool knownClassic =
             [identifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [identifier isEqualToString:@"com.gameloft.9mm"] ||
             [identifier isEqualToString:@"com.gameloft.ModernCombat4"] ||
             [identifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
+            [identifier isEqualToString:@"kr.gameday.RoomBreaknewGlobal"] ||
             ([identifier isEqualToString:@"com.epicgames.ZenGarden"] &&
              !LC32UIKitIPadScreenIsClassicHeight());
         bool classicAllowed;
@@ -2818,6 +2820,10 @@ static bool LC32SizeMatchesWindow(CGSize size, CGSize window);
 /* The canvas size this fit gave a root view, so leaving the fit can return
  * that view to the window's size unless something else resized it since. */
 const void *LC32ClassicIPadRootCanvasKey = &LC32ClassicIPadRootCanvasKey;
+/* The window-derived size LC32RestoreClassicIPadRootView gave a client view
+ * during a transient non-classic resize (e.g. iPadOS app-switch snapshot), so
+ * a view without autoresizing is recognised again when the classic fit resumes. */
+const void *LC32ClassicIPadRestoredSizeKey = &LC32ClassicIPadRestoredSizeKey;
 /* `resized`: a held window client view (LC32IsClassicIPadWindowClientView)
  * whose own autoresizing already applied the window's size change to its
  * canvas size; it goes back to the window's size all the same. */
@@ -2840,6 +2846,8 @@ static void LC32RestoreClassicIPadRootView(UIView *view, CGSize windowSize,
     LC32NativeSetViewBounds(view, CGRectMake(0, 0, size.width, size.height));
     LC32NativeSetViewCenter(view,
         CGPointMake(windowSize.width / 2, windowSize.height / 2));
+    objc_setAssociatedObject(view, LC32ClassicIPadRestoredSizeKey,
+        [NSValue valueWithCGSize:size], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     fprintf(stderr, "LC32: classic iPad root view %s back to %.0fx%.0f\n",
         object_getClassName(view), size.width, size.height);
 }
@@ -2871,22 +2879,24 @@ static bool LC32IsClassicIPadWindowClientView(UIView *view, CGSize windowSize) {
     }
     const CGSize bounds = LC32NativeViewBounds(view).size;
     constexpr CGFloat epsilon = 0.5;
-    /* Held already: only while it keeps the canvas size (either way round);
-     * a size the app gave it since is the app's. */
+    /* Held already (or still at the size LC32RestoreClassicIPadRootView gave
+     * it on a transient non-classic window resize): only while it keeps that
+     * size (either way round); a size the app gave it since is the app's. */
+    auto matchesSize = [&](CGSize target) {
+        return (fabs(bounds.width - target.width) < epsilon &&
+                fabs(bounds.height - target.height) < epsilon) ||
+               (fabs(bounds.width - target.height) < epsilon &&
+                fabs(bounds.height - target.width) < epsilon);
+    };
     if(NSValue *held = objc_getAssociatedObject(view,
             LC32ClassicIPadRootCanvasKey)) {
-        const CGSize canvas = held.CGSizeValue;
-        if((fabs(bounds.width - canvas.width) < epsilon &&
-                fabs(bounds.height - canvas.height) < epsilon) ||
-           (fabs(bounds.width - canvas.height) < epsilon &&
-                fabs(bounds.height - canvas.width) < epsilon)) {
-            return true;
-        }
+        if(matchesSize(held.CGSizeValue)) return true;
     }
-    return (fabs(bounds.width - windowSize.width) < epsilon &&
-            fabs(bounds.height - windowSize.height) < epsilon) ||
-           (fabs(bounds.width - windowSize.height) < epsilon &&
-            fabs(bounds.height - windowSize.width) < epsilon);
+    if(NSValue *restored = objc_getAssociatedObject(view,
+            LC32ClassicIPadRestoredSizeKey)) {
+        if(matchesSize(restored.CGSizeValue)) return true;
+    }
+    return matchesSize(windowSize);
 }
 
 /* A landscape-only LC32GameProfileLandscapeGLRoot game (RAGE HD). */
@@ -3093,6 +3103,8 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
             objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey,
                 [NSValue valueWithCGSize:canvas],
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(view, LC32ClassicIPadRestoredSizeKey, nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         };
         if(rootView) holdCanvas(rootView, rootQuarter);
         /* A controller presented full screen: UIKit sizes its view to the
@@ -3158,6 +3170,9 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
                     /* The app resized a held view: it is the app's again. */
                     objc_setAssociatedObject(child,
                         LC32ClassicIPadRootCanvasKey, nil,
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(child,
+                        LC32ClassicIPadRestoredSizeKey, nil,
                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     continue;
                 }
@@ -4942,6 +4957,146 @@ static void LC32RotatePortraitPhoneCanvasGLRootAtLaunch(UIWindow *window) {
     rotating = true;
     @try {
         LC32RotatePortraitPhoneCanvasController(window, true);
+    } @finally {
+        rotating = false;
+    }
+}
+
+extern "C" bool LC32NativeLegacyRotationUsesLegacyPolicy(Class cls);
+
+/* Same synchronous launch-time rotation on the classic 768x1024 iPad screen:
+ * pre-iOS-6 cocos2d games without a plist orientation (RoomBreak 4) cache
+ * CCDirector.winSize and detect iPad layout (winSize == 1024x768) right
+ * after makeKeyAndVisible. Hold the turned view in the classic 1024x768
+ * coordinate space (center 384,512) rather than the scene-sized window. */
+static void LC32RotateClassicIPadGLRootAtLaunch(UIWindow *window) {
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    static bool rotating = false;
+    if(rotating || !window || !window.guest_selfOrNull ||
+            !LC32GuestUsesClassicIPadScreen() ||
+            !(LC32AsksLandscapeGLRoot() || LC32GameProfileLandscapeGLRoot()) ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            LC32NativeWindowRootViewController(window) ||
+            !pthread_main_np() || LC32SuppressGuestOrientationQuery ||
+            !Dynarmic_guest_thread_is_registered()) return;
+    LC32FitClassicIPadSceneWindow(window);
+    const CGRect windowBounds = LC32NativeViewBounds(window);
+    if(!(windowBounds.size.width > 0) ||
+            !(windowBounds.size.width < windowBounds.size.height)) return;
+    constexpr CGFloat epsilon = 0.5;
+    const bool canvasSized = fabs(windowBounds.size.width - 768) < epsilon &&
+        fabs(windowBounds.size.height - 1024) < epsilon;
+    if(!canvasSized && !objc_getAssociatedObject(
+            window, LC32ClassicIPadContentScaleKey)) return;
+    UIView *view = LC32NativeViewSubviews(window).firstObject;
+    if(!view || ![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass] ||
+            !LC32TransformNearlyEquals(
+                LC32NativeViewTransform(view), CGAffineTransformIdentity) ||
+            LC32PhoneCanvasHasLockedPortraitGLRoot(view, false))
+        return;
+    UIResponder *next = view.nextResponder;
+    Class controllerClass = next ? object_getClass(next) : Nil;
+    if(![next isKindOfClass:UIViewController.class] ||
+            !LC32ObjectUsesGuestClass(next) ||
+            !LC32NativeLegacyRotationUsesLegacyPolicy(controllerClass))
+        return;
+    SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
+    auto accepts = [&](UIInterfaceOrientation orientation) {
+        LC32GuestOrientationQueryScope queryScope;
+        return ((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
+            next, should, orientation) != NO;
+    };
+    rotating = true;
+    @try {
+        if(accepts(UIInterfaceOrientationPortrait) ||
+                accepts(UIInterfaceOrientationPortraitUpsideDown)) return;
+        const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+        bool constrains = policy.constrainsControllerOrientations;
+        UIInterfaceOrientationMask declared = policy.declaredOrientations;
+        if(const char *guestExecutable = getenv("LC32_GUEST_EXECUTABLE");
+                guestExecutable && guestExecutable[0]) {
+            NSString *path = [NSString stringWithUTF8String:guestExecutable];
+            NSDictionary *info = [NSBundle bundleWithPath:
+                path.stringByDeletingLastPathComponent].infoDictionary;
+            id ipadNames = info[@"UISupportedInterfaceOrientations~ipad"];
+            if([ipadNames isKindOfClass:NSArray.class] &&
+                    [(NSArray *)ipadNames count] != 0) {
+                UIInterfaceOrientationMask ipadMask = 0;
+                for(id value in (NSArray *)ipadNames) {
+                    if(![value isKindOfClass:NSString.class]) continue;
+                    ipadMask |= LC32MaskForInterfaceOrientation(
+                        LC32InterfaceOrientationFromName(value));
+                }
+                if(ipadMask) {
+                    constrains = true;
+                    declared = ipadMask;
+                }
+            }
+        }
+        const bool right = (!constrains ||
+                (declared & UIInterfaceOrientationMaskLandscapeRight)) &&
+            accepts(UIInterfaceOrientationLandscapeRight);
+        const bool left = (!constrains ||
+                (declared & UIInterfaceOrientationMaskLandscapeLeft)) &&
+            accepts(UIInterfaceOrientationLandscapeLeft);
+        if(!right && !left) return;
+        UIWindowScene *scene = window.windowScene;
+        const UIInterfaceOrientation sceneSide = scene
+            ? scene.interfaceOrientation : UIInterfaceOrientationUnknown;
+        UIInterfaceOrientation side = UIInterfaceOrientationUnknown;
+        if(sceneSide == UIInterfaceOrientationLandscapeRight && right) {
+            side = UIInterfaceOrientationLandscapeRight;
+        } else if(sceneSide == UIInterfaceOrientationLandscapeLeft && left) {
+            side = UIInterfaceOrientationLandscapeLeft;
+        } else if(policy.preferredOrientation ==
+                UIInterfaceOrientationLandscapeLeft && left) {
+            side = UIInterfaceOrientationLandscapeLeft;
+        } else if(policy.preferredOrientation ==
+                UIInterfaceOrientationLandscapeRight && right) {
+            side = UIInterfaceOrientationLandscapeRight;
+        } else {
+            side = right ? UIInterfaceOrientationLandscapeRight
+                         : UIInterfaceOrientationLandscapeLeft;
+        }
+        // The last question iPhone OS asked was about the side it turned to.
+        (void)accepts(side);
+        if(LC32NativeViewSubviews(window).firstObject != view ||
+                view.nextResponder != next) return;
+        UIViewController *controller = (UIViewController *)next;
+        const CGAffineTransform target = CGAffineTransformMakeRotation(
+            side == UIInterfaceOrientationLandscapeLeft ? -M_PI_2 : M_PI_2);
+        objc_setAssociatedObject(controller,
+            LC32FullScreenRootlessControllerOrientationKey, @(side),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [UIView performWithoutAnimation:^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            @try {
+                [controller willRotateToInterfaceOrientation:side duration:0];
+                if(LC32NativeViewSuperview(view) == window &&
+                        view.nextResponder == controller) {
+                    LC32NativeSetViewTransform(view, target);
+                    LC32NativeSetViewBounds(view, CGRectMake(0, 0, 1024, 768));
+                    LC32NativeSetViewCenter(view, CGPointMake(384, 512));
+                    objc_setAssociatedObject(view, LC32ClassicIPadRootCanvasKey,
+                        [NSValue valueWithCGSize:CGSizeMake(1024, 768)],
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(view,
+                        LC32ClassicIPadRestoredSizeKey, nil,
+                        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            } @finally {
+                [CATransaction commit];
+            }
+        }];
+        if(Dynarmic_guest_thread_is_registered() &&
+                LC32NativeViewSuperview(view) == window &&
+                view.nextResponder == controller) {
+            LC32NativeSetViewNeedsLayout(view);
+            LC32NativeLayoutViewIfNeeded(view);
+        }
+        [controller didRotateFromInterfaceOrientation:
+            UIInterfaceOrientationPortrait];
     } @finally {
         rotating = false;
     }
@@ -9296,6 +9451,9 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
                     });
             }
             return;
+        }
+        if(!LC32MainInterfaceLoadDepth && LC32GuestUsesClassicIPadScreen()) {
+            LC32RotateClassicIPadGLRootAtLaunch(self);
         }
         LC32WatchFullScreenRootlessWindow(self);
         // The renderer's view may be added right after this call.

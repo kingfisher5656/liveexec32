@@ -251,6 +251,8 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
             [self.bundleIdentifier
                 isEqualToString:@"com.gameloft.ModernCombat4"] ||
             [self.bundleIdentifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
+            [self.bundleIdentifier
+                isEqualToString:@"kr.gameday.RoomBreaknewGlobal"] ||
             ([self.bundleIdentifier isEqualToString:@"com.epicgames.ZenGarden"]
                 && !tallIPad);
         return classic
