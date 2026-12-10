@@ -573,6 +573,14 @@ public:
         return GuestCodeSpanMatches(0x112a5d88, shipped,
             sizeof(shipped) / sizeof(shipped[0]));
     }
+    /* Snoopy's Street Fair 1.28.2 BeelineAnalyticsString UTF-8 conversion, shipped. */
+    static bool SnoopysFairBeelineToCStringCodeIntact() {
+        static const u32 shipped[] = {
+            0xf646ee98, 0xf2c071f2, 0xe9d40115, 0x44792300, 0x1400f240,
+            0x4400f6c9, 0x68096812, 0x0283eb02, 0x940000b3, 0xee84f01c};
+        return GuestCodeSpanMatches(0x116edbd0, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -945,6 +953,53 @@ public:
             {0x112a5da0, 0x28007960, 0x6fe0d1f6, 0x67e03801, 0x6fe0e7f2,
              "Monster Hunter Freedom Unite yields while it waits for drawing",
              MonsterHunterDrawSyncCodeIntact},
+            /*
+             * Snoopy's Street Fair 1.28.2 (Thumb, PIE at 0x11004000):
+             * BeelineAnalyticsHoover fetches its manifest from
+             * http://ba.capcomcanada.com/ba/hoover_manifest.php. The retired
+             * domain now returns HTTP 200 HTML, so parseManifest (0x6f413c)
+             * fails JSON parsing and leaves manifestHash default-constructed
+             * ({buf = NULL, offset = 0, length = 0}), then 0x6f408c still
+             * saves hoover5data (0x6f4510 -> 0x6f5cec -> 0x6f65cc -> 0x6edaa0).
+             * In 0x6edaa0's UTF-8 branch (0x6edbd2..0x6edbf4), it unconditionally
+             * dereferences this->buf ("ldrd r2, r3, [r4]; ldr r2, [r2]") even
+             * when buf is NULL and length is 0 -> SIGSEGV at 0x0. Replace the
+             * 4-byte "ldrd r2, r3, [r4]" with 2-byte "ldmia r4!, {r2, r3}"
+             * (r4 is immediately overwritten with NSUTF32LittleEndianStringEncoding,
+             * shifting "add r1, pc" by -2 and adjusting movw #0x6ff2 -> #0x6ff4)
+             * to make room for "cbz r2, 0x6edbf2" skipping the NULL deref so
+             * initWithBytes:NULL length:0 returns @"" cleanly:
+             *   6edbd2 movw  r1, #0x6ff4
+             *   6edbd6 movt  r1, #0x15
+             *   6edbda ldmia r4!, {r2, r3}
+             *   6edbdc add   r1, pc
+             *   6edbde ldr   r1, [r1]
+             *   6edbe0 movw  r4, #0x100
+             *   6edbe4 movt  r4, #0x9c00
+             *   6edbe8 str   r4, [sp]
+             *   6edbea cbz   r2, 0x6edbf2
+             *   6edbec ldr   r2, [r2]
+             *   6edbee add.w r2, r2, r3, lsl #2
+             *   6edbf2 lsls  r3, r6, #2
+             */
+            {0x116edbd4, 0xf646ee98, 0xf2c071f2, 0xe9d40115, 0xf2c071f4,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbd8, 0xf2c071f2, 0xe9d40115, 0x44792300, 0xcc0c0115,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbdc, 0xe9d40115, 0x44792300, 0x1400f240, 0x68094479,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbe8, 0x4400f6c9, 0x68096812, 0x0283eb02, 0xb1129400,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbec, 0x68096812, 0x0283eb02, 0x940000b3, 0xeb026812,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
+            {0x116edbf0, 0x0283eb02, 0x940000b3, 0xee84f01c, 0x00b30283,
+             "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
+             SnoopysFairBeelineToCStringCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

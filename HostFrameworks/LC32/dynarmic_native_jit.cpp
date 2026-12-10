@@ -524,21 +524,25 @@ static size_t NativeGuestJitCacheSize() {
  * and the 17 prewarmed threads came to 592 MiB, so every launch cost nearly
  * three seconds of that, and then iOS compressed most of those pages because
  * nothing ever used them. Only the thread that runs the game needs a big
- * cache (7-16 MiB in most games, up to 106 MiB on BioShock's main thread);
- * the others stay below 2 MiB. Start small, and let Dynarmic replace the
- * cache with a full-size one the first time it fills up, normally while the
- * game is still loading. LC32_JIT_CACHE_GROW=0 restores full-size caches; 1
- * turns growing on elsewhere, for testing, and 2 does so as if the debugger
- * had already left.
+ * cache (7-16 MiB in most games, 34-36 MiB in Snoopy's Street Fair and
+ * Deus Ex: The Fall, up to 106 MiB on BioShock's main thread); the others
+ * stay below 2 MiB. Start workers at 8 MiB and the main thread at 64 MiB
+ * (32 MiB overflowed right after menu music started in 30-36 MiB games, and
+ * growing 32 -> 128 MiB via JIT26PrepareRegion's brk #0xf00d stops all
+ * threads including CoreAudio for ~0.6 s and crackles audio), and let
+ * Dynarmic replace the cache with a full-size one if it fills up.
+ * LC32_JIT_CACHE_GROW=0 restores full-size caches; 1 turns growing on
+ * elsewhere, for testing, and 2 does so as if the debugger had already left.
  */
 static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
-static constexpr size_t InitialMainJitCacheSize = size_t{32} << 20;
+static constexpr size_t InitialMainJitCacheSize = size_t{64} << 20;
 /*
- * StikDebug detaches about 90 seconds after the launch. A worker that fills
- * its first cache later than that takes one of these, which were prepared at
- * the launch, instead of clearing the small one over and over (a third thread
- * in BioShock came within 1 MiB of that). LC32_JIT_SPARE_CACHES sets the
- * number (0-8).
+ * StikDebug detaches about 90 seconds after the launch, and preparing a new
+ * region while it is still attached stops every thread (including CoreAudio)
+ * for ~5 ms/MiB. Prepare spare worker caches at launch before audio starts,
+ * and consume them first when a worker grows so neither early nor post-detach
+ * worker growth stalls audio or thrashes an 8 MiB cache. LC32_JIT_SPARE_CACHES
+ * sets the number (0-8).
  */
 static constexpr long DefaultSpareJitCaches = 2;
 static void *mainJitGrowthReservation = nullptr;
@@ -554,10 +558,20 @@ static bool NativeGuestJitCachesGrow() {
 }
 
 static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
+    // Prefer a prewarmed spare prepared at launch before trapping into the
+    // JIT debugger: brk #0xf00d pauses all threads (including CoreAudio)
+    // while the debugger touches every page, and once the debugger detaches
+    // spares are the only way a worker cache can grow.
+    const bool dualMapped = NativeGuestJitUsesDualMapping();
+    if (dualMapped && oaknut::UseSpareForNextDualCodeBlock(size)) {
+        fprintf(stderr,
+            "LC32: a guest JIT cache grows into %zu MiB prepared at launch\n",
+            size >> 20);
+        return true;
+    }
     // Without the debugger a new region could never run (the guest would die
     // on its first instruction); clearing the small cache still works. This
     // holds for cooperative guest threads too, unlike the prewarm check.
-    const bool dualMapped = NativeGuestJitUsesDualMapping();
     const bool needsDebugger =
         dualMapped && oaknut::detail::UsesJIT26PrepareRegion();
     const char *test = getenv("LC32_JIT_CACHE_GROW");
@@ -572,13 +586,6 @@ static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
             reservation = std::exchange(mainJitGrowthReservation, nullptr);
         if (!oaknut::ReserveNextDualCodeBlock(reservation, size))
             possible = !needsDebugger;
-    }
-    if (!possible && dualMapped &&
-            oaknut::UseSpareForNextDualCodeBlock(size)) {
-        fprintf(stderr,
-            "LC32: a guest JIT cache grows into %zu MiB prepared at launch "
-            "(traced=%d)\n", size >> 20, traced);
-        return true;
     }
     static std::atomic<unsigned> refusals{0};
     if (!possible && refusals.fetch_add(1) < 4) {

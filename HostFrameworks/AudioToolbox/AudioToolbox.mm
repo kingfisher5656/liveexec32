@@ -3053,23 +3053,66 @@ OSStatus DispatchExtAudioFileRead(const LC32AudioToolboxCall &call) {
             return kAudio_ParamError;
         totalAudioBytes += guest.byteSize;
         storage[index].resize(guest.byteSize);
-        hostList->mBuffers[index].mNumberChannels = guest.channels;
-        hostList->mBuffers[index].mDataByteSize = guest.byteSize;
-        hostList->mBuffers[index].mData = guest.byteSize
-            ? storage[index].data() : nullptr;
     }
 
-    UInt32 returnedFrames = frameCount;
-    OSStatus status;
+    /*
+     * Modern CoreAudio ExtAudioFileRead can return a short read at an internal
+     * chunk boundary (e.g. a multiple of 2048 frames) before EOF. Classic iOS
+     * games using Apple's MyGetOpenALAudioData sample (Snoopy's Street Fair,
+     * etc.) call ExtAudioFileRead once for the full FileLengthFrames and upload
+     * the whole buffer to OpenAL, leaving unread tail bytes as silence or
+     * uninitialized heap. Loop until the requested frame count is filled, EOF
+     * (0 frames), an error, or any output buffer runs out of space.
+     */
+    u32 totalFrames = 0;
+    std::vector<u32> writtenBytes(bufferCount, 0);
+    OSStatus status = noErr;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         if(!entry->file) return kAudio_ParamError;
-        status = ExtAudioFileRead(entry->file, &returnedFrames, hostList);
+        for(;;) {
+            UInt32 chunkFrames = frameCount - totalFrames;
+            for(u32 index = 0; index < bufferCount; ++index) {
+                const u32 remaining =
+                    guestBuffers[index].byteSize - writtenBytes[index];
+                hostList->mBuffers[index].mNumberChannels =
+                    guestBuffers[index].channels;
+                hostList->mBuffers[index].mDataByteSize = remaining;
+                hostList->mBuffers[index].mData = remaining
+                    ? (storage[index].data() + writtenBytes[index]) : nullptr;
+            }
+            status = ExtAudioFileRead(entry->file, &chunkFrames, hostList);
+            if(status != noErr) {
+                if(totalFrames == 0) {
+                    totalFrames = chunkFrames;
+                    for(u32 index = 0; index < bufferCount; ++index) {
+                        writtenBytes[index] =
+                            hostList->mBuffers[index].mDataByteSize;
+                    }
+                } else {
+                    status = noErr;
+                }
+                break;
+            }
+            if(chunkFrames > frameCount - totalFrames) return kAudio_ParamError;
+            bool anyBufferFull = false;
+            for(u32 index = 0; index < bufferCount; ++index) {
+                const u32 chunkBytes = hostList->mBuffers[index].mDataByteSize;
+                if(chunkBytes > guestBuffers[index].byteSize - writtenBytes[index])
+                    return kAudio_ParamError;
+                writtenBytes[index] += chunkBytes;
+                if(writtenBytes[index] == guestBuffers[index].byteSize)
+                    anyBufferFull = true;
+            }
+            totalFrames += chunkFrames;
+            if(chunkFrames == 0 || totalFrames >= frameCount || anyBufferFull)
+                break;
+        }
     }
-    if(!WriteGuestU32(SlotU32(call, 1), returnedFrames))
+    if(!WriteGuestU32(SlotU32(call, 1), totalFrames))
         return kAudio_ParamError;
     for(u32 index = 0; index < bufferCount; ++index) {
-        const u32 returnedBytes = hostList->mBuffers[index].mDataByteSize;
+        const u32 returnedBytes = writtenBytes[index];
         if(returnedBytes > guestBuffers[index].byteSize)
             return kAudio_ParamError;
         const u32 guestBufferAddress = static_cast<u32>(
