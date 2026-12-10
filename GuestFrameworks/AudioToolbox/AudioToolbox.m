@@ -1783,15 +1783,72 @@ void AudioServicesRemoveSystemSoundCompletion(SystemSoundID inSystemSoundID) {
 
 OSStatus AudioServicesCreateSystemSoundID(CFURLRef inFileURL, SystemSoundID *outSystemSoundID) {
     //static hostAddr = host_dlsym("AudioServicesCreateSystemSoundID");
-    return 0;
+    (void)inFileURL;
+    if(outSystemSoundID) *outSystemSoundID = 0;
+    return noErr;
 }
 
 OSStatus AudioServicesDisposeSystemSoundID(SystemSoundID inSystemSoundID) {
-    return 0;
+    (void)inSystemSoundID;
+    return noErr;
 }
 
 void AudioServicesPlaySystemSound(SystemSoundID inSystemSoundID) {
-    
+    if(inSystemSoundID == kSystemSoundID_Vibrate) {
+        (void)LC32_AUDIO_CALL(LC32AudioToolboxOpAudioServicesPlaySystemSound,
+            LC32_AUDIO_U32(inSystemSoundID));
+    }
+}
+
+void AudioServicesPlayAlertSound(SystemSoundID inSystemSoundID) {
+    if(inSystemSoundID == kSystemSoundID_Vibrate) {
+        (void)LC32_AUDIO_CALL(LC32AudioToolboxOpAudioServicesPlayAlertSound,
+            LC32_AUDIO_U32(inSystemSoundID));
+    }
+}
+
+OSStatus AudioServicesGetPropertyInfo(
+        AudioServicesPropertyID inPropertyID, UInt32 inSpecifierSize,
+        const void *inSpecifier, UInt32 *outPropertyDataSize,
+        Boolean *outWritable) {
+    (void)inSpecifierSize;
+    (void)inSpecifier;
+    switch(inPropertyID) {
+        case kAudioServicesPropertyIsUISound:
+        case kAudioServicesPropertyCompletePlaybackIfAppDies:
+            if(outPropertyDataSize) *outPropertyDataSize = sizeof(UInt32);
+            if(outWritable) *outWritable = true;
+            return noErr;
+        default:
+            return kAudioServicesUnsupportedPropertyError;
+    }
+}
+
+OSStatus AudioServicesGetProperty(
+        AudioServicesPropertyID inPropertyID, UInt32 inSpecifierSize,
+        const void *inSpecifier, UInt32 *ioPropertyDataSize,
+        void *outPropertyData) {
+    (void)inSpecifierSize;
+    (void)inSpecifier;
+    if(!ioPropertyDataSize) return kAudio_ParamError;
+    UInt32 value = 0;
+    switch(inPropertyID) {
+        case kAudioServicesPropertyIsUISound:
+            value = 1;
+            break;
+        case kAudioServicesPropertyCompletePlaybackIfAppDies:
+            value = 0;
+            break;
+        default:
+            return kAudioServicesUnsupportedPropertyError;
+    }
+    if(outPropertyData) {
+        if(*ioPropertyDataSize < sizeof(UInt32))
+            return kAudioServicesBadPropertySizeError;
+        memcpy(outPropertyData, &value, sizeof(UInt32));
+    }
+    *ioPropertyDataSize = sizeof(UInt32);
+    return noErr;
 }
 
 OSStatus AudioQueueAddPropertyListener(AudioQueueRef inAQ, AudioQueuePropertyID inID, AudioQueuePropertyListenerProc inProc, void * inUserData) {

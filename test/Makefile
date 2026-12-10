@@ -401,6 +401,7 @@ $(eval $(call lc32_guest_test,lc32-audio-queue-output,audio_queue_output.c,Audio
 $(eval $(call lc32_guest_test,lc32-audio-queue-control,audio_queue_control.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-queue-offline,audio_queue_offline.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-session,audio_session.c,AudioToolbox CoreFoundation LC32))
+$(eval $(call lc32_guest_test,lc32-audio-services,audio_services.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-unit-output,audio_unit_output.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-unit-spatial-mixer,audio_unit_spatial_mixer.c,AudioToolbox CoreFoundation LC32))
 

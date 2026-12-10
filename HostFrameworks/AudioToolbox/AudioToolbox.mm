@@ -1291,6 +1291,28 @@ OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
                  : AudioSessionSetActive(active);
 }
 
+OSStatus DispatchAudioServicesPlaySound(const LC32AudioToolboxCall &call,
+                                        bool alert) {
+    if(!RequireSlots(call, 1)) return kAudio_ParamError;
+    const SystemSoundID soundID = SlotU32(call, 0);
+    /* AudioServicesCreateSystemSoundID is still a guest stub, so only
+     * forward the well-known vibrate ID; arbitrary IDs could trigger
+     * unrelated system tones if a caller passed an uninitialized handle. */
+    constexpr SystemSoundID kGuestSystemSoundIDVibrate = 0x00000FFFu;
+    if(soundID != kGuestSystemSoundIDVibrate) return noErr;
+#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
+    AudioToolboxGuestHostCallQuiescence quiescence;
+    if(alert) {
+        AudioServicesPlayAlertSoundWithCompletion(kSystemSoundID_Vibrate, NULL);
+    } else {
+        AudioServicesPlaySystemSoundWithCompletion(kSystemSoundID_Vibrate, NULL);
+    }
+#else
+    (void)alert;
+#endif
+    return noErr;
+}
+
 OSStatus DispatchAudioSessionSetActive(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 1)) return kAudio_ParamError;
@@ -4611,6 +4633,10 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
             return static_cast<u32>(DispatchRemoteIOOutputSubmit(call));
         case LC32AudioToolboxOpRemoteIOOutputStop:
             return static_cast<u32>(DispatchRemoteIOOutputStop(call));
+        case LC32AudioToolboxOpAudioServicesPlaySystemSound:
+            return static_cast<u32>(DispatchAudioServicesPlaySound(call, false));
+        case LC32AudioToolboxOpAudioServicesPlayAlertSound:
+            return static_cast<u32>(DispatchAudioServicesPlaySound(call, true));
     }
     return static_cast<u32>(kAudio_ParamError);
 }
