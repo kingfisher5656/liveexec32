@@ -171,6 +171,44 @@ static void testCIContextCreateCGImage(void) {
     }
 }
 
+static void testBorrowedLayerContextLifetime(void) {
+    const unsigned baseline = deallocations;
+    uint8_t pixels[4 * 4 * 4] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bitmap = CGBitmapContextCreate(pixels, 4, 4, 8, 16, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGLayerRef layer = CGLayerCreateWithContext(bitmap, CGSizeMake(4, 4), NULL);
+    CGContextRef drawing = NULL;
+    uint32_t drawingGuest = 0;
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    drawing = layer ? CGLayerGetContext(layer) : NULL;
+    if(drawing) {
+        drawingGuest = (uint32_t)(uintptr_t)drawing;
+        LC32CFTypeDeallocProbe *probe = [LC32CFTypeDeallocProbe new];
+        objc_setAssociatedObject((id)drawing, &probeKey, probe,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [probe release];
+    }
+    [pool drain];
+    const BOOL stillAlive = drawing && drawingGuest &&
+        LC32LookupHostMapping(drawingGuest) != 0 &&
+        deallocations == baseline;
+    CGLayerRef child = stillAlive
+        ? CGLayerCreateWithContext(drawing, CGSizeMake(2, 2), NULL) : NULL;
+    check("borrowed-layer-context-survives-pool-drain",
+        stillAlive &&
+        CGLayerGetContext(layer) == drawing &&
+        child != NULL);
+    if(child) CGLayerRelease(child);
+    if(layer) CGLayerRelease(layer);
+    check("borrowed-layer-context-released-with-layer",
+        drawingGuest != 0 &&
+        LC32LookupHostMapping(drawingGuest) == 0 &&
+        deallocations == baseline + 1);
+    if(bitmap) CGContextRelease(bitmap);
+    if(space) CGColorSpaceRelease(space);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
@@ -180,10 +218,11 @@ int main(void) {
             testAutorelease();
             testSharedSpaces();
             testCIContextCreateCGImage();
+            testBorrowedLayerContextLifetime();
         }
         CGColorSpaceRelease(NULL);
         check("null-retain", CGColorSpaceRetain(NULL) == NULL);
     }
-    check("all-probes-destroyed-once", deallocations == 15);
+    check("all-probes-destroyed-once", deallocations == 16);
     return failures != 0;
 }

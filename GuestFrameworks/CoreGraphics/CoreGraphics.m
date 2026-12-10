@@ -13,6 +13,16 @@
 - (void)LC32_releaseGuestOwnershipOnly;
 @end
 
+@protocol LC32CoreGraphicsBorrowedKeys
+@optional
+- (void)LC32_CGBitmapContextGetColorSpace;
+- (void)LC32_CGColorSpaceGetBaseColorSpace;
+- (void)LC32_CGColorGetColorSpace;
+- (void)LC32_CGLayerGetContext;
+- (void)LC32_CGImageGetColorSpace;
+- (void)LC32_CGImageGetDataProvider;
+@end
+
 static pthread_once_t LC32CoreGraphicsDispatcherOnce = PTHREAD_ONCE_INIT;
 static uint64_t LC32CoreGraphicsDispatcherAddress;
 
@@ -48,6 +58,14 @@ static uint64_t LC32CoreGraphicsFloat(CGFloat value) {
 
 static uint64_t LC32CoreGraphicsHostObject(const void *object) {
     return object ? [(id)object host_self] : 0;
+}
+
+/* CoreGraphics Get-rule accessors return opaque CF objects owned by their
+ * parent object; tie the guest proxy to the owner so it survives pool drains. */
+static const void *LC32CoreGraphicsKeepBorrowed(const void *owner, SEL key,
+        const void *result) {
+    if(!owner || !result || result == owner) return result;
+    return LC32KeepBorrowedResultWithOwner((id)owner, key, (id)result);
 }
 
 #define LC32_CG_CALL0(opcode) \
@@ -291,14 +309,18 @@ bool CGColorSpaceIsWideGamutRGB(CGColorSpaceRef object) {
 
 CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef object) {
     if(!object) return NULL;
-    return (CGColorSpaceRef)LC32_CG_CALL(LC32CoreGraphicsOpBitmapContextGetColorSpace,
-        LC32_CG_HOST(object));
+    return (CGColorSpaceRef)LC32CoreGraphicsKeepBorrowed(object,
+        @selector(LC32_CGBitmapContextGetColorSpace),
+        (const void *)LC32_CG_CALL(LC32CoreGraphicsOpBitmapContextGetColorSpace,
+            LC32_CG_HOST(object)));
 }
 
 CGColorSpaceRef CGColorSpaceGetBaseColorSpace(CGColorSpaceRef object) {
     if(!object) return NULL;
-    return (CGColorSpaceRef)LC32_CG_CALL(LC32CoreGraphicsOpColorSpaceGetBaseColorSpace,
-        LC32_CG_HOST(object));
+    return (CGColorSpaceRef)LC32CoreGraphicsKeepBorrowed(object,
+        @selector(LC32_CGColorSpaceGetBaseColorSpace),
+        (const void *)LC32_CG_CALL(LC32CoreGraphicsOpColorSpaceGetBaseColorSpace,
+            LC32_CG_HOST(object)));
 }
 
 CFStringRef CGFontCopyFullName(CGFontRef object) {
@@ -553,9 +575,11 @@ CGFloat CGColorGetAlpha(CGColorRef color) {
 }
 
 CGColorSpaceRef CGColorGetColorSpace(CGColorRef color) {
-    return color ? (CGColorSpaceRef)LC32_CG_CALL(
-        LC32CoreGraphicsOpColorGetColorSpace,
-        LC32_CG_HOST(color)) : NULL;
+    return color ? (CGColorSpaceRef)LC32CoreGraphicsKeepBorrowed(color,
+        @selector(LC32_CGColorGetColorSpace),
+        (const void *)LC32_CG_CALL(
+            LC32CoreGraphicsOpColorGetColorSpace,
+            LC32_CG_HOST(color))) : NULL;
 }
 
 size_t CGColorGetNumberOfComponents(CGColorRef color) {
@@ -1089,8 +1113,10 @@ CGLayerRef CGLayerCreateWithContext(CGContextRef context, CGSize size,
 }
 
 CGContextRef CGLayerGetContext(CGLayerRef layer) {
-    return layer ? (CGContextRef)LC32_CG_CALL(
-        LC32CoreGraphicsOpLayerGetContext, LC32_CG_HOST(layer)) : NULL;
+    return layer ? (CGContextRef)LC32CoreGraphicsKeepBorrowed(layer,
+        @selector(LC32_CGLayerGetContext),
+        (const void *)LC32_CG_CALL(
+            LC32CoreGraphicsOpLayerGetContext, LC32_CG_HOST(layer))) : NULL;
 }
 
 CGLayerRef CGLayerRetain(CGLayerRef layer) {
@@ -1485,14 +1511,18 @@ size_t CGImageGetBytesPerRow(CGImageRef image) {
 }
 
 CGColorSpaceRef CGImageGetColorSpace(CGImageRef image) {
-    return image ? (CGColorSpaceRef)LC32_CG_CALL(
-        LC32CoreGraphicsOpImageGetColorSpace, LC32_CG_HOST(image)) : NULL;
+    return image ? (CGColorSpaceRef)LC32CoreGraphicsKeepBorrowed(image,
+        @selector(LC32_CGImageGetColorSpace),
+        (const void *)LC32_CG_CALL(
+            LC32CoreGraphicsOpImageGetColorSpace, LC32_CG_HOST(image))) : NULL;
 }
 
 CGDataProviderRef CGImageGetDataProvider(CGImageRef image) {
-    return image ? (CGDataProviderRef)LC32_CG_CALL(
-        LC32CoreGraphicsOpImageGetDataProvider,
-        LC32_CG_HOST(image)) : NULL;
+    return image ? (CGDataProviderRef)LC32CoreGraphicsKeepBorrowed(image,
+        @selector(LC32_CGImageGetDataProvider),
+        (const void *)LC32_CG_CALL(
+            LC32CoreGraphicsOpImageGetDataProvider,
+            LC32_CG_HOST(image))) : NULL;
 }
 
 #pragma mark CGPath
