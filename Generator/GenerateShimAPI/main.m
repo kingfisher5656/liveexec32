@@ -575,8 +575,9 @@ static BOOL LC32MethodReturnsOwnedResult(NSString *className,
 
 /* CF results the SDK marks CF_RETURNS_RETAINED although their selectors are
  * outside the Cocoa owned families (CIContext -createCGImage:..., NE
- * -createInterface, SKTexture -CGImage). The caller releases them, so they
- * must not be kept alive on the receiver's behalf. */
+ * -createInterface, SKTexture -CGImage). The caller owns and releases them, so
+ * they must take the owned-result bridge path rather than borrowed autorelease
+ * conversion or receiver-owned pinning. */
 static BOOL LC32MethodReturnsCFRetainedResult(NSString *className,
                                               LC32ObjCMethod *method) {
     NSString *selector = method.selectorString;
@@ -588,6 +589,12 @@ static BOOL LC32MethodReturnsCFRetainedResult(NSString *className,
     }
     return [className isEqualToString:@"SKTexture"] &&
            [selector isEqualToString:@"CGImage"];
+}
+
+static BOOL LC32MethodReturnsOwnedOpaqueCFResult(NSString *className,
+                                                 LC32ObjCMethod *method) {
+    return LC32MethodReturnsOwnedResult(className, method) ||
+           LC32MethodReturnsCFRetainedResult(className, method);
 }
 
 static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
@@ -783,7 +790,7 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
     NSMutableString *call = [NSMutableString new];
     const BOOL returnsBorrowedOpaqueObject =
         LC32EncodingIsOpaqueCFObjectPointer(self.method.returnType) &&
-        !LC32MethodReturnsOwnedResult(self.className, self.method);
+        !LC32MethodReturnsOwnedOpaqueCFResult(self.className, self.method);
     const BOOL returnsBorrowedObject =
         self.method.returnType[0] == '#' ||
         (self.method.returnType[0] == '@' &&
@@ -875,17 +882,16 @@ static BOOL LC32MethodReturnsNotFoundIndex(NSString *className,
         /* Opaque CF pointers (__SecTrust *, __SecIdentity *, __CFRunLoop *
          * etc.) are bridged as guest proxy objects so they can round-trip
          * back into host methods as arguments. */
-        if(LC32MethodReturnsOwnedResult(self.className, self.method)) {
+        if(LC32MethodReturnsOwnedOpaqueCFResult(self.className, self.method)) {
             return [NSString stringWithFormat:
-                @"return (__bridge %@)LC32HostToGuestOwnedObject(host_ret);",
+                @"return (%@)LC32HostToGuestOwnedCFObject(host_ret);",
                 self.returnType];
         }
         /* A borrowed CF result belongs to the receiver (UIColor owns its
          * CGColor, CALayer its backgroundColor). Its guest proxy has no
          * native lifetime pin, so keep it for the receiver's lifetime;
          * legacy apps store such results without retaining them. */
-        if(self.method.isInstanceMethod &&
-           !LC32MethodReturnsCFRetainedResult(self.className, self.method)) {
+        if(self.method.isInstanceMethod) {
             return [NSString stringWithFormat:
                 @"return (__bridge %@)LC32KeepBorrowedResultWithOwner(self, _cmd, guest_ret);",
                 self.returnType];

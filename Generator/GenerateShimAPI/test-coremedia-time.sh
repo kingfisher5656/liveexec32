@@ -28,9 +28,11 @@ require 'LC32HostAggregateArgument(&host_arg0), LC32HostAggregateArgument(&host_
 require 'host_arg0, host_arg1, LC32HostAggregateArgument(&host_arg2)'
 require 'host_arg0, LC32HostAggregateArgument(&host_arg1)'
 require 'uint64_t host_arg0 = [(__bridge id)guest_arg0 host_self];'
-require 'return (__bridge void *)LC32HostToGuestOwnedObject(host_ret);'
+require 'return (void *)LC32HostToGuestOwnedCFObject(host_ret);'
+require '- (CGImageRef)createSampleImage {'
+require 'return (CGImageRef)LC32HostToGuestOwnedCFObject(host_ret);'
 require 'id guest_ret = LC32InvokeHostObjectSelector'
-require 'return (__bridge void *)guest_ret;'
+require 'return (__bridge void *)LC32KeepBorrowedResultWithOwner(self, _cmd, guest_ret);'
 if grep -Fq 'FIXME: has unhandled types' "$fixture"; then
     echo 'Known CoreMedia types remain disabled' >&2
     exit 1

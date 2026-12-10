@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #import <LC32/LC32.h>
 #import <objc/runtime.h>
 #include <stdio.h>
@@ -136,14 +137,53 @@ static void testSharedSpaces(void) {
     check("shared-colorspace-repeated-create-release", balanced);
 }
 
+static void testCIContextCreateCGImage(void) {
+    for(unsigned mode = 0; mode < 2; ++mode) {
+        const unsigned baseline = deallocations;
+        uint32_t guest = 0;
+        BOOL ok = NO;
+        @autoreleasepool {
+            CIContext *ctx = [CIContext contextWithOptions:
+                @{kCIContextUseSoftwareRenderer: @YES}];
+            CIImage *ci = [CIImage imageWithColor:
+                [CIColor colorWithRed:1.0f green:0.5f blue:0.25f alpha:1.0f]];
+            CGImageRef cg = [ctx createCGImage:ci
+                                      fromRect:CGRectMake(0.0f, 0.0f, 16.0f, 16.0f)];
+            if(cg) {
+                guest = (uint32_t)(uintptr_t)cg;
+                const uint64_t host = [(id)cg host_self];
+                LC32CFTypeDeallocProbe *probe = [LC32CFTypeDeallocProbe new];
+                objc_setAssociatedObject((id)cg, &probeKey, probe,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [probe release];
+                ok = CGImageGetWidth(cg) == 16 && CGImageGetHeight(cg) == 16 &&
+                    [(id)cg LC32_retainCount] == 1 &&
+                    rawSend(host, @selector(retainCount)) == 1;
+                if(mode == 0) [(id)cg release];
+                else CGImageRelease(cg);
+                ok &= LC32LookupHostMapping(guest) == 0 &&
+                    deallocations == baseline + 1;
+            }
+        }
+        check(mode == 0 ? "ci-create-cgimage-objc-release-pool-drain"
+                        : "ci-create-cgimage-cg-release-pool-drain",
+              ok && deallocations == baseline + 1);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
         for(unsigned mode = 0; mode < 3; ++mode) testOwnedReferences(mode);
-        if(!failures) { testNativeOnlyOwner(); testAutorelease(); testSharedSpaces(); }
+        if(!failures) {
+            testNativeOnlyOwner();
+            testAutorelease();
+            testSharedSpaces();
+            testCIContextCreateCGImage();
+        }
         CGColorSpaceRelease(NULL);
         check("null-retain", CGColorSpaceRetain(NULL) == NULL);
     }
-    check("all-probes-destroyed-once", deallocations == 13);
+    check("all-probes-destroyed-once", deallocations == 15);
     return failures != 0;
 }

@@ -13,6 +13,7 @@
         <key>appendPixelBuffer:withPresentationTime:</key><string>c36@0:4^{__CVBuffer=}8{?=qiIq}12</string>
         <key>appendSampleBuffer:</key><string>c12@0:4^{opaqueCMSampleBuffer=}8</string>
         <key>copyNextSampleBuffer</key><string>^{opaqueCMSampleBuffer=}8@0:4</string>
+        <key>createSampleImage</key><string>^{CGImage=}8@0:4</string>
         <key>formatDescription</key><string>^{opaqueCMFormatDescription=}8@0:4</string>
     </dict></dict>
     <key>LC32UnknownMediaFixture</key><dict><key>-</key><dict>

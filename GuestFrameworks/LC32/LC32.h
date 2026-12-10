@@ -387,3 +387,10 @@ uint64_t LC32CreateHostBlock(id guestBlock);
 
 // Host bridge for LC32HostToGuestOwnedObject.
 uint32_t LC32GuestObjectForOwnedHostObjectAddress(uint64_t host_object);
+
+// Convert an owned (+1) opaque CoreFoundation/CoreGraphics result to its guest
+// proxy without ARC inserting an immediate objc_release on a __bridge cast.
+static inline void *LC32HostToGuestOwnedCFObject(uint64_t host_object) {
+    if(!host_object) return NULL;
+    return (void *)(uintptr_t)LC32GuestObjectForOwnedHostObjectAddress(host_object);
+}
