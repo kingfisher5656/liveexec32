@@ -5218,9 +5218,6 @@ bool LC32NavigationRootTurnsLandscape(UIViewController *controller) {
 
 /* @YES or @NO once a controller was asked; see below. */
 static char LC32LegacyGLRootTurnsLandscapeKey;
-/* The rule below turned a UnityViewController's GL root. */
-static bool LC32TurnedUnityGLRoot;
-
 /* Unity 3's controller, or a subclass (Unity 3.5's UnityViewController_IOS6). */
 static bool LC32IsUnityViewController(UIViewController *controller) {
     for(Class cls = object_getClass(controller);
@@ -5229,6 +5226,20 @@ static bool LC32IsUnityViewController(UIViewController *controller) {
         if(strcmp(class_getName(cls), "UnityViewController") == 0) return true;
     }
     return false;
+}
+
+/* Unity's own launch turn must be replaced (see unityViewTurn in
+ * LC32GameProfile.h): by its profile, or automatically while a
+ * UnityViewController owns a fixed landscape phone canvas. */
+static bool LC32UIKitReplacesUnityViewTurn(
+        LC32LegacyIPadContainerController *container) {
+    if(LC32GameProfileUnityViewTurn()) return true;
+    return container &&
+        LC32AllowsAutomaticUnityViewTurn() &&
+        LC32GuestUsesFixedLandscapePhoneCanvas() &&
+        container.geometryMode ==
+            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas &&
+        LC32IsUnityViewController(container.guestContentController);
 }
 
 /* Before iOS 6, UIKit asked the root's controller which sides it accepts as
@@ -5312,7 +5323,6 @@ bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
     if(!answer.boolValue ||
             LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true))
         return false;
-    if(LC32IsUnityViewController(controller)) LC32TurnedUnityGLRoot = true;
     return true;
 }
 
@@ -7843,6 +7853,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     const CGSize viewportSize = viewport.size;
     if(!(viewportSize.width > 0) || !(viewportSize.height > 0)) return;
 
+    const LC32LegacyIPadGeometryMode modeBeforeFit = _geometryMode;
     _fittingGuestContent = YES;
     if(_geometryMode ==
             LC32LegacyIPadGeometryModePreservePhonePortraitCanvas &&
@@ -7906,6 +7917,10 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
                 (int)_geometryMode, _canonicalGuestBounds.size.width,
                 _canonicalGuestBounds.size.height);
         }
+    }
+    if(modeBeforeFit != _geometryMode &&
+            LC32UIKitReplacesUnityViewTurn(self)) {
+        [self dropGuestRootQuarterTurn];
     }
     const UIInterfaceOrientation target = LC32NativeLegacyRotationEnabled()
         ? self.interfaceOrientation
@@ -8931,14 +8946,6 @@ static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
     LC32OriginalViewSetFrame(self, _cmd, frame);
 }
 
-/* Unity's own launch turn must be replaced (see unityViewTurn in
- * LC32GameProfile.h): by its profile, or because its root was turned without
- * one. */
-static bool LC32UIKitReplacesUnityViewTurn(void) {
-    return LC32GameProfileUnityViewTurn() ||
-        (LC32TurnedUnityGLRoot && LC32AllowsAutomaticUnityViewTurn());
-}
-
 /* LegacyRotation.mm: report a sideways start to this controller as a turn from
  * portrait. Unity 3 reallocates its GL surface in didRotate only when the turn
  * went between portrait and landscape. On the classic iPad screen the first
@@ -8950,21 +8957,51 @@ static bool LC32UIKitReplacesUnityViewTurn(void) {
  * again. LC32_UNITY_VIEW_TURN=0 turns this off too. */
 extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(
         UIViewController *controller) {
-    return LC32UIKitReplacesUnityViewTurn() ||
-        (LC32GuestUsesClassicIPadScreen() &&
-         LC32AllowsAutomaticUnityViewTurn() &&
-         LC32IsUnityViewController(controller));
+    if(LC32GameProfileUnityViewTurn()) return true;
+    if(!LC32AllowsAutomaticUnityViewTurn() ||
+            !LC32IsUnityViewController(controller)) {
+        return false;
+    }
+    if(LC32GuestUsesClassicIPadScreen()) return true;
+    if(!LC32GuestUsesFixedLandscapePhoneCanvas()) return false;
+    using ParentGetter = UIViewController *(*)(id, SEL);
+    static ParentGetter nativeParent = reinterpret_cast<ParentGetter>(
+        class_getMethodImplementation(
+            UIViewController.class, @selector(parentViewController)));
+    UIViewController *parent = controller
+        ? nativeParent(controller, @selector(parentViewController)) : nil;
+    return [parent isKindOfClass:LC32LegacyIPadContainerController.class] &&
+        ((LC32LegacyIPadContainerController *)parent).geometryMode ==
+            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas;
 }
 
 /* GuestSelectorHooks.mm, after a guest -setTransform: on any view. */
 extern "C" void LC32UIKitDidSetGuestTransform(id object) {
-    if(!pthread_main_np() || !LC32UIKitReplacesUnityViewTurn()) return;
+    if(!pthread_main_np()) return;
+    if(!LC32GameProfileUnityViewTurn() && !LC32AllowsAutomaticUnityViewTurn())
+        return;
     UIView *view = (UIView *)object;
-    if(![LC32NativeViewSuperview(view)
-            isKindOfClass:LC32LegacyCanvasWrapperView.class]) return;
+    UIView *canvas = LC32NativeViewSuperview(view);
+    if(![canvas isKindOfClass:LC32LegacyCanvasWrapperView.class]) return;
     LC32LegacyIPadContainerController *container =
         LC32LegacyContainerForWindow(LC32NativeViewWindow(view));
-    if([container isGuestContentView:view]) [container dropGuestRootQuarterTurn];
+    if(!container) {
+        /* Unity 3.5's OrientView turns its EAGLView right after
+         * setRootViewController:, before makeKeyAndVisible attaches the
+         * container's view to the window (so view.window is still nil). */
+        UIView *wrapper = LC32NativeViewSuperview(canvas);
+        if([wrapper isKindOfClass:LC32LegacyCanvasWrapperView.class]) {
+            UIResponder *responder = wrapper.nextResponder;
+            if([responder isKindOfClass:
+                    LC32LegacyIPadContainerController.class]) {
+                container = (LC32LegacyIPadContainerController *)responder;
+            }
+        }
+    }
+    if([container isGuestContentView:view] &&
+            LC32UIKitReplacesUnityViewTurn(container)) {
+        [container dropGuestRootQuarterTurn];
+    }
 }
 
 static void (*LC32OriginalWindowAddSubview)(id, SEL, UIView *);
