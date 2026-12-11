@@ -1030,10 +1030,11 @@ static void AddLegacyBundleNameCandidate(std::vector<std::string> &names,
     names.push_back(buffer);
 }
 
-static void ExposeLegacyBundleInHome(const std::string &guestHome,
+static void ExposeLegacyBundleInHome(const std::string &backingGuestHome,
+                                     const std::string &presentedGuestHome,
                                      const char *executablePath,
                                      uint32_t sdkVersion) {
-    if(guestHome.empty() || guestHome == "/" ||
+    if(backingGuestHome.empty() || backingGuestHome == "/" ||
             executablePath == nullptr || executablePath[0] != '/') {
         return;
     }
@@ -1097,7 +1098,13 @@ static void ExposeLegacyBundleInHome(const std::string &guestHome,
         }
     };
     // From iOS 8 on the bundle no longer sat in HOME.
-    if(sdkVersion < 0x00080000) addFolder(guestHome);
+    if(sdkVersion < 0x00080000) {
+        addFolder(backingGuestHome);
+        if(!presentedGuestHome.empty() &&
+                presentedGuestHome != backingGuestHome) {
+            addFolder(presentedGuestHome);
+        }
+    }
     addFolder(bundleParent);
     std::vector<std::string> added;
     std::string besideBundle;
@@ -1332,6 +1339,13 @@ void LoadBundleEnvironment(const char *guestExecutable) {
 
 }  // namespace
 
+static bool ShortHomeRequested() {
+    const char *value = getenv("LC32_SHORT_HOME");
+    return value != nullptr && value[0] != '\0' &&
+        strcmp(value, "0") != 0 && strcasecmp(value, "false") != 0 &&
+        strcasecmp(value, "no") != 0 && strcasecmp(value, "off") != 0;
+}
+
 int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     if(argc < 2 || argv == nullptr || argv[0] == nullptr ||
             argv[1] == nullptr) {
@@ -1341,6 +1355,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         return 1;
     }
 
+    const char *rawOuterHome = getenv("LC_HOME_PATH");
+    const std::string outerContainerHome =
+        (rawOuterHome && rawOuterHome[0] == '/') ? rawOuterHome : "";
     const std::string configuredGuestHome =
         LC32GuestBootstrap::SelectConfiguredHomeDirectory(
             getenv("LC32_GUEST_HOME"), getenv("LC_HOME_PATH"),
@@ -1434,9 +1451,27 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
             }
         }
     }
+    const std::string backingGuestHome = guestHome;
     if(!configuredGuestHome.empty() && getuid() != 0) {
-        sharedHandle.fs->addMountpoint(guestHome, guestHome);
+        sharedHandle.fs->addMountpoint(backingGuestHome, backingGuestHome);
     }
+#if !TARGET_OS_SIMULATOR
+    if(ShortHomeRequested() && !configuredGuestHome.empty() &&
+            !outerContainerHome.empty() && getuid() != 0) {
+        std::string shortHome;
+        const int shortHomeError = LC32GuestBootstrap::EnsureShortHomeAlias(
+            outerContainerHome, backingGuestHome, &shortHome);
+        if(shortHomeError != 0) {
+            fprintf(stderr, "LC32: could not create short home alias: %s\n",
+                strerror(shortHomeError));
+        } else if(!shortHome.empty()) {
+            guestHome = shortHome;
+            sharedHandle.fs->addMountpoint(guestHome, backingGuestHome);
+            fprintf(stderr, "LC32: using short home %s (%zu bytes)\n",
+                guestHome.c_str(), guestHome.size());
+        }
+    }
+#endif
     setenv("LC32_GUEST_HOME", guestHome.c_str(), 1);
 
     /* Publish the executable only after its load commands have populated the
@@ -1453,9 +1488,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         fprintf(stderr, "LC32: could not expose the legacy app bundle in HOME: %s\n",
             strerror(legacyLayoutError));
     }
-    ExposeLegacyHomeBesideBundle(guestHome, execPath,
+    ExposeLegacyHomeBesideBundle(backingGuestHome, execPath,
         guestExecutableSDKVersion);
-    ExposeLegacyBundleInHome(guestHome, execPath,
+    ExposeLegacyBundleInHome(backingGuestHome, guestHome, execPath,
         guestExecutableSDKVersion);
     setenv("LC32_GUEST_EXECUTABLE", execPath, 1);
     LC32ConfigureLegacyAppTransportSecurity(

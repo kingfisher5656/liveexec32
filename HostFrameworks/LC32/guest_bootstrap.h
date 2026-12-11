@@ -45,6 +45,18 @@ int EnsureLegacyBundleLayout(
     const std::string &executablePath,
     std::uint32_t sdkVersion);
 
+// Create or reuse a stable short symlink `<outerHome>/Library/h/<8hex>`
+// pointing to `selectedHome`, for legacy apps whose fixed-size path buffers
+// overflow on LiveContainer's nested container paths. Uses a relative link
+// when `selectedHome` lives inside `outerHome` so relocating the outer
+// container preserves it, and never replaces foreign entries. Populates
+// `*shortHome` only when the verified alias spelling is strictly shorter than
+// `selectedHome`. Returns zero for success/not applicable, or an errno value.
+int EnsureShortHomeAlias(
+    const std::string &outerHome,
+    const std::string &selectedHome,
+    std::string *shortHome);
+
 struct EnvironmentSelection {
     std::map<std::string, std::string> values;
     std::vector<std::string> rejectedSourceNames;

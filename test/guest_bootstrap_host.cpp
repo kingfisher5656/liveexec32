@@ -842,6 +842,148 @@ void TestStackExhaustion() {
     CHECK(!error.empty());
 }
 
+void TestShortHomeAlias() {
+    using LC32GuestBootstrap::EnsureShortHomeAlias;
+
+    CHECK(EnsureShortHomeAlias("/outer", "/selected", nullptr) == EINVAL);
+
+    std::string shortHome = "stale";
+    CHECK(EnsureShortHomeAlias("", "/selected", &shortHome) == 0);
+    CHECK(shortHome.empty());
+
+    BundleLayoutFixture fixture;
+    const std::string outer = fixture.root + "/OuterContainer";
+    const std::string outerLibrary = outer + "/Library";
+    const std::string outerDocs = outer + "/Documents";
+    const std::string outerData = outerDocs + "/Data";
+    const std::string outerApps = outerData + "/Application";
+    const std::string profileA = outerApps + "/34AF355E-9F18-43BC-8DD3-E92B1C765632";
+    const std::string profileB = outerApps + "/45BF466F-0029-54CD-9EE4-FA3C2D876743";
+    fixture.MakeDirectory(outer);
+    fixture.MakeDirectory(outerDocs);
+    fixture.MakeDirectory(outerData);
+    fixture.MakeDirectory(outerApps);
+    fixture.MakeDirectory(profileA);
+    fixture.MakeDirectory(profileB);
+
+    // Missing outer Library fails closed.
+    shortHome = "stale";
+    CHECK(EnsureShortHomeAlias(outer, profileA, &shortHome) == ENOENT);
+    CHECK(shortHome.empty());
+
+    fixture.MakeDirectory(outerLibrary);
+
+    // Same directory as outer is not applicable.
+    CHECK(EnsureShortHomeAlias(outer, outer, &shortHome) == 0);
+    CHECK(shortHome.empty());
+
+    // Private LiveContainer layout gets a relative symlink under Library/h/.
+    CHECK(EnsureShortHomeAlias(outer, profileA, &shortHome) == 0);
+    CHECK(!shortHome.empty());
+    CHECK(shortHome.size() < profileA.size());
+    const std::string hDir = outerLibrary + "/h";
+    fixture.Track(hDir, true);
+    fixture.Track(shortHome);
+    CHECK(shortHome.compare(0, hDir.size() + 1, hDir + "/") == 0);
+    CHECK(ReadLink(shortHome) ==
+        "../../Documents/Data/Application/34AF355E-9F18-43BC-8DD3-E92B1C765632");
+
+    // Re-running reuses the exact same alias.
+    std::string secondRun;
+    CHECK(EnsureShortHomeAlias(outer, profileA, &secondRun) == 0);
+    CHECK(secondRun == shortHome);
+
+    // A file written through the alias is visible at the backing directory.
+    const std::string probeViaAlias = shortHome + "/probe.txt";
+    const std::string probeViaBacking = profileA + "/probe.txt";
+    fixture.MakeFile(probeViaAlias);
+    struct stat aliasStat = {}, backingStat = {};
+    CHECK(stat(probeViaAlias.c_str(), &aliasStat) == 0);
+    CHECK(stat(probeViaBacking.c_str(), &backingStat) == 0);
+    CHECK(aliasStat.st_dev == backingStat.st_dev &&
+        aliasStat.st_ino == backingStat.st_ino);
+
+    // A second profile gets its own distinct alias.
+    std::string shortHomeB;
+    CHECK(EnsureShortHomeAlias(outer, profileB, &shortHomeB) == 0);
+    CHECK(!shortHomeB.empty());
+    CHECK(shortHomeB != shortHome);
+    fixture.Track(shortHomeB);
+    CHECK(ReadLink(shortHomeB) ==
+        "../../Documents/Data/Application/45BF466F-0029-54CD-9EE4-FA3C2D876743");
+
+    // Collision with a foreign file at the primary hash name preserves it and
+    // probes to the next candidate.
+    const std::string profileC = outerApps + "/56C05770-113A-65DE-AFF5-0B4D3E987854";
+    fixture.MakeDirectory(profileC);
+    const std::string relC = "Documents/Data/Application/56C05770-113A-65DE-AFF5-0B4D3E987854";
+    std::uint32_t hashC = 2166136261u;
+    for(const unsigned char byte : relC) {
+        hashC ^= byte;
+        hashC *= 16777619u;
+    }
+    char primaryNameC[16];
+    std::snprintf(primaryNameC, sizeof(primaryNameC), "%08x", hashC);
+    const std::string foreignPath = hDir + "/" + primaryNameC;
+    fixture.MakeFile(foreignPath);
+    std::string shortHomeC;
+    CHECK(EnsureShortHomeAlias(outer, profileC, &shortHomeC) == 0);
+    CHECK(!shortHomeC.empty());
+    CHECK(shortHomeC != foreignPath);
+    fixture.Track(shortHomeC);
+    struct stat foreignMeta = {};
+    CHECK(lstat(foreignPath.c_str(), &foreignMeta) == 0 &&
+        S_ISREG(foreignMeta.st_mode));
+
+    // Shared / external container outside outerHome uses canonical absolute
+    // target and still shortens when the selected path is longer.
+    const std::string sharedGroup = fixture.root + "/SharedAppGroupWithVeryLongPathComponentForTest";
+    const std::string sharedData = sharedGroup + "/LiveContainerDataApplicationContainer";
+    fixture.MakeDirectory(sharedGroup);
+    fixture.MakeDirectory(sharedData);
+    std::string shortShared;
+    CHECK(EnsureShortHomeAlias(outer, sharedData, &shortShared) == 0);
+    CHECK(!shortShared.empty());
+    CHECK(shortShared.size() < sharedData.size());
+    fixture.Track(shortShared);
+    CHECK(!ReadLink(shortShared).empty() && ReadLink(shortShared).front() == '/');
+
+    // Already-short directory outside outerHome is left unaliased without
+    // creating any symlink in Library/h.
+    const std::string shortDir = fixture.root + "/s";
+    fixture.MakeDirectory(shortDir);
+    std::string shortUnchanged;
+    CHECK(EnsureShortHomeAlias(outer, shortDir, &shortUnchanged) == 0);
+    CHECK(shortUnchanged.empty());
+    if(DIR *dir = opendir(hDir.c_str())) {
+        struct stat shortDirMeta = {};
+        CHECK(stat(shortDir.c_str(), &shortDirMeta) == 0);
+        while(const dirent *entry = readdir(dir)) {
+            if(entry->d_name[0] == '.') continue;
+            const std::string p = hDir + "/" + entry->d_name;
+            struct stat st = {};
+            if(stat(p.c_str(), &st) == 0) {
+                CHECK(!(st.st_dev == shortDirMeta.st_dev &&
+                    st.st_ino == shortDirMeta.st_ino));
+            }
+        }
+        closedir(dir);
+    }
+
+    // Relocating outerHome keeps the relative alias working and reuses the
+    // same 8-hex filename.
+    const std::string movedOuter = fixture.root + "/OuterMoved";
+    const std::string aliasNameA = shortHome.substr(hDir.size() + 1);
+    CHECK(fixture.MoveDirectory(outer, movedOuter));
+    const std::string movedProfileA =
+        movedOuter + "/Documents/Data/Application/34AF355E-9F18-43BC-8DD3-E92B1C765632";
+    std::string movedShortHome;
+    CHECK(EnsureShortHomeAlias(movedOuter, movedProfileA, &movedShortHome) == 0);
+    CHECK(movedShortHome == movedOuter + "/Library/h/" + aliasNameA);
+    CHECK(ReadLink(movedShortHome) ==
+        "../../Documents/Data/Application/34AF355E-9F18-43BC-8DD3-E92B1C765632");
+}
+
 } // anonymous namespace
 
 int main() {
@@ -852,6 +994,7 @@ int main() {
     TestExecutableNamedBundleAlias();
     TestRelativeBundleComponents();
     TestManagedLegacyBundleLayout();
+    TestShortHomeAlias();
     TestEnvironmentSelection();
     TestEnvironmentFinalization();
     TestDyldPrintOptIn();

@@ -45,6 +45,12 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
     {"com.epicgames.ZenGarden", "LC32_JIT_CACHE_MB", "64"},
     /* Its renderer is Metal only (see LC32GuestMayUseMetal). */
     {"com.epicgames.ZenGarden", "LC32_METAL", "1"},
+    /* Cycloramic 4.9.2 (DMD panorama engine): struct pano copies
+     * Documents/DMDData/tmp into a fixed 128-byte buffer via memcpy(..., 128).
+     * LiveContainer's nested container path (~162 bytes) overflows it and
+     * truncates mid-UUID, crashing in fwrite/flockfile(NULL) when DMD spills
+     * frames to disk on the 3rd-4th shot. */
+    {"com.cycloramic", "LC32_SHORT_HOME", "1"},
 };
 
 static inline const char *LC32BuiltinGameSettingValue(

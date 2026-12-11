@@ -668,6 +668,8 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
         return value.length ? value : @"Real device";
     if([key isEqualToString:@"LC32_TRAIT_LAYOUT_FIX"])
         return [value hasPrefix:@"0"] ? @"Trait layout fix off" : @"Trait layout fix on";
+    if([key isEqualToString:@"LC32_SHORT_HOME"])
+        return [value hasPrefix:@"0"] ? @"Short home off" : @"Short home on";
     return key;
 }
 

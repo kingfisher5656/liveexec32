@@ -260,6 +260,131 @@ int EnsureLegacyBundleLayout(
         relativeTarget.c_str(), bundleMetadata);
 }
 
+int EnsureShortHomeAlias(
+        const std::string &outerHome,
+        const std::string &selectedHome,
+        std::string *shortHome) {
+    if(!shortHome) return EINVAL;
+    shortHome->clear();
+    if(outerHome.empty() || outerHome.front() != '/' || outerHome == "/" ||
+            selectedHome.empty() || selectedHome.front() != '/' ||
+            selectedHome == "/") {
+        return 0;
+    }
+
+    char resolvedOuter[PATH_MAX];
+    if(!realpath(outerHome.c_str(), resolvedOuter)) return errno;
+    if(resolvedOuter[1] == '\0') return 0;
+
+    char resolvedSelected[PATH_MAX];
+    if(!realpath(selectedHome.c_str(), resolvedSelected)) return errno;
+    if(resolvedSelected[1] == '\0') return 0;
+
+    DirectoryDescriptor outer{
+        open(resolvedOuter, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if(outer.value < 0) return errno;
+    DirectoryDescriptor selected{
+        open(resolvedSelected, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if(selected.value < 0) return errno;
+
+    struct stat outerMetadata = {};
+    struct stat selectedMetadata = {};
+    if(fstat(outer.value, &outerMetadata) != 0) return errno;
+    if(fstat(selected.value, &selectedMetadata) != 0) return errno;
+    if(outerMetadata.st_dev == selectedMetadata.st_dev &&
+            outerMetadata.st_ino == selectedMetadata.st_ino) {
+        return 0;
+    }
+
+    const std::string outerPath(resolvedOuter);
+    std::string emitOuter = outerPath;
+    static constexpr char PrivatePrefix[] = "/private";
+    if(emitOuter.rfind("/private/var/", 0) == 0) {
+        const std::string shorterOuter =
+            emitOuter.substr(sizeof(PrivatePrefix) - 1);
+        struct stat shorterMetadata = {};
+        if(stat(shorterOuter.c_str(), &shorterMetadata) == 0 &&
+                shorterMetadata.st_dev == outerMetadata.st_dev &&
+                shorterMetadata.st_ino == outerMetadata.st_ino) {
+            emitOuter = shorterOuter;
+        }
+    }
+    static constexpr std::size_t ShortAliasSuffixLength =
+        sizeof("/Library/h/00000000") - 1;
+    if(emitOuter.size() + ShortAliasSuffixLength >= selectedHome.size()) {
+        return 0;
+    }
+
+    DirectoryDescriptor library{
+        openat(outer.value, "Library",
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if(library.value < 0) return errno;
+
+    if(mkdirat(library.value, "h", 0755) != 0 && errno != EEXIST) return errno;
+    DirectoryDescriptor aliases{
+        openat(library.value, "h",
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if(aliases.value < 0) return errno;
+
+    const std::string selectedPath(resolvedSelected);
+    const bool insideOuter =
+        selectedPath.size() > outerPath.size() &&
+        selectedPath.compare(0, outerPath.size(), outerPath) == 0 &&
+        selectedPath[outerPath.size()] == '/';
+    const std::string hashInput = insideOuter ?
+        selectedPath.substr(outerPath.size() + 1) : selectedPath;
+    const std::string target = insideOuter ?
+        ("../../" + hashInput) : selectedPath;
+
+    std::uint32_t hash = 2166136261u;
+    for(const unsigned char byte : hashInput) {
+        hash ^= byte;
+        hash *= 16777619u;
+    }
+
+    auto matchesSelected = [&](const char *name) {
+        struct stat entry = {};
+        if(fstatat(aliases.value, name, &entry, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISLNK(entry.st_mode)) {
+            return false;
+        }
+        struct stat followed = {};
+        return fstatat(aliases.value, name, &followed, 0) == 0 &&
+            followed.st_dev == selectedMetadata.st_dev &&
+            followed.st_ino == selectedMetadata.st_ino;
+    };
+
+    std::string chosenName;
+    for(std::uint32_t attempt = 0; attempt < 16; ++attempt) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "%08x", hash + attempt);
+        if(symlinkat(target.c_str(), aliases.value, name) == 0) {
+            if(!matchesSelected(name)) {
+                (void)unlinkat(aliases.value, name, 0);
+                return ENOENT;
+            }
+            chosenName = name;
+            break;
+        }
+        if(errno != EEXIST) return errno;
+        if(matchesSelected(name)) {
+            chosenName = name;
+            break;
+        }
+    }
+    if(chosenName.empty()) return EEXIST;
+
+    const std::string candidate = emitOuter + "/Library/h/" + chosenName;
+    struct stat candidateMetadata = {};
+    if(stat(candidate.c_str(), &candidateMetadata) != 0) return errno;
+    if(candidateMetadata.st_dev != selectedMetadata.st_dev ||
+            candidateMetadata.st_ino != selectedMetadata.st_ino) {
+        return ENOENT;
+    }
+    *shortHome = candidate;
+    return 0;
+}
+
 EnvironmentSelection CollectEnvironment(char *const environment[]) {
     EnvironmentSelection selection;
     if(!environment) return selection;
