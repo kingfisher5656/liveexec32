@@ -448,6 +448,16 @@ void LC32PostMovieDidFinish(id player, NSInteger reason);
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 @end
 
+/* Stand-in container controller for an MPMoviePlayerController.view embedded
+ * inside a rootless UIWindow (no UIViewController anywhere in the window).
+ * Kept off the window's rootViewController so legacy rootless layout stays
+ * untouched, while giving MediaPlayer a parent for AVPlayerViewController. */
+@interface LC32EmbeddedMovieHostController : UIViewController
+@end
+
+@implementation LC32EmbeddedMovieHostController
+@end
+
 @implementation LC32LegacyMovieOverlayWindow
 - (void)lc32_skip:(UITapGestureRecognizer *)recognizer {
     if(recognizer.state != UIGestureRecognizerStateEnded) return;
@@ -1492,8 +1502,11 @@ void LC32InstallLegacyMoviePlayerPlayingNotification() {
 Class LC32MovieProxyClass;
 IMP LC32OriginalMovieProxyUpdateContainment;
 IMP LC32OriginalMovieProxyLayoutSubviews;
+IMP LC32OriginalMovieProxyRemoveFromSuperview;
 IMP LC32OriginalMoviePlayerView;
 const void *LC32MovieBackgroundAttachedKey = &LC32MovieBackgroundAttachedKey;
+const void *LC32MovieFallbackHostControllerKey =
+    &LC32MovieFallbackHostControllerKey;
 
 bool LC32ViewIsControllerRootView(UIView *view) {
     UIResponder *next = view.nextResponder;
@@ -1586,12 +1599,14 @@ void LC32FitMovieProxyPlaybackView(UIView *self, id player) {
     }
 }
 
-void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
+void LC32UpdateMovieProxyContainmentOnMain(UIView *self, SEL cmd,
                                            UIWindow *window,
-                                           UIView *superview) {
-    id player = [self respondsToSelector:@selector(controller)]
-        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller)) : nil;
-    if(superview && player &&
+                                           UIView *superview, id player,
+                                           bool leaving) {
+    UIWindow *effectiveWindow = window
+        ?: ([superview isKindOfClass:UIWindow.class]
+            ? (UIWindow *)superview : superview.window);
+    if(!leaving && superview && player &&
             [player respondsToSelector:@selector(hostingViewController)] &&
             [player respondsToSelector:@selector(setHostingViewController:)] &&
             !((id (*)(id, SEL))objc_msgSend)(
@@ -1601,10 +1616,21 @@ void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
         while(responder && ![responder isKindOfClass:UIViewController.class])
             responder = responder.nextResponder;
         /* A movie view added straight to a window (Prince of Persia Classic
-         * HD's main-menu loop, under its EAGLView) has no controller in its
-         * responder chain: the window's chain goes to the scene and app. */
-        if(!responder && [superview isKindOfClass:UIWindow.class])
-            responder = ((UIWindow *)superview).rootViewController;
+         * HD's main-menu loop, under its EAGLView) or to a subview inside a
+         * rooted window has no controller in its own responder chain. */
+        if(!responder && effectiveWindow)
+            responder = effectiveWindow.rootViewController;
+        /* A movie view embedded inside a rootless UIWindow (Hero of Sparta HD
+         * adds MPMoviePlayerController.view to its EAGLView with no root VC)
+         * still needs a hosting controller for current MediaPlayer to attach
+         * its AVPlayerViewController.view. */
+        if(!responder && effectiveWindow) {
+            LC32EmbeddedMovieHostController *fallback =
+                [LC32EmbeddedMovieHostController new];
+            objc_setAssociatedObject(self, LC32MovieFallbackHostControllerKey,
+                fallback, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            responder = fallback;
+        }
         if(responder) {
             ((void (*)(id, SEL, id))objc_msgSend)(player,
                 @selector(setHostingViewController:), responder);
@@ -1615,16 +1641,80 @@ void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
     }
     ((void (*)(id, SEL, id, id))LC32OriginalMovieProxyUpdateContainment)(
         self, cmd, window, superview);
+    if(leaving && player) {
+        UIViewController *fallback = objc_getAssociatedObject(
+            self, LC32MovieFallbackHostControllerKey);
+        if(fallback) {
+            if([player respondsToSelector:@selector(hostingViewController)] &&
+                    [player respondsToSelector:@selector(setHostingViewController:)] &&
+                    ((id (*)(id, SEL))objc_msgSend)(
+                        player, @selector(hostingViewController)) == fallback) {
+                ((void (*)(id, SEL, id))objc_msgSend)(player,
+                    @selector(setHostingViewController:), nil);
+            }
+            objc_setAssociatedObject(self, LC32MovieFallbackHostControllerKey,
+                nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
     LC32FitMovieProxyPlaybackView(self, player);
     /* A swallowed full-screen request (LC32KeepMovieInGameWindow) is settled
      * once the movie's view is in a window. The app may attach it only when
      * it presents the movie, after every other check ran (Asphalt 7). */
-    if(window && player &&
+    if(!leaving && effectiveWindow && player &&
             objc_getAssociatedObject(player, LC32MovieFullscreenRequestedKey)) {
         __weak id weakPlayer = player;
         dispatch_async(dispatch_get_main_queue(), ^{
             LC32TurnMovieInGameCanvas(weakPlayer);
         });
+    }
+}
+
+void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
+                                           UIWindow *window,
+                                           UIView *superview) {
+    id player = [self respondsToSelector:@selector(controller)]
+        ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller)) : nil;
+    const bool leaving = (self.superview && !superview) ||
+        (self.window && !window);
+    if(!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if(leaving ? (self.superview && self.window)
+                       : ((superview && self.superview != superview) ||
+                          (window && self.window != window)))
+                return;
+            LC32UpdateMovieProxyContainmentOnMain(
+                self, cmd, window, superview, player, leaving);
+        });
+        return;
+    }
+    LC32UpdateMovieProxyContainmentOnMain(
+        self, cmd, window, superview, player, leaving);
+}
+
+/* Legacy games that drive their render loop on a worker thread (Hero of Sparta
+ * HD's -[MoviePlayer freeMovie]) tear down MPMoviePlayerController.view with
+ * -removeFromSuperview off-main. Once AVPlayerViewController is attached,
+ * MediaPlayer's containment teardown asserts main thread and throws
+ * NSInternalInconsistencyException. Hop off-main removals to the main queue
+ * while retaining the controller until removal completes. */
+void LC32LegacyMovieProxyRemoveFromSuperview(UIView *self, SEL cmd) {
+    if(!NSThread.isMainThread) {
+        UIView *expectedSuperview = self.superview;
+        if(!expectedSuperview) return;
+        id player = [self respondsToSelector:@selector(controller)]
+            ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller)) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            (void)player;
+            if(self.superview == expectedSuperview)
+                [self removeFromSuperview];
+        });
+        return;
+    }
+    if(LC32OriginalMovieProxyRemoveFromSuperview) {
+        ((void (*)(id, SEL))LC32OriginalMovieProxyRemoveFromSuperview)(self, cmd);
+    } else if(LC32MovieProxyClass) {
+        struct objc_super sup = {self, class_getSuperclass(LC32MovieProxyClass)};
+        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, cmd);
     }
 }
 
@@ -1654,6 +1744,16 @@ void LC32InstallLegacyMovieProxyHook() {
                 method_getTypeEncoding(layout))) {
             LC32OriginalMovieProxyLayoutSubviews = method_setImplementation(
                 layout, (IMP)LC32LegacyMovieProxyLayoutSubviews);
+        }
+    }
+    Method remove = class_getInstanceMethod(
+        proxyClass, @selector(removeFromSuperview));
+    if(remove) {
+        if(!class_addMethod(proxyClass, @selector(removeFromSuperview),
+                (IMP)LC32LegacyMovieProxyRemoveFromSuperview,
+                method_getTypeEncoding(remove))) {
+            LC32OriginalMovieProxyRemoveFromSuperview = method_setImplementation(
+                remove, (IMP)LC32LegacyMovieProxyRemoveFromSuperview);
         }
     }
 }
