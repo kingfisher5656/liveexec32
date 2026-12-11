@@ -1018,8 +1018,10 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
             silent->mixerParameters[bus][k3DMixerParam_Enable] = 1.0f;
         }
     } else {
+        /* Real iOS RemoteIO exposes a valid default stream format immediately
+         * after instantiation; CRI Atom (e.g. Miku Flick/02) calls
+         * AudioUnitInitialize before setting StreamFormat and RenderCallback. */
         silent->format = LC32SilentAudioCanonicalFormat(2);
-        silent->format.mSampleRate = 0;
         silent->enableIO[1] = 1;
     }
     *outInstance = (AudioComponentInstance)silent;
@@ -1079,12 +1081,32 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
             pthread_mutex_unlock(&silent->mutex);
             return noErr;
         }
+        /* RemoteIO accepts StreamFormat on Input bus 0 after
+         * AudioUnitInitialize while stopped (CRI Atom initializes RemoteIO
+         * before configuring StreamFormat). Drop any idle pump prepared for
+         * the previous format so AudioOutputUnitStart rebuilds it cleanly. */
         if(inID == kAudioUnitProperty_StreamFormat &&
            inScope == kAudioUnitScope_Input && inElement == 0 &&
            inDataSize == sizeof(silent->format)) {
             if(silent->initialized || silent->renderThreadJoinable) {
-                pthread_mutex_unlock(&silent->mutex);
-                return kAudioUnitErr_Initialized;
+                if(__atomic_load_n(&silent->started, __ATOMIC_ACQUIRE) ||
+                   silent->connectedMixer) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return kAudioUnitErr_Initialized;
+                }
+                if(!LC32SilentAudioFormatIsValid(inData)) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return kAudioUnitErr_InvalidPropertyValue;
+                }
+                const OSStatus stopStatus = LC32SilentAudioStopLocked(silent);
+                if(stopStatus != noErr) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return stopStatus;
+                }
+                if(silent->disposed) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return kAudio_ParamError;
+                }
             }
             memcpy(&silent->format, inData, sizeof(silent->format));
             LC32SilentAudioUnit *oldMixer =
@@ -1123,7 +1145,6 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
                 memset(&silent->renderCallback, 0,
                     sizeof(silent->renderCallback));
                 silent->format = LC32SilentAudioCanonicalFormat(2);
-                silent->format.mSampleRate = 0;
                 pthread_mutex_unlock(&silent->mutex);
                 LC32SilentAudioRelease(oldMixer);
                 return noErr;

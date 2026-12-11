@@ -386,5 +386,59 @@ int main(void) {
         passed &= report_status("audio-unit-output-late-dispose",
             AudioComponentInstanceDispose(lateUnit));
     }
+
+    /* CRI Atom (e.g. Miku Flick/02) initializes RemoteIO before setting
+     * StreamFormat and SetRenderCallback. Verify default-format init,
+     * post-initialize StreamFormat update while stopped, rejection while
+     * running, and rendered buffer geometry matching the new format. */
+    AudioUnit postInitUnit = NULL;
+    passed &= report_status("audio-unit-output-post-init-new",
+        AudioComponentInstanceNew(component, &postInitUnit));
+    if(postInitUnit) {
+        OutputState postInitState = {
+            .unit = postInitUnit,
+            .callbackValid = 1,
+            .reentrantStopAttempted = 1,
+        };
+        AURenderCallbackStruct postInitCallback = {
+            .inputProc = render_callback,
+            .inputProcRefCon = &postInitState,
+        };
+        passed &= report_status("audio-unit-output-post-init-initialize",
+            AudioUnitInitialize(postInitUnit));
+        passed &= report_status("audio-unit-output-post-init-format",
+            AudioUnitSetProperty(postInitUnit, kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input, 0, &format, sizeof(format)));
+        passed &= report_status("audio-unit-output-post-init-callback",
+            AudioUnitSetProperty(postInitUnit,
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input, 0, &postInitCallback,
+                sizeof(postInitCallback)));
+        passed &= report_status("audio-unit-output-post-init-start",
+            AudioOutputUnitStart(postInitUnit));
+        const OSStatus runningFormatStatus = AudioUnitSetProperty(postInitUnit,
+            kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+            &format, sizeof(format));
+        const int runningFormatRejected =
+            runningFormatStatus == kAudioUnitErr_Initialized;
+        passed &= runningFormatRejected;
+        printf("audio-unit-output-post-init-running-format-rejected: %s (%d)\n",
+            runningFormatRejected ? "PASS" : "FAIL", (int)runningFormatStatus);
+        usleep(200000);
+        passed &= report_status("audio-unit-output-post-init-stop",
+            AudioOutputUnitStop(postInitUnit));
+        const uint32_t postInitCount = postInitState.callbackCount;
+        const int postInitRendered = postInitState.callbackValid &&
+            postInitCount >= 1 && postInitState.lastFrameCount == 1024;
+        passed &= postInitRendered;
+        printf("audio-unit-output-post-init-rendered: %s (callbacks=%u frames=%u)\n",
+            postInitRendered ? "PASS" : "FAIL", (unsigned)postInitCount,
+            (unsigned)postInitState.lastFrameCount);
+
+        passed &= report_status("audio-unit-output-post-init-uninitialize",
+            AudioUnitUninitialize(postInitUnit));
+        passed &= report_status("audio-unit-output-post-init-dispose",
+            AudioComponentInstanceDispose(postInitUnit));
+    }
     return !passed;
 }
