@@ -370,13 +370,15 @@ struct PooledNativeGuestJit {
 };
 static std::mutex pooledNativeGuestJitMutex;
 static PooledNativeGuestJit pooledNativeGuestJits[MaxNativeGuestProcessors];
-static constexpr size_t PrewarmedNativeGuestJits = 12;
+static constexpr size_t PrimaryPrewarmedNativeGuestJits = 12;
+static constexpr size_t GrowingPrewarmedNativeGuestJits = 32;
 static constexpr size_t DedicatedWorkqueueJits =
     MaxNativeGuestWorkqueueWorkers + 1;  // 4 ordinary + event manager
 static constexpr size_t FirstDedicatedWorkqueueId =
     MaxNativeGuestProcessors - DedicatedWorkqueueJits;
-static_assert(FirstDedicatedWorkqueueId > PrewarmedNativeGuestJits,
+static_assert(FirstDedicatedWorkqueueId > GrowingPrewarmedNativeGuestJits,
     "dedicated workqueue IDs must not overlap prewarmed pthread IDs");
+static constexpr size_t MaxLowCodeSlotReservation = 80;
 static std::atomic<size_t> dedicatedWorkqueueJitsReady{0};
 
 static std::mutex jit26TracedMonitorMutex;
@@ -535,18 +537,47 @@ static size_t NativeGuestJitCacheSize() {
  * elsewhere, for testing, and 2 does so as if the debugger had already left.
  */
 static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
+static constexpr size_t SecondaryWorkerJitCacheSize = size_t{4} << 20;
 static constexpr size_t InitialMainJitCacheSize = size_t{64} << 20;
 /*
- * StikDebug detaches about 90 seconds after the launch, and preparing a new
+ * StikDebug detaches about 90-140 seconds after launch, and preparing a new
  * region while it is still attached stops every thread (including CoreAudio)
  * for ~5 ms/MiB. Prepare spare worker caches at launch before audio starts,
- * and consume them first when a worker grows so neither early nor post-detach
- * worker growth stalls audio or thrashes an 8 MiB cache. LC32_JIT_SPARE_CACHES
+ * and consume them first when a worker grows (or when a post-detach worker
+ * overflows the prewarmed pthread pool) so neither early nor post-detach
+ * allocations stall audio, thrash, or trap with SIGTRAP. LC32_JIT_SPARE_CACHES
  * sets the number (0-8).
  */
 static constexpr long DefaultSpareJitCaches = 2;
 static void *mainJitGrowthReservation = nullptr;
 static size_t mainJitGrowthSize = 0;
+
+static size_t ParseClampedSizeEnv(
+        const char *name, size_t fallback, size_t minValue, size_t maxValue,
+        bool *wasSet = nullptr) {
+    if (wasSet != nullptr) {
+        *wasSet = false;
+    }
+    const char *value = getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return fallback;
+    }
+    char *end = nullptr;
+    const long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0') {
+        return fallback;
+    }
+    if (wasSet != nullptr) {
+        *wasSet = true;
+    }
+    return static_cast<size_t>(std::clamp<long>(
+        parsed, static_cast<long>(minValue), static_cast<long>(maxValue)));
+}
+
+static bool SimulatingDetachedJit26() {
+    const char *test = getenv("LC32_JIT_CACHE_GROW");
+    return test != nullptr && test[0] == '2';
+}
 
 static bool NativeGuestJitCachesGrow() {
     static const bool grow = [] {
@@ -574,8 +605,7 @@ static bool PrepareNativeGuestJitCacheGrowth(size_t size) {
     // holds for cooperative guest threads too, unlike the prewarm check.
     const bool needsDebugger =
         dualMapped && oaknut::detail::UsesJIT26PrepareRegion();
-    const char *test = getenv("LC32_JIT_CACHE_GROW");
-    const int traced = test != nullptr && test[0] == '2' ? 0
+    const int traced = SimulatingDetachedJit26() ? 0
         : needsDebugger ? HostProcessTraced() : 1;
     bool possible = traced == 1;
     if (possible && dualMapped) {
@@ -605,9 +635,17 @@ static void ApplyGrowingJitCache(
     config.prepare_code_cache_growth = PrepareNativeGuestJitCacheGrowth;
 }
 
-static size_t FirstWorkerJitCacheSize(size_t fullSize) {
-    return NativeGuestJitCachesGrow()
-        ? std::min(fullSize, InitialWorkerJitCacheSize) : fullSize;
+static size_t InitialWorkerCacheSizeForId(
+        size_t processorId, size_t fullSize) {
+    if (!NativeGuestJitCachesGrow()) {
+        return fullSize;
+    }
+    const size_t initial =
+        (processorId >= FirstDedicatedWorkqueueId ||
+         processorId <= PrimaryPrewarmedNativeGuestJits)
+            ? InitialWorkerJitCacheSize
+            : SecondaryWorkerJitCacheSize;
+    return std::min(fullSize, initial);
 }
 
 void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
@@ -617,6 +655,50 @@ void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
 
 static size_t DedicatedWorkqueueJitCacheSize() {
     return std::min(NativeGuestJitCacheSize(), size_t{16} << 20);
+}
+
+static size_t DedicatedWorkqueuePrewarmTarget() {
+    return ParseClampedSizeEnv(
+        "LC32_JIT_WQ_PREWARM", DedicatedWorkqueueJits, 0,
+        DedicatedWorkqueueJits);
+}
+
+static bool NativeGuestPthreadPrewarmOverride(size_t &overrideCount) {
+    bool wasSet = false;
+    const size_t parsed = ParseClampedSizeEnv(
+        "LC32_JIT_PTHREAD_PREWARM", 0, 0,
+        FirstDedicatedWorkqueueId - 1, &wasSet);
+    if (wasSet) {
+        overrideCount = parsed;
+    }
+    return wasSet;
+}
+
+static size_t PthreadPrewarmTarget() {
+    size_t overrideCount = 0;
+    if (NativeGuestPthreadPrewarmOverride(overrideCount)) {
+        return overrideCount;
+    }
+    return NativeGuestJitCachesGrow()
+        ? GrowingPrewarmedNativeGuestJits
+        : PrimaryPrewarmedNativeGuestJits;
+}
+
+static bool NativeGuestPthreadPrewarmEnabled() {
+    size_t unused = 0;
+    return NativeGuestThreadsEnabled() &&
+        (NativeGuestJitsNeedDebuggerPrepare() ||
+         NativeGuestPthreadPrewarmOverride(unused));
+}
+
+static long SpareJitCacheTarget(size_t size) {
+    if (!NativeGuestJitCachesGrow() || !NativeGuestJitUsesDualMapping() ||
+            size <= SecondaryWorkerJitCacheSize) {
+        return 0;
+    }
+    return static_cast<long>(ParseClampedSizeEnv(
+        "LC32_JIT_SPARE_CACHES",
+        static_cast<size_t>(DefaultSpareJitCaches), 0, 8));
 }
 
 /*
@@ -643,13 +725,19 @@ void ReserveNativeGuestJitAddressSpace() {
         if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
             return;
         }
-        long slots = oaknut::detail::UsesJIT26PrepareRegion() ? 40 : 0;
-        if (const char *value = getenv("LC32_JIT_LOW_SLOTS")) {
-            slots = std::clamp<long>(strtol(value, nullptr, 10), 0,
-                static_cast<long>(MaxNativeGuestProcessors));
-        }
-        if (slots <= 0) return;
         const size_t size = NativeGuestJitCacheSize();
+        long slots = 0;
+        if (oaknut::detail::UsesJIT26PrepareRegion()) {
+            const size_t planned =
+                PthreadPrewarmTarget() + DedicatedWorkqueuePrewarmTarget() +
+                static_cast<size_t>(SpareJitCacheTarget(size)) + 9;
+            slots = static_cast<long>(std::clamp<size_t>(
+                std::max<size_t>(48, planned), 40, MaxLowCodeSlotReservation));
+        }
+        slots = static_cast<long>(ParseClampedSizeEnv(
+            "LC32_JIT_LOW_SLOTS", static_cast<size_t>(slots), 0,
+            MaxLowCodeSlotReservation));
+        if (slots <= 0) return;
         const size_t reserved = oaknut::ReserveLowDualCodeBlockSlots(
             size, static_cast<size_t>(slots));
         fprintf(stderr,
@@ -657,16 +745,6 @@ void ReserveNativeGuestJitAddressSpace() {
             "(%zu MiB each) below 64 GiB\n",
             reserved, slots, size >> 20);
     });
-}
-
-static size_t DedicatedWorkqueuePrewarmTarget() {
-    size_t count = DedicatedWorkqueueJits;
-    if (const char *value = getenv("LC32_JIT_WQ_PREWARM")) {
-        const long parsed = strtol(value, nullptr, 10);
-        count = static_cast<size_t>(std::clamp<long>(
-            parsed, 0, static_cast<long>(DedicatedWorkqueueJits)));
-    }
-    return count;
 }
 
 size_t NativeGuestWorkqueueOrdinaryLimit() {
@@ -702,13 +780,10 @@ static bool PoolNativeGuestJit(
 }
 
 static void PrepareSpareJitCaches(size_t size) {
-    if (!NativeGuestJitCachesGrow() || !NativeGuestJitUsesDualMapping() ||
-            size <= InitialWorkerJitCacheSize) {
+    const long count = SpareJitCacheTarget(size);
+    if (count <= 0) {
         return;
     }
-    long count = DefaultSpareJitCaches;
-    if (const char *value = getenv("LC32_JIT_SPARE_CACHES"))
-        count = std::clamp<long>(strtol(value, nullptr, 10), 0, 8);
     long built = 0;
     // Preparing one without the debugger would kill the process.
     while (built < count &&
@@ -717,17 +792,15 @@ static void PrepareSpareJitCaches(size_t size) {
             oaknut::AddSpareDualCodeBlock(size)) {
         ++built;
     }
-    if (count > 0) {
-        fprintf(stderr,
-            "LC32: prepared %ld of %ld spare JIT caches (%zu MiB each)\n",
-            built, count, size >> 20);
-    }
+    fprintf(stderr,
+        "LC32: prepared %ld of %ld spare JIT caches (%zu MiB each)\n",
+        built, count, size >> 20);
 }
 
 static void PrewarmNativeGuestJits() {
     static std::once_flag once;
     std::call_once(once, [] {
-        const bool needPthreadPrewarm = NativeGuestJitsNeedDebuggerPrepare();
+        const bool needPthreadPrewarm = NativeGuestPthreadPrewarmEnabled();
         const bool needWorkqueuePrewarm = NativeGuestWorkqueuePartitionEnabled();
         if (!needPthreadPrewarm && !needWorkqueuePrewarm) {
             return;
@@ -736,7 +809,7 @@ static void PrewarmNativeGuestJits() {
         const size_t workqueueTarget =
             needWorkqueuePrewarm ? DedicatedWorkqueuePrewarmTarget() : 0;
         const size_t pthreadTarget =
-            needPthreadPrewarm ? PrewarmedNativeGuestJits : 0;
+            needPthreadPrewarm ? PthreadPrewarmTarget() : 0;
         const size_t plannedRegions = workqueueTarget + pthreadTarget;
         if (plannedRegions > 0) {
             fprintf(stderr,
@@ -746,13 +819,18 @@ static void PrewarmNativeGuestJits() {
 
         size_t pthreadBuilt = 0;
         size_t workqueueBuilt = 0;
+        size_t prewarmedBytes = 0;
         const size_t pthreadCacheSize = NativeGuestJitCacheSize();
         const size_t workqueueCacheSize = DedicatedWorkqueueJitCacheSize();
+        const bool needsDebugger = NativeGuestJitsNeedDebuggerPrepare();
 
         // Prewarm the small dedicated workqueue set first so tight memory
         // never starves the 5 workqueue slots behind the larger pthread set.
         if (needWorkqueuePrewarm) {
             for (size_t i = 0; i < workqueueTarget; ++i) {
+                if (needsDebugger && HostProcessTraced() != 1) {
+                    break;
+                }
                 const size_t id = FirstDedicatedWorkqueueId + i;
                 PooledNativeGuestJit parts;
                 if (!BuildNativeGuestJitParts(
@@ -766,6 +844,8 @@ static void PrewarmNativeGuestJits() {
                     continue;
                 }
                 ++workqueueBuilt;
+                prewarmedBytes +=
+                    InitialWorkerCacheSizeForId(id, workqueueCacheSize);
             }
             dedicatedWorkqueueJitsReady.store(
                 workqueueBuilt, std::memory_order_release);
@@ -776,6 +856,9 @@ static void PrewarmNativeGuestJits() {
                     id <= pthreadTarget &&
                         id < FirstDedicatedWorkqueueId;
                     ++id) {
+                if (needsDebugger && HostProcessTraced() != 1) {
+                    break;
+                }
                 PooledNativeGuestJit parts;
                 if (!BuildNativeGuestJitParts(
                         id, pthreadCacheSize, parts, /*isPrewarm=*/true)) {
@@ -788,6 +871,8 @@ static void PrewarmNativeGuestJits() {
                     continue;
                 }
                 ++pthreadBuilt;
+                prewarmedBytes +=
+                    InitialWorkerCacheSizeForId(id, pthreadCacheSize);
             }
         }
 
@@ -795,10 +880,7 @@ static void PrewarmNativeGuestJits() {
 
         fprintf(stderr,
             "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
-            pthreadBuilt, workqueueBuilt,
-            (pthreadBuilt * FirstWorkerJitCacheSize(pthreadCacheSize) +
-             workqueueBuilt *
-                 FirstWorkerJitCacheSize(workqueueCacheSize)) >> 20);
+            pthreadBuilt, workqueueBuilt, prewarmedBytes >> 20);
         if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
             fprintf(stderr,
                 "LC32: warning: only %zu dedicated workqueue JIT(s) prewarmed; "
@@ -815,7 +897,8 @@ static void PrewarmNativeGuestJits() {
 }
 
 void PrewarmNativeGuestJitsIfNeeded() {
-    if (NativeGuestWorkqueuePartitionEnabled()) {
+    if (NativeGuestWorkqueuePartitionEnabled() ||
+            NativeGuestPthreadPrewarmEnabled()) {
         PrewarmNativeGuestJits();
     }
 }
@@ -823,11 +906,47 @@ void PrewarmNativeGuestJitsIfNeeded() {
 static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
-    if (!isPrewarm && NativeGuestJitsNeedDebuggerPrepare()) {
+    const size_t initialSize =
+        InitialWorkerCacheSizeForId(processorId, codeCacheSize);
+    const bool dualMapped = NativeGuestJitUsesDualMapping();
+    const bool needsDebugger = NativeGuestJitsNeedDebuggerPrepare();
+    const bool simulateDetached = SimulatingDetachedJit26();
+    const int traced = simulateDetached ? 0
+        : needsDebugger ? HostProcessTraced() : 1;
+    const bool disallowTrap =
+        !isPrewarm && (simulateDetached || (needsDebugger && traced != 1));
+
+    struct PendingSpareGuard {
+        bool armed = false;
+        ~PendingSpareGuard() {
+            if (armed) {
+                oaknut::ReturnUnusedSpareForNextDualCodeBlock();
+            }
+        }
+    } pendingSpareGuard;
+
+    bool usingFullSizeSpare = false;
+    if (disallowTrap) {
+        if (dualMapped && oaknut::UseSpareForNextDualCodeBlock(codeCacheSize)) {
+            usingFullSizeSpare = true;
+            pendingSpareGuard.armed = true;
+            fprintf(stderr,
+                "LC32: worker JIT id=%zu using %zu MiB spare prepared at launch "
+                "(traced=%d t=%.1fs)\n",
+                processorId, codeCacheSize >> 20, traced,
+                NativeJitElapsedSeconds());
+        } else {
+            fprintf(stderr,
+                "LC32: refusing fresh worker JIT id=%zu "
+                "(traced=%d, no %zu MiB spare available, t=%.1fs)\n",
+                processorId, traced, codeCacheSize >> 20,
+                NativeJitElapsedSeconds());
+            return false;
+        }
+    } else if (!isPrewarm && needsDebugger) {
         fprintf(stderr,
             "LC32: fresh worker JIT id=%zu size=%zu MiB traced=%d t=%.1fs\n",
-            processorId, FirstWorkerJitCacheSize(codeCacheSize) >> 20,
-            HostProcessTraced(),
+            processorId, initialSize >> 20, traced,
             NativeJitElapsedSeconds());
     }
     parts.callbacks =
@@ -846,7 +965,9 @@ static bool BuildNativeGuestJitParts(
     LC32ApplyFastFP(config);
     LC32ApplyJitOptimizations(config);
     config.code_cache_size = codeCacheSize;
-    ApplyGrowingJitCache(config, InitialWorkerJitCacheSize);
+    if (!usingFullSizeSpare) {
+        ApplyGrowingJitCache(config, initialSize);
+    }
 
     DynarmicCallbacks32SetPageTable(
         parts.callbacks,
