@@ -61,6 +61,12 @@ u32 LC32GuestObjectForOwnedHostObjectAddress(u64 object);
 // Borrowed conversion; the native autorelease lifetime and reverse-mapping
 // pin supply ownership, without adding a paired guest/native autorelease.
 u32 LC32GuestObjectForBorrowedHostResult(id object);
+// Ties a borrowed opaque CF guest proxy to a native Objective-C owner's
+// lifetime via an associated anchor holding one paired native+guest reference,
+// preventing autorelease-pool expiry for Get-rule CF objects (such as
+// CFRunLoopRef owned by NSRunLoop).
+u32 LC32GuestObjectForBorrowedOpaqueCFWithOwner(
+    id hostOwner, const void *key, CFTypeRef object);
 // SVC 1019 host half. A non-sentinel result is an opaque pending-retain token.
 LC32HostWeakRetainResult LC32TryRetainHostWeakReference(u32 guest_object);
 // SVC 1021 commits or rolls back the token's exact native +1.

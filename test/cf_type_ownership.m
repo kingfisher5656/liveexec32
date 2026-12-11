@@ -3,7 +3,9 @@
 #import <CoreImage/CoreImage.h>
 #import <LC32/LC32.h>
 #import <objc/runtime.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <unistd.h>
 
 @interface NSObject (LC32CFTypeOwnershipTest)
 - (NSUInteger)LC32_retainCount;
@@ -209,8 +211,101 @@ static void testBorrowedLayerContextLifetime(void) {
     if(space) CGColorSpaceRelease(space);
 }
 
+struct LC32WorkerRunLoopResult {
+    CFRunLoopRef mainRunLoop;
+    uint32_t guestRunLoop;
+    BOOL distinctFromMain;
+    BOOL survivedPoolDrain;
+};
+
+static void *workerRunLoopThread(void *arg) {
+    struct LC32WorkerRunLoopResult *out = (struct LC32WorkerRunLoopResult *)arg;
+    CFRunLoopRef workerRL = NULL;
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    workerRL = CFRunLoopGetCurrent();
+    if(workerRL) {
+        out->guestRunLoop = (uint32_t)(uintptr_t)workerRL;
+        out->distinctFromMain = workerRL != out->mainRunLoop;
+        if(out->distinctFromMain) {
+            LC32CFTypeDeallocProbe *probe = [LC32CFTypeDeallocProbe new];
+            objc_setAssociatedObject((id)workerRL, &probeKey, probe,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [probe release];
+        }
+    }
+    [pool drain];
+    out->survivedPoolDrain = workerRL && out->guestRunLoop &&
+        LC32LookupHostMapping(out->guestRunLoop) != 0 &&
+        CFRunLoopGetCurrent() == workerRL;
+    return NULL;
+}
+
+static unsigned testBorrowedRunLoopLifetime(void) {
+    const unsigned baseline = deallocations;
+    CFReadStreamRef readStream = NULL;
+    CFWriteStreamRef writeStream = NULL;
+    CFStreamCreateBoundPair(kCFAllocatorDefault, &readStream, &writeStream, 64);
+
+    CFRunLoopRef rl = NULL;
+    CFRunLoopRef mainRL = NULL;
+    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+    rl = CFRunLoopGetCurrent();
+    mainRL = CFRunLoopGetMain();
+    if(readStream && rl) {
+        CFReadStreamScheduleWithRunLoop(readStream, rl, kCFRunLoopDefaultMode);
+    }
+    [pool drain];
+
+    const uint32_t rlGuest = (uint32_t)(uintptr_t)rl;
+    const BOOL mainSurvived = rl && mainRL && rl == mainRL &&
+        LC32LookupHostMapping(rlGuest) != 0 &&
+        CFRunLoopGetCurrent() == rl &&
+        CFRunLoopGetMain() == rl &&
+        [[NSRunLoop mainRunLoop] getCFRunLoop] == rl;
+    if(readStream && mainSurvived) {
+        CFReadStreamUnscheduleFromRunLoop(
+            readStream, rl, kCFRunLoopDefaultMode);
+    }
+    check("borrowed-runloop-survives-pool-drain",
+        readStream != NULL && mainSurvived);
+    if(readStream) CFRelease(readStream);
+    if(writeStream) CFRelease(writeStream);
+
+    struct LC32WorkerRunLoopResult worker = {mainRL, 0, NO, NO};
+    pthread_t thread = 0;
+    const BOOL spawned = pthread_create(
+        &thread, NULL, workerRunLoopThread, &worker) == 0;
+    if(spawned) pthread_join(thread, NULL);
+    check("worker-runloop-survives-pool-drain",
+        spawned && worker.survivedPoolDrain);
+
+    if(!spawned || !worker.distinctFromMain) {
+        return 0;
+    }
+
+    /* Host pthread TSD teardown (NSRunLoop -dealloc -> deferred anchor release)
+     * may finish shortly after guest pthread_join returns; drain in a bounded
+     * loop until the worker proxy mapping clears and its probe deallocates. */
+    BOOL released = NO;
+    for(unsigned attempt = 0; attempt < 200; ++attempt) {
+        @autoreleasepool {
+            CGColorSpaceRef trigger = CGColorSpaceCreatePattern(NULL);
+            if(trigger) CGColorSpaceRelease(trigger);
+        }
+        if(LC32LookupHostMapping(worker.guestRunLoop) == 0 &&
+                deallocations == baseline + 1) {
+            released = YES;
+            break;
+        }
+        usleep(5000);
+    }
+    check("worker-runloop-released-on-thread-exit", released);
+    return 1;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    unsigned expectedProbes = 16;
     @autoreleasepool {
         for(unsigned mode = 0; mode < 3; ++mode) testOwnedReferences(mode);
         if(!failures) {
@@ -219,10 +314,11 @@ int main(void) {
             testSharedSpaces();
             testCIContextCreateCGImage();
             testBorrowedLayerContextLifetime();
+            expectedProbes += testBorrowedRunLoopLifetime();
         }
         CGColorSpaceRelease(NULL);
         check("null-retain", CGColorSpaceRetain(NULL) == NULL);
     }
-    check("all-probes-destroyed-once", deallocations == 16);
+    check("all-probes-destroyed-once", deallocations == expectedProbes);
     return failures != 0;
 }

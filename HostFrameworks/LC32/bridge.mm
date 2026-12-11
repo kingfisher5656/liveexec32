@@ -6949,6 +6949,23 @@ static void LC32DrainDeferredGuestPinReleases() {
 }
 @end
 
+@interface LC32OwnedGuestObjectAnchor : NSObject {
+@public
+    u32 guestObject;
+}
+@end
+
+@implementation LC32OwnedGuestObjectAnchor
+- (void)dealloc {
+    if(guestObject) {
+        LC32ReleaseGuestOrdinaryOwnership(guestObject);
+    }
+#if !__has_feature(objc_arc)
+    [super dealloc];
+#endif
+}
+@end
+
 static void LC32ScheduleGuestAutoreleaseNow(
         id __unsafe_unretained hostObject, u32 guestObject) {
     if(!guestObject) return;
@@ -8036,6 +8053,45 @@ u32 LC32GuestObjectForBorrowedHostResult(id hostObject) {
     const u32 guestObject = [hostObject guest_self];
     LC32OperationTraceLiveObject(
         "borrowed-result", hostObject, guestObject);
+    return guestObject;
+}
+
+extern "C" u32 LC32GuestObjectForBorrowedOpaqueCFWithOwner(
+        id hostOwner, const void *key, CFTypeRef object) {
+    if(!object) return 0;
+    if(!hostOwner || !key) return [(id)object guest_self];
+
+    LC32OwnedGuestObjectAnchor *replaced = nil;
+    u32 guestObject = 0;
+    @synchronized(hostOwner) {
+        LC32OwnedGuestObjectAnchor *existing =
+            objc_getAssociatedObject(hostOwner, key);
+        const u32 currentGuest = [(id)object guest_selfOrNull];
+        if(existing && existing->guestObject &&
+                existing->guestObject == currentGuest) {
+            return existing->guestObject;
+        }
+
+        guestObject = LC32GuestObjectForOwnedHostObject(CFRetain(object));
+        if(!guestObject) return 0;
+
+        LC32OwnedGuestObjectAnchor *anchor = [LC32OwnedGuestObjectAnchor new];
+        anchor->guestObject = guestObject;
+        replaced = existing;
+#if !__has_feature(objc_arc)
+        [replaced retain];
+#endif
+        objc_setAssociatedObject(hostOwner, key, anchor,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#if !__has_feature(objc_arc)
+        [anchor release];
+#endif
+    }
+#if !__has_feature(objc_arc)
+    [replaced release];
+#else
+    replaced = nil;
+#endif
     return guestObject;
 }
 

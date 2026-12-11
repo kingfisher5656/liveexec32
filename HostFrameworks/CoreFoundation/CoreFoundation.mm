@@ -1214,6 +1214,24 @@ u32 GuestVisibleURLString(CFURLRef url) {
     }
 }
 
+char kGuestRunLoopAnchorKey;
+
+u32 GuestForBorrowedRunLoop(bool mainRunLoop) {
+    CFRunLoopRef runLoop = nullptr;
+    @autoreleasepool {
+        NSRunLoop *owner = mainRunLoop
+            ? [NSRunLoop mainRunLoop] : [NSRunLoop currentRunLoop];
+        runLoop = owner
+            ? [owner getCFRunLoop]
+            : (mainRunLoop ? CFRunLoopGetMain() : CFRunLoopGetCurrent());
+        if(owner && runLoop) {
+            return LC32GuestObjectForBorrowedOpaqueCFWithOwner(
+                owner, &kGuestRunLoopAnchorKey, runLoop);
+        }
+    }
+    return runLoop ? [(id)runLoop guest_self] : 0;
+}
+
 } // namespace
 
 __BEGIN_DECLS
@@ -2445,16 +2463,12 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
                 (!guestPackageCreator ||
                     WriteGuestValue(guestPackageCreator, packageCreator));
         }
-        case LC32CoreFoundationOpRunLoopGetMain: {
+        case LC32CoreFoundationOpRunLoopGetMain:
             if(!RequireSlots(call, 0)) return 0;
-            CFRunLoopRef runLoop = CFRunLoopGetMain();
-            return runLoop ? [(id)runLoop guest_self] : 0;
-        }
-        case LC32CoreFoundationOpRunLoopGetCurrent: {
+            return GuestForBorrowedRunLoop(true);
+        case LC32CoreFoundationOpRunLoopGetCurrent:
             if(!RequireSlots(call, 0)) return 0;
-            CFRunLoopRef runLoop = CFRunLoopGetCurrent();
-            return runLoop ? [(id)runLoop guest_self] : 0;
-        }
+            return GuestForBorrowedRunLoop(false);
         case LC32CoreFoundationOpRunLoopAddCommonMode: {
             if(!RequireSlots(call, 2)) return 0;
             CFRunLoopRef runLoop = SlotHostObject<CFRunLoopRef>(call, 0);
