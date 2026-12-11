@@ -992,13 +992,16 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
          * Combat 4 draws landscape into a rootless portrait window sized
          * from the screen, which only the classic screen turns. RAGE HD
          * hard-codes a 1024-point-wide iPad movie view. RoomBreak 4 enters
-         * iPad mode only when CCDirector.winSize is 1024x768 at launch. */
+         * iPad mode only when CCDirector.winSize is 1024x768 at launch.
+         * Ancient War 2 hard-codes a 1024x768 iPad view, video ad frame, and
+         * touch coordinate scaling. */
         const bool knownClassic =
             [identifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [identifier isEqualToString:@"com.gameloft.9mm"] ||
             [identifier isEqualToString:@"com.gameloft.ModernCombat4"] ||
             [identifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
             [identifier isEqualToString:@"kr.gameday.RoomBreaknewGlobal"] ||
+            [identifier isEqualToString:@"com.trinitigame.ancientwar2"] ||
             ([identifier isEqualToString:@"com.epicgames.ZenGarden"] &&
              !LC32UIKitIPadScreenIsClassicHeight());
         bool classicAllowed;

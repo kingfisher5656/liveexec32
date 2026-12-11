@@ -84,6 +84,11 @@ inline const LC32GameProfile *LC32CurrentGameProfile() {
          * swallowing all menu touches and the stale AVPlayerViewController turns
          * black when system volume changes. */
         { "com.capcommobile.1942", nullptr, 0, 0, false, false, true },
+        /* Ancient War 2 (Triniti, SDK 5.1): XAdVideoViewController's Skip/Buy
+         * and foreground handlers only send -[_moviePlayer stop] and wait for
+         * DidFinish (movieFinishedCallBack) to remove the ad view and resume
+         * the paused game loop via RunGameWithFlag:YES. */
+        { "com.trinitigame.ancientwar2", nullptr, 0, 0, false, false, true },
     };
     static const LC32GameProfile none = {};
     static std::atomic<const LC32GameProfile *> cached{nullptr};

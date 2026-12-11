@@ -96,8 +96,8 @@ static LC32Setting *LC32ClassicIPadSetting(void) {
     setting.exactOn = YES;
     setting.points = @[
         LC32Point(@"Get it by default",
-            @"iPad-only games, 9mm, Modern Combat 4, RAGE HD, RoomBreak 4, "
-            "Zuma's Revenge HD, and Zen Garden on smaller iPads"),
+            @"iPad-only games, 9mm, Ancient War 2, Modern Combat 4, RAGE HD, "
+            "RoomBreak 4, Zuma's Revenge HD, and Zen Garden on smaller iPads"),
         LC32Point(@"Can break with it",
             @"games that scale to any screen size (Unity games such as Air "
             "Mail)"),
