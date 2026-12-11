@@ -537,7 +537,10 @@ static size_t NativeGuestJitCacheSize() {
  * elsewhere, for testing, and 2 does so as if the debugger had already left.
  */
 static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
-static constexpr size_t SecondaryWorkerJitCacheSize = size_t{4} << 20;
+// Dynarmic keeps a 2 MiB reserve before requesting a clear/growth, so 6 MiB
+// gives 4 MiB usable (vs 2 MiB at 4 MiB, where a ~2.7 MiB loader thread
+// overflows and consumes a full-size launch spare).
+static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
 static constexpr size_t InitialMainJitCacheSize = size_t{64} << 20;
 /*
  * StikDebug detaches about 90-140 seconds after launch, and preparing a new
@@ -711,15 +714,23 @@ static long SpareJitCacheTarget(size_t size) {
  * reservations cost no memory. LC32_JIT_LOW_SLOTS overrides the count (0 turns
  * it off); with DYNARMIC_DUAL_MAPPED=1 it also exercises the path elsewhere.
  */
-void ReserveNativeGuestJitAddressSpace() {
+static void ReserveMainGuestJitGrowthAddressSpace() {
     static std::once_flag once;
     std::call_once(once, [] {
         (void)NativeJitElapsedSeconds();
-        // The main JIT's larger region cannot come from a slot.
+        // The main JIT's larger region cannot come from a slot; reserve it
+        // before worker prewarms fragment the low 64 GiB address space.
         if (mainJitGrowthSize != 0 && NativeGuestJitUsesDualMapping()) {
             mainJitGrowthReservation =
                 oaknut::ReserveLowDualCodeBlock(mainJitGrowthSize);
         }
+    });
+}
+
+void ReserveNativeGuestJitAddressSpace() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ReserveMainGuestJitGrowthAddressSpace();
         // Only worker JITs take slots, and only dual-mapped code blocks use
         // them (oaknut::ConfigurableCodeBlock makes the same choice).
         if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
@@ -728,11 +739,31 @@ void ReserveNativeGuestJitAddressSpace() {
         const size_t size = NativeGuestJitCacheSize();
         long slots = 0;
         if (oaknut::detail::UsesJIT26PrepareRegion()) {
-            const size_t planned =
-                PthreadPrewarmTarget() + DedicatedWorkqueuePrewarmTarget() +
-                static_cast<size_t>(SpareJitCacheTarget(size)) + 9;
-            slots = static_cast<long>(std::clamp<size_t>(
-                std::max<size_t>(48, planned), 40, MaxLowCodeSlotReservation));
+            if (NativeGuestJitCachesGrow()) {
+                // Launch prewarms (workqueues, spares, pthreads) already took
+                // exact-sized mappings below 64 GiB. Reserve runtime slots for
+                // post-launch growths beyond the spares, overflow pthreads, and
+                // any shortfall if prewarm targets were lowered via env vars.
+                const size_t pthreadShortfall =
+                    NativeGuestPthreadPrewarmEnabled() &&
+                        PthreadPrewarmTarget() < GrowingPrewarmedNativeGuestJits
+                    ? GrowingPrewarmedNativeGuestJits - PthreadPrewarmTarget()
+                    : 0;
+                const size_t wqShortfall =
+                    NativeGuestWorkqueuePartitionEnabled() &&
+                        DedicatedWorkqueuePrewarmTarget() < DedicatedWorkqueueJits
+                    ? DedicatedWorkqueueJits - DedicatedWorkqueuePrewarmTarget()
+                    : 0;
+                const size_t planned = 12 + pthreadShortfall + wqShortfall;
+                slots = static_cast<long>(std::clamp<size_t>(
+                    planned, 12, MaxLowCodeSlotReservation));
+            } else {
+                const size_t planned =
+                    PthreadPrewarmTarget() + DedicatedWorkqueuePrewarmTarget() +
+                    static_cast<size_t>(SpareJitCacheTarget(size)) + 9;
+                slots = static_cast<long>(std::clamp<size_t>(
+                    std::max<size_t>(48, planned), 40, MaxLowCodeSlotReservation));
+            }
         }
         slots = static_cast<long>(ParseClampedSizeEnv(
             "LC32_JIT_LOW_SLOTS", static_cast<size_t>(slots), 0,
@@ -851,6 +882,10 @@ static void PrewarmNativeGuestJits() {
                 workqueueBuilt, std::memory_order_release);
         }
 
+        // Prepare full-size spares ahead of the pthread pool so secondary
+        // prewarms can never starve cache growth or post-detach overflow.
+        PrepareSpareJitCaches(pthreadCacheSize);
+
         if (needPthreadPrewarm) {
             for (size_t id = 1;
                     id <= pthreadTarget &&
@@ -875,8 +910,6 @@ static void PrewarmNativeGuestJits() {
                     InitialWorkerCacheSizeForId(id, pthreadCacheSize);
             }
         }
-
-        PrepareSpareJitCaches(pthreadCacheSize);
 
         fprintf(stderr,
             "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
@@ -903,6 +936,20 @@ void PrewarmNativeGuestJitsIfNeeded() {
     }
 }
 
+void InitializeNativeGuestJitPools() {
+    ReserveMainGuestJitGrowthAddressSpace();
+    if (NativeGuestJitCachesGrow()) {
+        // Prewarm before reserving full-size low slots: each 6-8 MiB prewarmed
+        // JIT would otherwise tie up an entire 32-64 MiB slot in the limited
+        // low-64 GiB address space on iOS 26/27 and starve spares and growth.
+        PrewarmNativeGuestJitsIfNeeded();
+        ReserveNativeGuestJitAddressSpace();
+    } else {
+        ReserveNativeGuestJitAddressSpace();
+        PrewarmNativeGuestJitsIfNeeded();
+    }
+}
+
 static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
@@ -925,6 +972,15 @@ static bool BuildNativeGuestJitParts(
         }
     } pendingSpareGuard;
 
+    struct PendingLowBlockGuard {
+        bool armed = false;
+        ~PendingLowBlockGuard() {
+            if (armed) {
+                oaknut::CancelNextDualCodeBlockReservation();
+            }
+        }
+    } pendingLowBlockGuard;
+
     bool usingFullSizeSpare = false;
     if (disallowTrap) {
         if (dualMapped && oaknut::UseSpareForNextDualCodeBlock(codeCacheSize)) {
@@ -943,6 +999,14 @@ static bool BuildNativeGuestJitParts(
                 NativeJitElapsedSeconds());
             return false;
         }
+    } else if (isPrewarm && dualMapped && needsDebugger) {
+        if (!oaknut::ReserveNextLowDualCodeBlock(initialSize)) {
+            fprintf(stderr,
+                "LC32: stopping JIT26 prewarm at id=%zu: no %zu MiB region below 64 GiB\n",
+                processorId, initialSize >> 20);
+            return false;
+        }
+        pendingLowBlockGuard.armed = true;
     } else if (!isPrewarm && needsDebugger) {
         fprintf(stderr,
             "LC32: fresh worker JIT id=%zu size=%zu MiB traced=%d t=%.1fs\n",

@@ -699,6 +699,7 @@ void JoinNativeGuestJit(NativeGuestJit *runtime);
 void ReserveNativeGuestJitAddressSpace();
 void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config);
 void PrewarmNativeGuestJitsIfNeeded();
+void InitializeNativeGuestJitPools();
 void StartJit26TracedMonitorIfNeeded();
 void StopJit26TracedMonitor();
 size_t NativeGuestWorkqueueOrdinaryLimit();

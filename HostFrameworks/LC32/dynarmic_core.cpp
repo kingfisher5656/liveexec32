@@ -301,8 +301,7 @@ bool Dynarmic_nativeInitialize() {
         RegisterGuestVmEpochParticipant(
             &mainGuestVmParticipant);
     }
-    ReserveNativeGuestJitAddressSpace();
-    PrewarmNativeGuestJitsIfNeeded();
+    InitializeNativeGuestJitPools();
     nativeLifecycleState =
         NativeLifecycleState::Running;
     StartJit26TracedMonitorIfNeeded();
