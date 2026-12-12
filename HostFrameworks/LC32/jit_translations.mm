@@ -124,9 +124,9 @@ void MonitorTick() {
     if (ticks != 1 && ticks != 3 && ticks != 12) return;
     const auto snapshot = bank->Inspect();
     if (trace)
-        fprintf(stderr, "LC32LAUNCH translations blocks=%zu bytes=%zu diskHits=%zu sharedHits=%zu localHits=%zu rejected=%zu\n",
+        fprintf(stderr, "LC32LAUNCH translations blocks=%zu bytes=%zu diskHits=%zu sharedHits=%zu localHits=%zu rejected=%zu batches=%zu ahead=%zu\n",
             snapshot.blocks, snapshot.bytes, snapshot.disk_hits, snapshot.shared_hits,
-            snapshot.local_hits, snapshot.rejected);
+            snapshot.local_hits, snapshot.rejected, snapshot.batches, snapshot.ahead);
 
     // Capture launch, then allow a slow title to reach its menu. No disk
     // traffic from the compiler, no saving while the game is shutting down.

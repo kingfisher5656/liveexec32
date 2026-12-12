@@ -458,6 +458,21 @@ public:
         return false;
     }
 
+    bool MemoryReadCodeForReplay(u32 vaddr, u32 *words, size_t count) override {
+#if TRACE_BRANCH
+        return false;
+#else
+        static const bool enabled = [] {
+            const char *value = getenv("LC32_JIT_BATCH");
+            return !value || strcmp(value, "1") == 0;
+        }();
+        if (!enabled || !ReadGuestReplayCode(vaddr, words, count)) return false;
+        for (size_t i = 0; i < count; ++i)
+            words[i] = SubstituteGuestCode(vaddr + static_cast<u32>(i * 4), words[i]);
+        return true;
+#endif
+    }
+
     std::optional<uint32_t> MemoryReadCode(u32 vaddr) override {
 #if TRACE_BRANCH
         static u32 lastRead;

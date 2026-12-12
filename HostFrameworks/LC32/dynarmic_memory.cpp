@@ -1001,6 +1001,20 @@ bool guest_memory_range_has_permissions(
     return true;
 }
 
+// Copy a single page's instruction words under one VM lock. Never retain
+// a host pointer past the lock or authorize read-ahead on writable code.
+// Later debugger writes and protection changes still invalidate the JIT.
+bool ReadGuestReplayCode(u32 address, u32 *words, size_t count) {
+    const size_t offset = address & DYN_PAGE_MASK;
+    if ((address & 3) || !count || count > (DYN_PAGE_SIZE - offset) / sizeof(u32))
+        return false;
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    const char *page = get_memory_page_with_permissions_locked(address, PROT_EXEC);
+    if (!page || (guestMemoryLookupCache.permissions & PROT_WRITE)) return false;
+    memcpy(words, page + offset, count * sizeof(u32));
+    return true;
+}
+
 bool read_guest_memory_with_permissions(
         u64 address, void *destination, size_t size,
         int requiredPermissions) {

@@ -106,9 +106,9 @@ memory. The runtime and games run in the same host process and may share
 Keychain access. Authentication does not isolate a hostile guest. The
 reader verifies a private copy before indexing any records. A framework
 UUID, game identity, executable generation or code generation option
-change invalidates the snapshot. Every replay checks the current
-execute permission and guest instruction words, including game fixes,
-through the normal fetch callback. A difference triggers compilation.
+change invalidates the snapshot. Every replay checks the current execute permission and guest instruction
+words, including game fixes. A mismatch on the requested block triggers
+compilation. The first launch after an update rebuilds its snapshot.
 
 The launch log reports restored blocks, snapshot bytes and cumulative
 hits. `diskHits` counts installations from a previous launch. `sharedHits`
@@ -117,6 +117,33 @@ counts installations from a different processor this session, while
 `rejected` counts changed or inaccessible source words. A block used
 by several JITs can contribute more than one hit. These counts exclude
 dispatches to code already installed in a JIT.
+
+### Batched replay
+
+With translation reuse enabled, a JIT can install up to 16 directly linked
+blocks together. It follows consecutive translations from the same JIT
+in the order they were recorded. All must be on the same executable,
+non-writable 4 KiB guest page. The host checks each block's instruction
+words under the VM lock and applies the same instruction substitutions
+as a normal fetch. It retains no guest memory pointer. A missing or
+changed successor ends the batch. Already installed blocks keep their
+usual invalidation and debugger behavior.
+
+Read-ahead stops at 8 KiB of native code, in the last quarter of the
+cache or near the growth reserve. Larger individual blocks still install
+on demand. Single stepping, writable code, instructions crossing a page
+and branch tracing use scalar checks. The JIT links copies in its private
+cache and synchronizes the instruction cache once for the new range.
+Patches to distant older blocks are synchronized separately.
+
+The log's `batches` counts groups of at least two blocks. `ahead` counts
+the extra installations, which are also included in the hit counts. A
+branch can take another path, so some installed code may never execute.
+For a comparison, use `LC32_JIT_BATCH=0` in the game's environment file
+to disable read-ahead and use scalar checks. The compact worker policy,
+packed relocation handling and translation bank remain active. Remove
+the override to restore the default. Watch cache growth and clears as
+well as timing.
 
 ## Measuring
 
@@ -143,7 +170,9 @@ Run `gmake -C test check-jit-launch check-jit-snapshot` for host tests.
 The AArch64 Dynarmic tests tagged `[compact]` check capacity, ARM and
 Thumb boundaries, retry, growth and clearing. Tests tagged `[templates]`
 exercise native replay, relinking, concurrent clears, changed permissions,
-Thumb fetches and CP15. On a test host, explicit `LC32_JIT_ADAPTIVE=1` plus `DYNARMIC_DUAL_MAPPED=1`,
+Thumb fetches and CP15. The `[batch]` tests cover chain limits, permission
+and page boundaries, invalidation, stepping, snapshots and private clears
+across concurrent workers. On a test host, explicit `LC32_JIT_ADAPTIVE=1` plus `DYNARMIC_DUAL_MAPPED=1`,
 `LC32_JIT_WQ_PARTITION=1`, and `LC32_JIT_CACHE_GROW=2` exercises learning
 with simulated detach. Supply an app with a bundle ID and an isolated guest
 home with a Library directory. Simulator runs omit debugger page preparation.
