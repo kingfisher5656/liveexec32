@@ -358,6 +358,8 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
         if([shipped isKindOfClass:NSDictionary.class]) {
             [shipped enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
                 if(![key isKindOfClass:NSString.class]) return;
+                // Keep inherited values consistent with LoadBundleEnvironment.
+                if([key isEqualToString:@"LC32_JIT_TRANSLATIONS"]) return;
                 if([value isKindOfClass:NSString.class]) environment[key] = value;
                 else if([value respondsToSelector:@selector(stringValue)])
                     environment[key] = [value stringValue];

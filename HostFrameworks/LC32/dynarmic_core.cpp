@@ -1,4 +1,5 @@
 #include "jit_launch.h"
+#include "jit_translations.h"
 #include "lc32_profile.h"
 #include "dynarmic_internal.h"
 #include "darwin_file_syscalls.h"
@@ -291,6 +292,7 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
+        if (NativeGuestThreadsEnabled()) LC32Translations::Start(config);
         LC32Launch::Mark("main-jit-start");
         threadHandle.jit = new Dynarmic::A32::Jit(config);
         LC32Launch::Mark("main-jit-ready");

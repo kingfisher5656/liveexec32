@@ -1,4 +1,5 @@
 #include "jit_launch.h"
+#include "jit_translations.h"
 #include "lc32_profile.h"
 #include <stdio.h>
 #include <TargetConditionals.h>
@@ -1321,7 +1322,10 @@ void LoadBundleEnvironment(const char *guestExecutable, std::string &identifier)
                     } else {
                         return;
                     }
-                    SetEnvironmentDefault(name, text, "Info.plist");
+                    // Native code persistence is a launcher decision. An
+                    // imported game's plist cannot opt the host into it.
+                    if (name != "LC32_JIT_TRANSLATIONS")
+                        SetEnvironmentDefault(name, text, "Info.plist");
                 }, nullptr);
         }
         identifier = StringFromCFString(
@@ -1394,6 +1398,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     LoadUserEnvironmentFile(argv[1]);
     LoadUserEnvironmentFile(argv[0]);
     LC32Launch::Begin(launchStart, configuredGuestHome, identifier, argv[1]);
+    LC32Translations::Configure(configuredGuestHome, identifier, argv[1]);
     LC32ProfileInitialize();
 
 #if TARGET_OS_SIMULATOR

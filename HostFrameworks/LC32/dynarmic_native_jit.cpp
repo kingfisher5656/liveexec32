@@ -1,5 +1,6 @@
 #include "dynarmic_internal.h"
 #include "jit_launch.h"
+#include "jit_translations.h"
 
 #include <utility>
 #include <oaknut/dual_code_block.hpp>
@@ -453,6 +454,7 @@ static void *RunJit26TracedMonitor(void *) {
             }
         }
         LC32Launch::MonitorTick();
+        LC32Translations::MonitorTick();
         const int traced = HostProcessTraced();
         if (traced != lastTraced) {
             fprintf(stderr,
@@ -466,7 +468,7 @@ static void *RunJit26TracedMonitor(void *) {
 }
 
 void StartJit26TracedMonitorIfNeeded() {
-    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active()) {
+    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() && !LC32Translations::Active()) {
         return;
     }
     (void)NativeJitElapsedSeconds();
@@ -1044,6 +1046,7 @@ static bool BuildNativeGuestJitParts(
         DynarmicCallbacks32UserCallbacks(parts.callbacks);
     config.coprocessors[15] = DynarmicCallbacks32CP15(parts.callbacks);
     config.processor_id = processorId;
+    LC32Translations::Attach(config);
     if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId)
         config.report_code_cache_usage = LC32Launch::Observe;
     config.global_monitor = sharedHandle.monitor;

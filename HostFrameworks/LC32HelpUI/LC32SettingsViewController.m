@@ -561,6 +561,10 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 @"On supported devices, learns cache sizes during play to speed up "
                 "later launches. Turn off if a game starts stuttering.",
                 YES, NO, @"1", @"0"),
+            LC32ChoiceSetting(@"LC32_JIT_TRANSLATIONS", @"Reuse JIT Translations",
+                @"Share compiled blocks between game threads. Disk mode also "
+                "keeps up to 32 MB per game for later launches. Use only with trusted games.",
+                @[@[@"Shared memory", NSNull.null], @[@"Memory and disk", @"disk"], @[@"Off", @"0"]]),
             LC32SwitchSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Faster translated game code for atomics, NEON/VFP, "
                 "register pushes and branches. Turn off only if a game "
@@ -623,6 +627,10 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
                 @"Learn cache sizes for later launches. Some demanding games "
                 "always keep the standard allocation.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
+            LC32ChoiceSetting(@"LC32_JIT_TRANSLATIONS", @"Reuse JIT Translations",
+                @"Disk mode saves compiled blocks for the next launch. "
+                "Use only with trusted games.",
+                @[inherit, @[@"Shared memory", @"shared"], @[@"Memory and disk", @"disk"], @[@"Off", @"0"]]),
             LC32ChoiceSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Turn off only if this game misbehaves with them.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
@@ -670,6 +678,10 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
         return [value hasPrefix:@"0"] ? @"Fast FP off" : @"Fast FP on";
     if([key isEqualToString:@"LC32_JIT_ADAPTIVE"])
         return [value hasPrefix:@"0"] ? @"Adaptive JIT off" : @"Adaptive JIT on";
+    if([key isEqualToString:@"LC32_JIT_TRANSLATIONS"]) {
+        if([value isEqualToString:@"disk"]) return @"JIT memory and disk";
+        return [value isEqualToString:@"shared"] ? @"JIT sharing" : @"JIT reuse off";
+    }
     if([key isEqualToString:@"LC32_JIT_OPT"])
         return [value hasPrefix:@"0"] ? @"JIT fast paths off" : @"JIT fast paths on";
     if([key isEqualToString:@"LC32_JIT_CACHE_MB"])

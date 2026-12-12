@@ -60,7 +60,7 @@ endif
 
 LiveExec32Shared_FILES = \
 	arm64_outline_atomics.c \
-	lc32_profile.cpp jit_launch.cpp guest_yield_backoff.cpp \
+	lc32_profile.cpp jit_launch.cpp jit_snapshot.cpp jit_translations.mm guest_yield_backoff.cpp \
 	LiveExec32Shared.cpp guest_bootstrap.cpp debugger_server.cpp \
 	crash_exception.mm guest_dispatch.mm guest_timer_queue.cpp guest_timers.cpp \
 	arm_dynarmic_cp15.cpp dynarmic.cpp dynarmic_syscalls.cpp \
@@ -93,6 +93,7 @@ LiveExec32Shared_CFLAGS = \
 LiveExec32Shared_CCFLAGS = -std=c++17
 arm64_outline_atomics.c_CFLAGS = -mno-outline-atomics -fno-lto
 dynarmic_native_jit.cpp_CFLAGS = -I$(DYNARMIC_ROOT)/externals/oaknut/include
+jit_translations.mm_CFLAGS = -fobjc-arc
 crash_exception.mm_CFLAGS = -fobjc-arc
 ../Metal/Metal.mm_CFLAGS = -fobjc-arc
 ../CloudKit/CloudKit.mm_CFLAGS = -fobjc-arc

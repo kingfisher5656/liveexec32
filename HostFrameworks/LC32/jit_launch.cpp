@@ -19,8 +19,8 @@ bool timing = false;
 std::atomic<bool> rendered{false};
 std::atomic<bool> firstFrame{true};
 
-// The cache key changes
-// on binary replacement or update. No guest paths or code are persisted.
+// This sizing profile contains no paths or code. It is independent of
+// the optional translation snapshot and changes on binary replacement.
 uint64_t Hash(const void* data, size_t count, uint64_t seed = 14695981039346656037ULL) {
     const auto* bytes = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < count; ++i)

@@ -1,4 +1,4 @@
-LC32_HOST_TEST_GOALS := check-jit-launch check-jit-code-memory-mode check-float-structs check-guest-bootstrap check-memory-hash \
+LC32_HOST_TEST_GOALS := check-jit-snapshot check-jit-launch check-jit-code-memory-mode check-float-structs check-guest-bootstrap check-memory-hash \
   check-coremedia-time-values-host check-debug-logging check-objc-trace check-build-info check-standalone \
   check-guest-thumb-linker check-guest-linker check-uikit-legacy-rootless-rotation-build \
   check-uikit-legacy-trait-layout-build \
@@ -55,6 +55,14 @@ check-float-structs:
 
 check-standalone:
 	python3 ./standalone.py -v
+
+.PHONY: check-jit-snapshot
+check-jit-snapshot:
+	@mkdir -p "$(HOST_TEST_OUTPUT_DIR)"
+	$(HOST_CXX) $(HOST_CXXFLAGS) -pthread -I../HostFrameworks/LC32 \
+		jit_snapshot_host.cpp ../HostFrameworks/LC32/jit_snapshot.cpp \
+		-o "$(HOST_TEST_OUTPUT_DIR)/jit-snapshot"
+	"$(HOST_TEST_OUTPUT_DIR)/jit-snapshot"
 
 .PHONY: check-jit-launch
 check-jit-launch:
