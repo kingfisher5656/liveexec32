@@ -34,6 +34,7 @@
 
 #include "bridge.h"
 #include "../LC32/lc32_profile.h"
+#include "../LC32/jit_launch.h"
 #include "../LC32/guest_yield_backoff.h"
 #include "../../GuestFrameworks/OpenGLES/LC32OpenGLESBridge.h"
 #include "../../include/LC32GameProfile.h"
@@ -4673,6 +4674,7 @@ static void NoteGLCallForYield(uint32_t opcode, uint64_t start) {
 extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
                                             uint32_t guestCall,
                                             uint32_t) {
+    LC32Launch::Sample launchSample(LC32Launch::Work::GL);
     // Only these can take long; the driver's time is not the guest's.
     const uint64_t emptyStart = opcode == LC32OpenGLESOpClear ||
         opcode == LC32OpenGLESOpFlush || opcode == LC32OpenGLESOpFinish

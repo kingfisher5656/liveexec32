@@ -565,6 +565,9 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 @"Share compiled blocks between game threads. Disk mode also "
                 "keeps up to 32 MB per game for later launches. Use only with trusted games.",
                 @[@[@"Shared memory", NSNull.null], @[@"Memory and disk", @"disk"], @[@"Off", @"0"]]),
+            LC32SwitchSetting(@"LC32_LAUNCH_PARALLEL", @"Parallel Cache Loading",
+                @"In Memory and disk mode, load saved translations while preparing the JIT. "
+                "Turn off to compare startup times.", YES, NO, @"1", @"0"),
             LC32SwitchSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Faster translated game code for atomics, NEON/VFP, "
                 "register pushes and branches. Turn off only if a game "
@@ -585,6 +588,9 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 YES, NO, @"1", @"0"),
         ]),
         LC32Section(LC32SectionKindSettings, @"Diagnostics", nil, @[
+            LC32SwitchSetting(@"LC32_LAUNCH_PROFILE", @"Launch Profiler",
+                @"Log translation, file and rendering times until the first frame or Metal drawable request. "
+                "Turn off for timing comparisons.", NO, NO, @"1", nil),
             LC32SwitchSetting(@"LC32_PROFILE", @"Performance Profiler",
                 @"Logs where each game thread's time goes every 5 seconds. "
                 "Costs a little speed.", NO, NO, @"1", nil),
@@ -631,6 +637,9 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
                 @"Disk mode saves compiled blocks for the next launch. "
                 "Use only with trusted games.",
                 @[inherit, @[@"Shared memory", @"shared"], @[@"Memory and disk", @"disk"], @[@"Off", @"0"]]),
+            LC32ChoiceSetting(@"LC32_LAUNCH_PARALLEL", @"Parallel Cache Loading",
+                @"Load saved translations during JIT setup in Memory and disk mode.",
+                @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
             LC32ChoiceSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Turn off only if this game misbehaves with them.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
@@ -682,6 +691,8 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
         if([value isEqualToString:@"disk"]) return @"JIT memory and disk";
         return [value isEqualToString:@"shared"] ? @"JIT sharing" : @"JIT reuse off";
     }
+    if([key isEqualToString:@"LC32_LAUNCH_PARALLEL"])
+        return [value hasPrefix:@"0"] ? @"Parallel loading off" : @"Parallel loading on";
     if([key isEqualToString:@"LC32_JIT_OPT"])
         return [value hasPrefix:@"0"] ? @"JIT fast paths off" : @"JIT fast paths on";
     if([key isEqualToString:@"LC32_JIT_CACHE_MB"])

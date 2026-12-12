@@ -71,6 +71,13 @@ check-jit-launch:
 		jit_launch_host.cpp ../HostFrameworks/LC32/jit_launch.cpp \
 		-o "$(HOST_TEST_OUTPUT_DIR)/jit-launch"
 	"$(HOST_TEST_OUTPUT_DIR)/jit-launch"
+	$(HOST_CXX) $(HOST_CXXFLAGS) -pthread -I../HostFrameworks/LC32 \
+		jit_launch_profile_host.cpp ../HostFrameworks/LC32/jit_launch.cpp \
+		-o "$(HOST_TEST_OUTPUT_DIR)/jit-launch-profile"
+	@for mode in off quiet gl metal timeout; do \
+		"$(HOST_TEST_OUTPUT_DIR)/jit-launch-profile" $$mode || exit 1; \
+	done
+	python3 jit_launch_report.py
 
 .PHONY: check-jit-code-memory-mode
 check-jit-code-memory-mode:

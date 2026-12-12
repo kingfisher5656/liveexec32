@@ -6,11 +6,42 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <iterator>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace LC32Launch {
+std::atomic<bool> sampling{false};
 namespace {
+constexpr const char* names[] = {
+    "main-run", "worker-run", "main-compile", "worker-compile", "main-replay", "worker-replay",
+    "file-metadata", "file-read", "file-write", "mmap", "bridge", "gl", "metal", "present"
+};
+static_assert(std::size(names) == static_cast<size_t>(Work::Count));
+struct Counter {
+    uint64_t calls = 0, units = 0, elapsed = 0, beforeApp = 0;
+};
+std::array<Counter, std::size(names)> counters;
+std::mutex sampleLock;
+unsigned profileTicks = 0;
+
+void FinishSamples(const char* reason) {
+    if (!sampling.exchange(false, std::memory_order_relaxed)) return;
+    // Exclude in-flight operations without holding the lock during logging.
+    const auto totals = [] {
+        std::lock_guard lock(sampleLock);
+        return counters;
+    }();
+    fprintf(stderr, "LC32LAUNCH profile end=%s\n", reason);
+    for (size_t i = 0; i < totals.size(); ++i) {
+        const auto& total = totals[i];
+        fprintf(stderr, "LC32LAUNCH work=%s calls=%llu units=%llu total=%.3f ms beforeApp=%.3f ms\n",
+                names[i], static_cast<unsigned long long>(total.calls),
+                static_cast<unsigned long long>(total.units), total.elapsed / 1e6, total.beforeApp / 1e6);
+    }
+}
+
 History history;
 Clock::time_point origin;
 std::string guestHome, bundle, binary;
@@ -35,6 +66,25 @@ bool EligibleGame(const std::string& identifier) {
 }
 }  // namespace
 
+void Record(Work work, uint64_t start, size_t units) {
+    const auto end = SampleStart();
+    if (!start || !end) return;
+    // Lock only while profiling, never across guest code, file I/O or GL.
+    std::lock_guard lock(sampleLock);
+    if (!Measuring()) return;
+    auto& total = counters[static_cast<size_t>(work)];
+    ++total.calls;
+    total.units += units;
+    total.elapsed += end - start;
+}
+
+void RecordTranslation(uint64_t start, size_t processor, size_t replayed) {
+    if (replayed)
+        Record(processor ? Work::WorkerReplay : Work::MainReplay, start, replayed);
+    else
+        Record(processor ? Work::WorkerCompile : Work::MainCompile, start);
+}
+
 void Begin(Clock::time_point start, const std::string& home,
            const std::string& identifier, const char* executable) {
     origin = start;
@@ -43,6 +93,8 @@ void Begin(Clock::time_point start, const std::string& home,
     guestHome = home;
     bundle = identifier;
     binary = executable;
+    const char* flagProfile = getenv("LC32_LAUNCH_PROFILE");
+    sampling.store(timing && flagProfile && !strcmp(flagProfile, "1"), std::memory_order_relaxed);
     Mark("settings");
 }
 
@@ -52,10 +104,21 @@ void Mark(const char* stage) {
     fprintf(stderr, "LC32LAUNCH %s t=%.2f ms\n", stage, elapsed);
 }
 
+void EnterApplication() {
+    Mark("uiapplication-main");
+    if (!Measuring()) return;
+    std::lock_guard lock(sampleLock);
+    if (Measuring()) {
+        for (auto& counter : counters) counter.beforeApp = counter.elapsed;
+    }
+}
+
 void Frame(bool metal) {
     if (firstFrame.load(std::memory_order_relaxed) &&
             firstFrame.exchange(false, std::memory_order_relaxed)) {
-        Mark(metal ? "first-metal-drawable-request" : "first-gl-present");
+        const char* stage = metal ? "first-metal-drawable-request" : "first-gl-present";
+        Mark(stage);
+        FinishSamples(stage);
     }
     if (active) rendered.store(true, std::memory_order_relaxed);
 }
@@ -180,6 +243,7 @@ size_t PthreadMiB(size_t id, size_t normal) { return history.PthreadMiB(id, norm
 size_t MainMiB() { return history.MainMiB(); }
 void Observe(size_t id, size_t bytes) { history.Observe(id, bytes); }
 void MonitorTick() {
+    if (Measuring() && ++profileTicks >= 3) FinishSamples("timeout");
     if (active) history.Sample(rendered.exchange(false, std::memory_order_relaxed));
 }
 

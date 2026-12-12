@@ -5,6 +5,7 @@
 #include "bridge.h"
 #include "crash_exception.h"
 #include "LiveExec32Shared.h"
+#include "../LC32/jit_launch.h"
 #include "LC32LegacyCanvas.h"
 #include "LC32GameProfile.h"
 #include "LC32LegacyRotation.h"
@@ -9675,6 +9676,7 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
         return LC32RunDebuggerAwareMainRunLoop();
     }
     firstEntry = false;
+    LC32Launch::EnterApplication();
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32UIKitLegacyCompatibilityEnabled() || LC32NativeLegacyRotationEnabled()) {
         LC32GuestOrientationStartupCallbackDepth = LC32GuestCallbackDepth();

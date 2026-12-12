@@ -6,6 +6,7 @@
 #import <Security/Security.h>
 
 #include <dlfcn.h>
+#include <exception>
 #include <mach-o/loader.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/translation_cache.h>
@@ -65,6 +66,17 @@ bool LoadKey(Key& key) {
     }
 }
 
+using Clock = LC32Launch::Clock;
+struct LoadTimes {
+    Clock::time_point start, opened, read, end;
+} times;
+
+bool ReadSnapshot(void* context, std::byte* destination, size_t size) {
+    const bool valid = SnapshotFile::Reader::Read(context, destination, size);
+    times.read = Clock::now();
+    return valid;
+}
+
 void LoadSnapshot() {
     Key key{};
     BuildID build{};
@@ -76,11 +88,34 @@ void LoadSnapshot() {
     }
     file = std::move(storage);
     SnapshotFile::Reader reader(*file);
+    times.opened = Clock::now();
     if (!reader.Bytes()) return;
-    if (bank->Restore(reader.Bytes(), SnapshotFile::Reader::Read, &reader))
+    if (bank->Restore(reader.Bytes(), ReadSnapshot, &reader))
         saved = reader.Bytes();
     else if (trace)
         fprintf(stderr, "LC32LAUNCH translations ignored stale or invalid snapshot\n");
+}
+
+// Only this loader touches the mutable bank, file, timing and saved-byte
+// state until the join. JIT constructors see just the bank's immutable options.
+void Restore() noexcept {
+    times.start = Clock::now();
+    try {
+        LoadSnapshot();
+    } catch (const std::bad_alloc&) {
+        file.reset();
+        fprintf(stderr, "LC32: insufficient memory for snapshot, using memory only\n");
+    }
+    times.end = Clock::now();
+    if (times.opened == Clock::time_point{}) times.opened = times.end;
+    if (times.read == Clock::time_point{}) times.read = times.end;
+    LC32Launch::Mark("translations-ready");
+}
+
+void Observe(Dynarmic::A32::UserConfig& config) {
+    static constexpr Dynarmic::A32::UserConfig::TranslationObserver observer{
+        LC32Launch::SampleStart, LC32Launch::RecordTranslation};
+    if (LC32Launch::Measuring()) config.translation_observer = &observer;
 }
 }  // namespace
 
@@ -90,7 +125,9 @@ void Configure(const std::string& home, const std::string& bundle, const char* e
     binary = executable;
 }
 
-void Start(Dynarmic::A32::UserConfig& main) {
+void Startup::Start(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
+    Observe(main);
+    if (!nativeThreads) return;
     const char* mode = getenv("LC32_JIT_TRANSLATIONS");
     const char* log = getenv("LC32_LAUNCH_LOG");
     trace = !log || strcmp(log, "0");
@@ -99,20 +136,53 @@ void Start(Dynarmic::A32::UserConfig& main) {
     LC32Launch::Mark("translations-start");
     try {
         bank = std::make_shared<Cache>(main, capacity);
-        if (disk) LoadSnapshot();
     } catch (const std::bad_alloc&) {
-        file.reset();
         fprintf(stderr, "LC32: insufficient memory for translation cache\n");
+        return;
     }
-    if (!bank) return;
     main.translation_cache = bank;
-    if (trace)
-        fprintf(stderr, "LC32LAUNCH translations=%s restored=%zu bytes=%zu\n",
+    if (!disk) {
+        LC32Launch::Mark("translations-ready");
+        return;
+    }
+    const char* parallel = getenv("LC32_LAUNCH_PARALLEL");
+    if (!parallel || !strcmp(parallel, "1")) {
+        try {
+            loader = std::thread(Restore);
+            return;
+        } catch (const std::exception&) {
+            // Thread creation failed. Use the same authenticated serial path.
+            if (trace) fprintf(stderr, "LC32LAUNCH snapshot reader unavailable, loading inline\n");
+        }
+    }
+    Restore();
+}
+
+Startup::~Startup() {
+    if (loader.joinable()) loader.join();
+}
+
+void Startup::Finish() {
+    if (!bank) return;
+    const bool parallel = loader.joinable();
+    const auto wait = Clock::now();
+    if (parallel) loader.join();
+    if (!trace) return;
+    if (times.start != Clock::time_point{}) {
+        auto ms = [](auto duration) {
+            return std::chrono::duration<double, std::milli>(duration).count();
+        };
+        fprintf(stderr, "LC32LAUNCH snapshot parallel=%d open=%.2f verify=%.2f index=%.2f load=%.2f wait=%.2f ms\n",
+                parallel, ms(times.opened - times.start), ms(times.read - times.opened),
+                ms(times.end - times.read), ms(times.end - times.start),
+                parallel ? ms(Clock::now() - wait) : 0.0);
+    }
+    fprintf(stderr, "LC32LAUNCH translations=%s restored=%zu bytes=%zu\n",
             file ? "disk" : "shared", bank->Inspect().blocks, saved);
-    LC32Launch::Mark("translations-ready");
 }
 
 void Attach(Dynarmic::A32::UserConfig& worker) {
+    Observe(worker);
     worker.translation_cache = bank;
 }
 

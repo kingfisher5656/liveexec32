@@ -469,7 +469,8 @@ static void *RunJit26TracedMonitor(void *) {
 }
 
 void StartJit26TracedMonitorIfNeeded() {
-    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() && !LC32Translations::Active()) {
+    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
+            !LC32Launch::Measuring() && !LC32Translations::Active()) {
         return;
     }
     (void)NativeJitElapsedSeconds();

@@ -17,6 +17,7 @@
 
 #include "bridge.h"
 #include "lc32_profile.h"
+#include "jit_launch.h"
 #include "../../include/LC32MetalBridge.h"
 
 /*
@@ -717,6 +718,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
 
 extern "C" uint32_t LC32_Metal_Dispatch(uint32_t opcode, uint32_t guestCall,
                                         uint32_t) {
+    LC32Launch::Sample launchSample(LC32Launch::Work::Metal);
     LC32MetalCall call = {};
     if(!ReadCall(guestCall, call)) {
         LogOnce(opcode, "unreadable call");
@@ -765,6 +767,7 @@ extern "C" uint32_t LC32_Metal_DispatchInline(uint32_t opcode,
         LogOnce(opcode, "halting opcode sent inline");
         return 0;
     }
+    LC32Launch::Sample launchSample(LC32Launch::Work::Metal);
     const uint64_t start = LC32ProfileNow();
     LC32MetalCall call = {};
     if(!ReadCall(guestCall, call)) {

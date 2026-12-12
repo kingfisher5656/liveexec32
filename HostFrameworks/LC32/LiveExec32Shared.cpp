@@ -1429,6 +1429,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         }
     } dynarmicRuntimeCleanup;
     setupPathEnvs(argv[0]);
+    LC32Launch::Mark("paths-ready");
     
     // Make the executable and its adjacent bundle resources visible at the
     // path dyld publishes through _NSGetExecutablePath.  Without this mount,
@@ -1488,7 +1489,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
      * readiness guard for caching legacy canvas policy, where SDK zero is a
      * meaningful value for early binaries rather than "not initialized". */
     guestExecutableSDKVersion = 0;
+    LC32Launch::Mark("executable-start");
     u32 execAddr = Dynarmic_map_file(false, 0x11000000, execPath);
+    LC32Launch::Mark("executable-mapped");
     // Bundle discovery also needs the legacy HOME alias in LiveContainer,
     // independently of the host SDK or UIKit's native compatibility mode.
     const int legacyLayoutError = LC32GuestBootstrap::EnsureLegacyBundleLayout(
@@ -1508,7 +1511,9 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     // map dyld
     const char *dyldPath = getenv("DYLD_PATH");
     LC32_DEBUG_PRINTF("Loading dyld at DYLD_PATH %s\n", dyldPath);
+    LC32Launch::Mark("dyld-start");
     Dynarmic_map_file(true, 0x10000000, dyldPath);
+    LC32Launch::Mark("dyld-mapped");
     InstallGuestTracepointsFromEnvironment();
     Dynarmic_apply_guest_code_fixups();
     LC32Launch::Mark("images-mapped");

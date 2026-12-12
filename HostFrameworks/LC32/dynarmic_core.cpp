@@ -29,7 +29,11 @@ static Dynarmic::HaltReason RunGuestJit(
             GuestVmEpochGuard guard(
                 CurrentGuestVmEpochParticipant());
             const uint64_t profileStart = LC32ProfileNow();
+            const auto sample = LC32Launch::SampleStart();
             reason = jit->Run();
+            if (sample)
+                LC32Launch::Record(nativeGuestRuntime ? LC32Launch::Work::WorkerRun
+                                                      : LC32Launch::Work::MainRun, sample);
             if (LC32ProfileActive)
                 LC32ProfileAddRun(mach_absolute_time() - profileStart);
         }
@@ -234,6 +238,7 @@ bool Dynarmic_nativeInitialize() {
         abort();
         return 0;
     }
+    LC32Translations::Startup translations;
     sharedHandle.monitor =
         new Dynarmic::ExclusiveMonitor(
             MaxNativeGuestProcessors);
@@ -292,7 +297,7 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
-        if (NativeGuestThreadsEnabled()) LC32Translations::Start(config);
+        translations.Start(config, NativeGuestThreadsEnabled());
         LC32Launch::Mark("main-jit-start");
         threadHandle.jit = new Dynarmic::A32::Jit(config);
         LC32Launch::Mark("main-jit-ready");
@@ -308,6 +313,8 @@ bool Dynarmic_nativeInitialize() {
     }
     InitializeNativeGuestJitPools();
     LC32Launch::Mark("pools-ready");
+    translations.Finish();
+    LC32Launch::Mark("runtime-ready");
     nativeLifecycleState =
         NativeLifecycleState::Running;
     StartJit26TracedMonitorIfNeeded();

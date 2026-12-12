@@ -13,7 +13,37 @@ using Clock = std::chrono::steady_clock;
 void Begin(Clock::time_point start, const std::string& home,
            const std::string& identifier, const char* executable);
 void Mark(const char* stage);
+void EnterApplication();
 void Frame(bool metal);
+
+// Opt-in startup wall times across threads. Samples can nest (e.g. a file
+// syscall within Run). Only completed calls before the cutoff are counted.
+enum class Work : size_t {
+    MainRun, WorkerRun, MainCompile, WorkerCompile, MainReplay, WorkerReplay,
+    FileMetadata, FileRead, FileWrite, FileMap, Bridge, GL, Metal, Present, Count
+};
+extern std::atomic<bool> sampling;
+inline bool Measuring() { return sampling.load(std::memory_order_relaxed); }
+inline uint64_t SampleStart() {
+    if (!Measuring()) return 0;
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()).count();
+}
+void Record(Work work, uint64_t start, size_t units = 1);
+void RecordTranslation(uint64_t start, size_t processor, size_t replayed);
+
+class Sample {
+public:
+    explicit Sample(Work work) : work(work), start(SampleStart()) {}
+    Sample(const Sample&) = delete;
+    Sample& operator=(const Sample&) = delete;
+    ~Sample() {
+        if (start) Record(work, start);
+    }
+private:
+    Work work;
+    uint64_t start;
+};
 
 // The first 12 pthread slots are tracked separately. A single worker
 // in the secondary tier is enough to retain the entire normal pool.

@@ -1,4 +1,5 @@
 #include "lc32_profile.h"
+#include "jit_launch.h"
 #include "guest_yield_backoff.h"
 #include <atomic>
 #include "../../include/LC32GameProfile.h"
@@ -1888,7 +1889,48 @@ public:
     }
 
     bool guestYieldSlept = false; // for the profiler
+    static LC32Launch::Work LaunchWork(int number, bool inJit) {
+        using Work = LC32Launch::Work;
+        // Indirect SYS_syscall recurses into the target, so count only
+        // the inner invocation. A bridge halt inside the JIT does no work.
+        switch (number) {
+        case SYS_read: case SYS_read_nocancel: case SYS_readv: case SYS_readv_nocancel:
+        case SYS_pread: case SYS_pread_nocancel:
+            return Work::FileRead;
+        case SYS_write: case SYS_write_nocancel: case SYS_writev: case SYS_writev_nocancel:
+        case SYS_pwrite: case SYS_pwrite_nocancel:
+            return Work::FileWrite;
+        case SYS_open: case SYS_open_nocancel: case SYS_close: case SYS_close_nocancel:
+        case SYS_stat64: case SYS_fstat64: case SYS_lstat64: case SYS_access:
+        case SYS_readlink: case SYS_getdirentries64: case SYS_lseek:
+        case SYS_statfs64: case SYS_fstatfs64:
+            return Work::FileMetadata;
+        case SYS_mmap:
+            return Work::FileMap;
+        case 1002: case 1006:
+            if (!inJit) return Work::Bridge;
+            break;
+        }
+        return Work::Count;
+    }
+
     void CallSVCProfiled(u32 swi) {
+        if (LC32Launch::Measuring()) {
+            const auto work = LaunchWork((int)cpu->Regs()[12], cpu->IsExecuting());
+            if (work != LC32Launch::Work::Count) {
+                const auto start = LC32Launch::SampleStart();
+                CallSVCWithThreadProfile(swi);
+                const bool transfer = work == LC32Launch::Work::FileRead ||
+                                      work == LC32Launch::Work::FileWrite;
+                const size_t units = transfer ? (cpsr->hasCarry() ? 0 : cpu->Regs()[0]) : 1;
+                LC32Launch::Record(work, start, units);
+                return;
+            }
+        }
+        CallSVCWithThreadProfile(swi);
+    }
+
+    void CallSVCWithThreadProfile(u32 swi) {
         if (!LC32ProfileActive) {
             CallSVCImpl(swi);
             return;
