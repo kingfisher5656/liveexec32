@@ -558,8 +558,8 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 "Much faster and cooler; turn off only if a game misbehaves.",
                 YES, NO, @"1", @"0"),
             LC32SwitchSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
-                @"On supported devices, learns cache sizes during play to speed up "
-                "later launches. Turn off if a game starts stuttering.",
+                @"On supported devices, prepares smaller worker caches and learns "
+                "from play for later launches. Turn off if a game starts stuttering.",
                 YES, NO, @"1", @"0"),
             LC32ChoiceSetting(@"LC32_JIT_TRANSLATIONS", @"Reuse JIT Translations",
                 @"Share compiled blocks between game threads. Disk mode also "
@@ -624,8 +624,8 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
                 @"Turn off only if this game misbehaves with it.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
             LC32ChoiceSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
-                @"Learn cache sizes for later launches. Some demanding games "
-                "always keep the standard allocation.",
+                @"Start with smaller worker caches and learn from play. Some "
+                "demanding games always keep the standard allocation.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
             LC32ChoiceSetting(@"LC32_JIT_TRANSLATIONS", @"Reuse JIT Translations",
                 @"Disk mode saves compiled blocks for the next launch. "

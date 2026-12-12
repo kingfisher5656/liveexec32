@@ -74,6 +74,18 @@ int main() {
     std::ofstream(game, std::ios::app) << "update";
     History updated;
     assert(open(updated) && !updated.Trained());
+    setenv("LC32_LAUNCH_LOG", "0", 1);
+    unsetenv("LC32_JIT_ADAPTIVE");
+    unsetenv("LC32_JIT_COMPACT");
+    LC32Launch::Begin(LC32Launch::Clock::now(), root.string(), "example.game", game.c_str());
+    assert(!LC32Launch::Configure(false, true) && !LC32Launch::CompactWorkers());
+    assert(LC32Launch::Configure(true, true) && LC32Launch::CompactWorkers());
+    setenv("LC32_JIT_COMPACT", "0", 1);
+    assert(LC32Launch::Configure(true, true) && !LC32Launch::CompactWorkers());
+    setenv("LC32_JIT_COMPACT", "1", 1);
+    assert(!LC32Launch::Configure(true, false) && !LC32Launch::CompactWorkers());
+    setenv("LC32_JIT_ADAPTIVE", "0", 1);
+    assert(!LC32Launch::Configure(true, true) && !LC32Launch::CompactWorkers());
     fs::remove_all(root);
     puts("JIT launch policy and persistence PASS");
 }

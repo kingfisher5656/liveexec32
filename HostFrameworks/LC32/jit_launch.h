@@ -40,6 +40,7 @@ private:
 
 bool Configure(bool debugger, bool eligible);
 bool Active();
+bool CompactWorkers();
 size_t PthreadMiB(size_t id, size_t normal);
 size_t MainMiB();
 void Observe(size_t id, size_t bytes);

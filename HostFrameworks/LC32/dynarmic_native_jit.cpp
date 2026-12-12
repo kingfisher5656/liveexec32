@@ -2,6 +2,7 @@
 #include "jit_launch.h"
 #include "jit_translations.h"
 
+#include <cassert>
 #include <utility>
 #include <oaknut/dual_code_block.hpp>
 
@@ -540,7 +541,7 @@ static size_t NativeGuestJitCacheSize() {
  * elsewhere, for testing, and 2 does so as if the debugger had already left.
  */
 static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
-// Dynarmic keeps a 2 MiB reserve before requesting a clear/growth, so 6 MiB
+// Plans include the standard 2 MiB reserve before clear/growth, so 6 MiB
 // gives 4 MiB usable (vs 2 MiB at 4 MiB, where a ~2.7 MiB loader thread
 // overflows and consumes a full-size launch spare).
 static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
@@ -642,7 +643,7 @@ static void ApplyGrowingJitCache(
 }
 
 static size_t InitialWorkerCacheSizeForId(
-        size_t processorId, size_t fullSize) {
+        size_t processorId, size_t fullSize, bool prewarm) {
     if (!NativeGuestJitCachesGrow()) {
         return fullSize;
     }
@@ -653,6 +654,13 @@ static size_t InitialWorkerCacheSizeForId(
             : SecondaryWorkerJitCacheSize;
     const size_t planned = LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId
         ? LC32Launch::PthreadMiB(processorId, initial >> 20) << 20 : initial;
+    // The adaptive plan includes Dynarmic's 2 MiB reserve. Keep the
+    // usable bytes and remove only the difference in tail reservations.
+    // Fresh overflow workers and full-size growth spares are unchanged.
+    if (prewarm && LC32Launch::CompactWorkers()) {
+        assert(planned >= (size_t{3} << 20) && planned < fullSize);
+        return planned - Dynarmic::A32::UserConfig::compact_savings;
+    }
     return std::min(fullSize, planned);
 }
 
@@ -898,7 +906,7 @@ static void PrewarmNativeGuestJits() {
                 }
                 ++workqueueBuilt;
                 prewarmedBytes +=
-                    InitialWorkerCacheSizeForId(id, workqueueCacheSize);
+                    InitialWorkerCacheSizeForId(id, workqueueCacheSize, true);
             }
             dedicatedWorkqueueJitsReady.store(
                 workqueueBuilt, std::memory_order_release);
@@ -931,13 +939,13 @@ static void PrewarmNativeGuestJits() {
                 }
                 ++pthreadBuilt;
                 prewarmedBytes +=
-                    InitialWorkerCacheSizeForId(id, pthreadCacheSize);
+                    InitialWorkerCacheSizeForId(id, pthreadCacheSize, true);
             }
         }
 
         fprintf(stderr,
-            "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
-            pthreadBuilt, workqueueBuilt, prewarmedBytes >> 20);
+            "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%g MiB)\n",
+            pthreadBuilt, workqueueBuilt, double(prewarmedBytes) / (1 << 20));
         LC32Launch::Mark("pthreads-ready");
         if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
             fprintf(stderr,
@@ -979,7 +987,7 @@ static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
     const size_t initialSize =
-        InitialWorkerCacheSizeForId(processorId, codeCacheSize);
+        InitialWorkerCacheSizeForId(processorId, codeCacheSize, isPrewarm);
     const bool dualMapped = NativeGuestJitUsesDualMapping();
     const bool needsDebugger = NativeGuestJitsNeedDebuggerPrepare();
     const bool simulateDetached = SimulatingDetachedJit26();
@@ -1027,8 +1035,8 @@ static bool BuildNativeGuestJitParts(
     } else if (isPrewarm && dualMapped && needsDebugger) {
         if (!oaknut::ReserveNextLowDualCodeBlock(initialSize)) {
             fprintf(stderr,
-                "LC32: stopping JIT26 prewarm at id=%zu: no %zu MiB region below 64 GiB\n",
-                processorId, initialSize >> 20);
+                "LC32: stopping JIT26 prewarm at id=%zu: no %g MiB region below 64 GiB\n",
+                processorId, double(initialSize) / (1 << 20));
             return false;
         }
         pendingLowBlockGuard.armed = true;
@@ -1057,6 +1065,7 @@ static bool BuildNativeGuestJitParts(
     LC32ApplyFastFP(config);
     LC32ApplyJitOptimizations(config);
     config.code_cache_size = codeCacheSize;
+    config.compact_code_cache = isPrewarm && LC32Launch::CompactWorkers();
     if (!usingFullSizeSpare) {
         ApplyGrowingJitCache(config, initialSize);
     }

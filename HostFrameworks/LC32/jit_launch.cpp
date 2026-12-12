@@ -15,6 +15,7 @@ History history;
 Clock::time_point origin;
 std::string guestHome, bundle, binary;
 bool active = false;
+bool compact = false;
 bool timing = false;
 std::atomic<bool> rendered{false};
 std::atomic<bool> firstFrame{true};
@@ -143,7 +144,8 @@ void History::Sample(bool drew) {
 size_t History::PthreadMiB(size_t id, size_t normal) const {
     // Never remove a prepared slot. Retain four full primary slots even if
     // thread creation order changes. Allow two MiB of growth above rounded
-    // usage, plus Dynarmic's two MiB reserve, for the other primary slots.
+    // usage for the other primary slots. Sizes here include the standard
+    // two MiB reserve. Compact workers trim it at allocation time.
     if (!trained || launch.back() || id <= 4 || id > 32) return normal;
     if (id <= primary)
         return std::min(normal, std::max<size_t>(5, launch[id] + 4));
@@ -162,15 +164,18 @@ bool Configure(bool debugger, bool eligible) {
     const char* flag = getenv("LC32_JIT_ADAPTIVE");
     // Explicit opt-in on non-device test hosts also requires forced growing
     // caches, dual mapping and workqueue partitioning at the call site.
-    if (!eligible || (flag ? strcmp(flag, "1") != 0 : !debugger)) return false;
-    active = history.Open(guestHome, bundle, binary.c_str());
+    active = eligible && (flag ? strcmp(flag, "1") == 0 : debugger) &&
+        history.Open(guestHome, bundle, binary.c_str());
+    const char* workers = getenv("LC32_JIT_COMPACT");
+    compact = active && (!workers || strcmp(workers, "1") == 0);
     if (active && timing)
-        fprintf(stderr, "LC32LAUNCH adaptive=%s main=%zu MiB\n",
-            history.Trained() ? "learned" : "training", history.MainMiB());
+        fprintf(stderr, "LC32LAUNCH adaptive=%s main=%zu MiB compact=%d\n",
+            history.Trained() ? "learned" : "training", history.MainMiB(), compact);
     return active;
 }
 
 bool Active() { return active; }
+bool CompactWorkers() { return compact; }
 size_t PthreadMiB(size_t id, size_t normal) { return history.PthreadMiB(id, normal); }
 size_t MainMiB() { return history.MainMiB(); }
 void Observe(size_t id, size_t bytes) { history.Observe(id, bytes); }
