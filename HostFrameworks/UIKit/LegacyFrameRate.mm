@@ -22,6 +22,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #include "../LC32/lc32_profile.h"
+#include "../LC32/jit_launch.h"
 #include <mach/mach_time.h>
 #include <math.h>
 #include <mutex>
@@ -342,7 +343,10 @@ extern "C" void LC32UIKitNoteGuestPresent(void);
     if(LC32ProfileActive)
         LC32ProfileAddPresent(presentStart - paceStart,
             mach_absolute_time() - presentStart);
-    if(result) LC32UIKitNoteGuestPresent();
+    if(result) {
+        LC32Launch::Frame(false);
+        LC32UIKitNoteGuestPresent();
+    }
     return result;
     }
 }
@@ -357,6 +361,7 @@ extern "C" void LC32UIKitNoteGuestPresent(void);
  * didInvoke leaves the returned drawable and its lifetime alone.
  */
 static void GuestMetalDrawableTaken(id, const uint64_t *) {
+    LC32Launch::Frame(true);
     LogGuestPresentRate();
     LC32ProfileAddPresent(0, 0);
 }

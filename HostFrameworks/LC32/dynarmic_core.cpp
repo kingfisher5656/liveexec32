@@ -1,3 +1,4 @@
+#include "jit_launch.h"
 #include "lc32_profile.h"
 #include "dynarmic_internal.h"
 #include "darwin_file_syscalls.h"
@@ -290,7 +291,9 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
+        LC32Launch::Mark("main-jit-start");
         threadHandle.jit = new Dynarmic::A32::Jit(config);
+        LC32Launch::Mark("main-jit-ready");
         threadHandle.jit->SetFpscr(LC32GuestInitialFpscr());
         threadHandle.cpsr = new DynarmicCpsr(threadHandle.jit);
         threadHandle.cb = callbacks;
@@ -302,6 +305,7 @@ bool Dynarmic_nativeInitialize() {
             &mainGuestVmParticipant);
     }
     InitializeNativeGuestJitPools();
+    LC32Launch::Mark("pools-ready");
     nativeLifecycleState =
         NativeLifecycleState::Running;
     StartJit26TracedMonitorIfNeeded();

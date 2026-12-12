@@ -1,5 +1,5 @@
-
 #include "dynarmic_internal.h"
+#include "jit_launch.h"
 
 #include <utility>
 #include <oaknut/dual_code_block.hpp>
@@ -370,7 +370,7 @@ struct PooledNativeGuestJit {
 };
 static std::mutex pooledNativeGuestJitMutex;
 static PooledNativeGuestJit pooledNativeGuestJits[MaxNativeGuestProcessors];
-static constexpr size_t PrimaryPrewarmedNativeGuestJits = 12;
+static constexpr size_t PrimaryPrewarmedNativeGuestJits = LC32Launch::History::primary;
 static constexpr size_t GrowingPrewarmedNativeGuestJits = 32;
 static constexpr size_t DedicatedWorkqueueJits =
     MaxNativeGuestWorkqueueWorkers + 1;  // 4 ordinary + event manager
@@ -452,6 +452,7 @@ static void *RunJit26TracedMonitor(void *) {
                 break;
             }
         }
+        LC32Launch::MonitorTick();
         const int traced = HostProcessTraced();
         if (traced != lastTraced) {
             fprintf(stderr,
@@ -465,7 +466,7 @@ static void *RunJit26TracedMonitor(void *) {
 }
 
 void StartJit26TracedMonitorIfNeeded() {
-    if (!NativeGuestJitsNeedDebuggerPrepare()) {
+    if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active()) {
         return;
     }
     (void)NativeJitElapsedSeconds();
@@ -541,7 +542,7 @@ static constexpr size_t InitialWorkerJitCacheSize = size_t{8} << 20;
 // gives 4 MiB usable (vs 2 MiB at 4 MiB, where a ~2.7 MiB loader thread
 // overflows and consumes a full-size launch spare).
 static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
-static constexpr size_t InitialMainJitCacheSize = size_t{64} << 20;
+
 /*
  * StikDebug detaches about 90-140 seconds after launch, and preparing a new
  * region while it is still attached stops every thread (including CoreAudio)
@@ -648,11 +649,30 @@ static size_t InitialWorkerCacheSizeForId(
          processorId <= PrimaryPrewarmedNativeGuestJits)
             ? InitialWorkerJitCacheSize
             : SecondaryWorkerJitCacheSize;
-    return std::min(fullSize, initial);
+    const size_t planned = LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId
+        ? LC32Launch::PthreadMiB(processorId, initial >> 20) << 20 : initial;
+    return std::min(fullSize, planned);
 }
 
 void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
-    ApplyGrowingJitCache(config, InitialMainJitCacheSize);
+    // A manual pool configuration always wins. Test hosts can exercise
+    // this path by explicitly enabling dual mapping, growth and partitioning.
+    const bool eligible = NativeGuestThreadsEnabled() && NativeGuestJitCachesGrow() &&
+        NativeGuestJitUsesDualMapping() && NativeGuestWorkqueuePartitionEnabled() &&
+        NativeGuestJitCacheSize() == (size_t{32} << 20) &&
+        !getenv("LC32_JIT_PTHREAD_PREWARM") && !getenv("LC32_JIT_WQ_PREWARM") &&
+        !getenv("LC32_JIT_SPARE_CACHES") && !getenv("LC32_JIT_LOW_SLOTS");
+    if (LC32Launch::Configure(NativeGuestJitsNeedDebuggerPrepare(), eligible))
+        config.report_code_cache_usage = LC32Launch::Observe;
+    size_t mainMiB = LC32Launch::MainMiB();
+    // A previous run needed the full main cache. Only promote it up front
+    // if the debugger can reach that contiguous mapping on this launch.
+    if (mainMiB == 128 && NativeGuestJitsNeedDebuggerPrepare() &&
+            !oaknut::ReserveNextLowDualCodeBlock(mainMiB << 20)) {
+        fprintf(stderr, "LC32: no low mapping for learned main cache, using 64 MiB\n");
+        mainMiB = 64;
+    }
+    ApplyGrowingJitCache(config, mainMiB << 20);
     mainJitGrowthSize = config.code_cache_max_size;
 }
 
@@ -690,7 +710,7 @@ static size_t PthreadPrewarmTarget() {
 static bool NativeGuestPthreadPrewarmEnabled() {
     size_t unused = 0;
     return NativeGuestThreadsEnabled() &&
-        (NativeGuestJitsNeedDebuggerPrepare() ||
+        (NativeGuestJitsNeedDebuggerPrepare() || LC32Launch::Active() ||
          NativeGuestPthreadPrewarmOverride(unused));
 }
 
@@ -884,7 +904,9 @@ static void PrewarmNativeGuestJits() {
 
         // Prepare full-size spares ahead of the pthread pool so secondary
         // prewarms can never starve cache growth or post-detach overflow.
+        LC32Launch::Mark("workqueues-ready");
         PrepareSpareJitCaches(pthreadCacheSize);
+        LC32Launch::Mark("spares-ready");
 
         if (needPthreadPrewarm) {
             for (size_t id = 1;
@@ -914,6 +936,7 @@ static void PrewarmNativeGuestJits() {
         fprintf(stderr,
             "LC32: prewarmed %zu guest thread JITs and %zu workqueue JITs (%zu MiB)\n",
             pthreadBuilt, workqueueBuilt, prewarmedBytes >> 20);
+        LC32Launch::Mark("pthreads-ready");
         if (needWorkqueuePrewarm && workqueueBuilt <= 1) {
             fprintf(stderr,
                 "LC32: warning: only %zu dedicated workqueue JIT(s) prewarmed; "
@@ -939,7 +962,7 @@ void PrewarmNativeGuestJitsIfNeeded() {
 void InitializeNativeGuestJitPools() {
     ReserveMainGuestJitGrowthAddressSpace();
     if (NativeGuestJitCachesGrow()) {
-        // Prewarm before reserving full-size low slots: each 6-8 MiB prewarmed
+        // Prewarm before reserving full-size low slots: each small prewarmed
         // JIT would otherwise tie up an entire 32-64 MiB slot in the limited
         // low-64 GiB address space on iOS 26/27 and starve spares and growth.
         PrewarmNativeGuestJitsIfNeeded();
@@ -1021,6 +1044,8 @@ static bool BuildNativeGuestJitParts(
         DynarmicCallbacks32UserCallbacks(parts.callbacks);
     config.coprocessors[15] = DynarmicCallbacks32CP15(parts.callbacks);
     config.processor_id = processorId;
+    if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId)
+        config.report_code_cache_usage = LC32Launch::Observe;
     config.global_monitor = sharedHandle.monitor;
     config.always_little_endian = false;
     config.wall_clock_cntpct = true;

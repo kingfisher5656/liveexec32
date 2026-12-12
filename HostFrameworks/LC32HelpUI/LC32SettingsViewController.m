@@ -557,6 +557,10 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 @"Starts game threads in the float mode real 32-bit iOS used. "
                 "Much faster and cooler; turn off only if a game misbehaves.",
                 YES, NO, @"1", @"0"),
+            LC32SwitchSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
+                @"On supported devices, learns cache sizes during play to speed up "
+                "later launches. Turn off if a game starts stuttering.",
+                YES, NO, @"1", @"0"),
             LC32SwitchSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Faster translated game code for atomics, NEON/VFP, "
                 "register pushes and branches. Turn off only if a game "
@@ -615,6 +619,10 @@ static NSArray<LC32SettingsSection *> *LC32GameSettingSections(void) {
             LC32ChoiceSetting(@"LC32_FAST_FP", @"Fast Floating Point",
                 @"Turn off only if this game misbehaves with it.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
+            LC32ChoiceSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
+                @"Learn cache sizes for later launches. Some demanding games "
+                "always keep the standard allocation.",
+                @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
             LC32ChoiceSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
                 @"Turn off only if this game misbehaves with them.",
                 @[inherit, @[@"On", @"1"], @[@"Off", @"0"]]),
@@ -660,6 +668,8 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
             : [value stringByAppendingString:@" fps"];
     if([key isEqualToString:@"LC32_FAST_FP"])
         return [value hasPrefix:@"0"] ? @"Fast FP off" : @"Fast FP on";
+    if([key isEqualToString:@"LC32_JIT_ADAPTIVE"])
+        return [value hasPrefix:@"0"] ? @"Adaptive JIT off" : @"Adaptive JIT on";
     if([key isEqualToString:@"LC32_JIT_OPT"])
         return [value hasPrefix:@"0"] ? @"JIT fast paths off" : @"JIT fast paths on";
     if([key isEqualToString:@"LC32_JIT_CACHE_MB"])

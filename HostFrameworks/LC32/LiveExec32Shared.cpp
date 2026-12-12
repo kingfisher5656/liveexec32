@@ -1,3 +1,4 @@
+#include "jit_launch.h"
 #include "lc32_profile.h"
 #include <stdio.h>
 #include <TargetConditionals.h>
@@ -1267,7 +1268,7 @@ std::string StringFromCFString(CFStringRef string) {
 /* Info.plist LC32Environment = {LC32_NAME = value; ...}: defaults shipped
  * inside the IPA itself (string, number or boolean values), then
  * LiveExec32's own defaults for the bundle (LC32BuiltinGameSettings.h). */
-void LoadBundleEnvironment(const char *guestExecutable) {
+void LoadBundleEnvironment(const char *guestExecutable, std::string &identifier) {
     if(guestExecutable == nullptr) return;
     std::string plistPath(guestExecutable);
     const size_t slash = plistPath.rfind('/');
@@ -1323,7 +1324,7 @@ void LoadBundleEnvironment(const char *guestExecutable) {
                     SetEnvironmentDefault(name, text, "Info.plist");
                 }, nullptr);
         }
-        const std::string identifier = StringFromCFString(
+        identifier = StringFromCFString(
             static_cast<CFStringRef>(CFDictionaryGetValue(
                 static_cast<CFDictionaryRef>(plist),
                 CFSTR("CFBundleIdentifier"))));
@@ -1355,6 +1356,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
         return 1;
     }
 
+    const auto launchStart = LC32Launch::Clock::now();
     const char *rawOuterHome = getenv("LC_HOME_PATH");
     const std::string outerContainerHome =
         (rawOuterHome && rawOuterHome[0] == '/') ? rawOuterHome : "";
@@ -1387,9 +1389,11 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     const std::string appFolder = InstalledAppFolderName(argv[1]);
     LoadGameEnvironmentFile(argv[1], appFolder);
     LoadGameEnvironmentFile(argv[0], appFolder);
-    LoadBundleEnvironment(argv[1]);
+    std::string identifier;
+    LoadBundleEnvironment(argv[1], identifier);
     LoadUserEnvironmentFile(argv[1]);
     LoadUserEnvironmentFile(argv[0]);
+    LC32Launch::Begin(launchStart, configuredGuestHome, identifier, argv[1]);
     LC32ProfileInitialize();
 
 #if TARGET_OS_SIMULATOR
@@ -1502,6 +1506,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     Dynarmic_map_file(true, 0x10000000, dyldPath);
     InstallGuestTracepointsFromEnvironment();
     Dynarmic_apply_guest_code_fixups();
+    LC32Launch::Mark("images-mapped");
     LC32_DEBUG_PRINTF("entry point: 0x%x\n", threadHandle.jit->Regs()[15]);
     
     // commpage 0xffff4000+0x1000
@@ -1615,6 +1620,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     // Go!
     Dynarmic_reg_1write(13, dyldStackPtr);
 
+    LC32Launch::Mark("guest-ready");
     const char *gdbListenAddress = getenv("GDB_LISTEN_ADDRESS");
     if (gdbListenAddress != NULL && gdbListenAddress[0] != '\0') {
         if (setupGDBStub(gdbListenAddress) != 0) {
