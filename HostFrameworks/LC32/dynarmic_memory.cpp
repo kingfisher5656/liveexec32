@@ -606,6 +606,9 @@ static void *GuestExecPageTableEntry(
         return nullptr;
     }
     uintptr_t encoded = EncodeGuestPageTableOffset(guestPageAddress, page->addr);
+    if ((encoded & uintptr_t{1}) != 0) {
+        return nullptr;  // Odd backing offset cannot carry bit-0 RX tag; use slow path.
+    }
     if ((page->perms & PROT_WRITE) == 0) {
         encoded |= uintptr_t{1};  // bit 0: strictly RX (non-writable executable)
     }

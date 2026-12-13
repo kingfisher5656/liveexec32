@@ -935,6 +935,9 @@ static void PrepareSpareJitCaches(size_t size) {
 static void PrewarmNativeGuestJits() {
     static std::once_flag once;
     std::call_once(once, [] {
+        if (sharedWorkerJitSlab != nullptr) {
+            return;
+        }
         const bool needPthreadPrewarm = NativeGuestPthreadPrewarmEnabled();
         const bool needWorkqueuePrewarm = NativeGuestWorkqueuePartitionEnabled();
         if (!needPthreadPrewarm && !needWorkqueuePrewarm) {
@@ -1723,8 +1726,10 @@ bool StartNativeGuestWorkqueueWorker(
     // Never build a fresh JIT on a dedicated workqueue miss once at least two
     // dedicated JITs prewarmed (ordinary + reserved event manager); requeue
     // and wait for a ready slot to retire. Fall back to on-demand creation if
-    // 0 or 1 dedicated JITs prewarmed.
-    const bool allowFreshBuild = !useDedicatedReadyPool;
+    // 0 or 1 dedicated JITs prewarmed, or when the shared slab supplies chunks
+    // on demand without prewarming.
+    const bool allowFreshBuild =
+        !useDedicatedReadyPool || sharedWorkerJitSlab != nullptr;
     const size_t codeCacheSize = partitioned
         ? DedicatedWorkqueueJitCacheSize()
         : NativeGuestJitCacheSize();
