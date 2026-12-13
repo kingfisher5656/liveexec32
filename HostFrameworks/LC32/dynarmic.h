@@ -232,6 +232,7 @@ typedef struct {
     size_t num_page_table_entries;
     void **page_table;
     void **write_page_table;
+    void **exec_page_table;
     union {
         DynarmicCallbacks32 *cb;
         Dynarmic::A32::UserCallbacks *ucb;
@@ -335,6 +336,7 @@ bool Dynarmic_guest_tracepoint_set(u64 address);
 // Patches known races in shipped guest code (matched by instruction
 // signature, never by app identity) before the guest starts running.
 void Dynarmic_apply_guest_code_fixups();
+void LC32SealDeferredTextSegments();
 size_t Dynarmic_debugger_thread_ids(
     gdb_thread_id_t *ids, size_t capacity);
 gdb_thread_id_t Dynarmic_debugger_current_thread();

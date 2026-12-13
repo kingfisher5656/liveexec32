@@ -595,12 +595,35 @@ void *GuestWritePageTableEntry(
         EncodeGuestPageTableOffset(guestPageAddress, page->addr));
 }
 
+static void *GuestExecPageTableEntry(
+        u64 guestPageAddress, const t_memory_page page) {
+    if (page == nullptr || page->addr == nullptr ||
+            (page->perms & PROT_EXEC) == 0) {
+        return nullptr;
+    }
+    const u64 index = guestPageAddress >> DYN_PAGE_BITS;
+    if (GuestPageEverExternal(index)) {
+        return nullptr;
+    }
+    uintptr_t encoded = EncodeGuestPageTableOffset(guestPageAddress, page->addr);
+    if ((page->perms & PROT_WRITE) == 0) {
+        encoded |= uintptr_t{1};  // bit 0: strictly RX (non-writable executable)
+    }
+    return reinterpret_cast<void *>(encoded);
+}
+
 void UpdateGuestPageTableEntries(
         u64 guestPageAddress,
         const t_memory_page page) {
     const u64 index = guestPageAddress >> DYN_PAGE_BITS;
     if (index >= sharedHandle.num_page_table_entries) {
         return;
+    }
+    if (sharedHandle.exec_page_table != nullptr) {
+        __atomic_store_n(
+            &sharedHandle.exec_page_table[index],
+            GuestExecPageTableEntry(guestPageAddress, page),
+            __ATOMIC_RELEASE);
     }
     if (sharedHandle.write_page_table != nullptr) {
         __atomic_store_n(
@@ -647,6 +670,11 @@ void ClearGuestPageTableEntries(u64 guestPageAddress) {
     const u64 index = guestPageAddress >> DYN_PAGE_BITS;
     if (index >= sharedHandle.num_page_table_entries) {
         return;
+    }
+    if (sharedHandle.exec_page_table != nullptr) {
+        __atomic_store_n(
+            &sharedHandle.exec_page_table[index],
+            nullptr, __ATOMIC_RELEASE);
     }
     if (sharedHandle.write_page_table != nullptr) {
         __atomic_store_n(
@@ -1001,13 +1029,50 @@ bool guest_memory_range_has_permissions(
     return true;
 }
 
-// Copy a single page's instruction words under one VM lock. Never retain
-// a host pointer past the lock or authorize read-ahead on writable code.
+// Lock-free epoch-guarded read of a single 4-byte aligned executable word.
+bool FastReadGuestCodeWord(u32 address, u32 *word) {
+    if ((address & 3u) != 0 || word == nullptr ||
+            !CurrentThreadInGuestVmEpoch() ||
+            sharedHandle.exec_page_table == nullptr) {
+        return false;
+    }
+    const u64 pageIdx = static_cast<u64>(address) >> DYN_PAGE_BITS;
+    if (pageIdx >= sharedHandle.num_page_table_entries) {
+        return false;
+    }
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(
+        __atomic_load_n(&sharedHandle.exec_page_table[pageIdx], __ATOMIC_ACQUIRE));
+    if (entry == 0) {
+        return false;
+    }
+    const uintptr_t hostBase = entry & ~uintptr_t{1};
+    memcpy(word, reinterpret_cast<const void *>(hostBase + address), sizeof(u32));
+    return true;
+}
+
+// Copy a single page's instruction words from strictly RX (non-writable)
+// memory. Uses the lock-free epoch-guarded exec_page_table when available.
 // Later debugger writes and protection changes still invalidate the JIT.
 bool ReadGuestReplayCode(u32 address, u32 *words, size_t count) {
     const size_t offset = address & DYN_PAGE_MASK;
     if ((address & 3) || !count || count > (DYN_PAGE_SIZE - offset) / sizeof(u32))
         return false;
+    if (CurrentThreadInGuestVmEpoch() && sharedHandle.exec_page_table != nullptr) {
+        const u64 pageIdx = static_cast<u64>(address) >> DYN_PAGE_BITS;
+        if (pageIdx < sharedHandle.num_page_table_entries) {
+            const uintptr_t entry = reinterpret_cast<uintptr_t>(
+                __atomic_load_n(&sharedHandle.exec_page_table[pageIdx], __ATOMIC_ACQUIRE));
+            if (entry != 0) {
+                if ((entry & uintptr_t{1}) == 0) {
+                    return false;  // writable executable page
+                }
+                const uintptr_t hostBase = entry & ~uintptr_t{1};
+                memcpy(words, reinterpret_cast<const void *>(hostBase + address),
+                       count * sizeof(u32));
+                return true;
+            }
+        }
+    }
     std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
     const char *page = get_memory_page_with_permissions_locked(address, PROT_EXEC);
     if (!page || (guestMemoryLookupCache.permissions & PROT_WRITE)) return false;

@@ -529,6 +529,7 @@ bool GuestProtectionIsValid(int protection);
 bool guest_memory_range_has_permissions(
     u64 address, size_t size, int requiredPermissions);
 bool ReadGuestReplayCode(u32 address, u32 *words, size_t count);
+bool FastReadGuestCodeWord(u32 address, u32 *word);
 bool read_guest_memory_with_permissions(
     u64 address, void *destination, size_t size,
     int requiredPermissions);

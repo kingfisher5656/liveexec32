@@ -1,6 +1,7 @@
 #include "jit_snapshot.h"
 
 #include <CommonCrypto/CommonHMAC.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -66,11 +67,14 @@ bool SnapshotFile::Open(const std::string& home, const std::string& bundle, cons
     char filename[64];
     uint64_t suffix;
     std::memcpy(&suffix, game.data(), sizeof(suffix));
-    snprintf(filename, sizeof(filename), "LC32-Translations-v1-%016llx",
+    snprintf(filename, sizeof(filename), "LC32-Translations-v2-%016llx",
              static_cast<unsigned long long>(suffix));
     name = filename;
+    const char* codeFixesEnv = getenv("LC32_CODE_FIXES");
+    const uint64_t codeFixesEnabled = (!codeFixesEnv || strcmp(codeFixesEnv, "0") != 0) ? 1 : 0;
     const uint64_t stamp[] = {static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
-        static_cast<uint64_t>(st.st_mtimespec.tv_sec), static_cast<uint64_t>(st.st_mtimespec.tv_nsec)};
+        static_cast<uint64_t>(st.st_mtimespec.tv_sec), static_cast<uint64_t>(st.st_mtimespec.tv_nsec),
+        codeFixesEnabled};
     const auto buildKey = Tag(game, build.data(), build.size());
     signingKey = Tag(buildKey, stamp, sizeof(stamp));
     return true;
@@ -91,11 +95,21 @@ SnapshotFile::Reader::~Reader() {
 bool SnapshotFile::Reader::Read(void* context, std::byte* data, size_t size) {
     const auto& r = *static_cast<Reader*>(context);
     Key stored{};
-    if (!size || size != r.bytes || !ReadAll(r.fd, stored.data(), stored.size()) ||
-        !ReadAll(r.fd, data, size)) return false;
-    // Authenticate the private bytes used for replay. A mapped file could be
-    // changed between verification and the last lookup in the next session.
-    const auto tag = Tag(r.file.signingKey, data, size);
+    if (!size || size != r.bytes || !ReadAll(r.fd, stored.data(), stored.size())) return false;
+    // Stream-read and HMAC in 1 MiB chunks so payload bytes stay hot in L2 cache.
+    // A mapped file could be changed between verification and the last lookup.
+    CCHmacContext ctx;
+    CCHmacInit(&ctx, kCCHmacAlgSHA256, r.file.signingKey.data(), r.file.signingKey.size());
+    constexpr size_t chunkBytes = 1u << 20;
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t n = std::min(chunkBytes, size - offset);
+        if (!ReadAll(r.fd, data + offset, n)) return false;
+        CCHmacUpdate(&ctx, data + offset, n);
+        offset += n;
+    }
+    Key tag{};
+    CCHmacFinal(&ctx, tag.data());
     return timingsafe_bcmp(tag.data(), stored.data(), tag.size()) == 0;
 }
 

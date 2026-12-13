@@ -9676,6 +9676,7 @@ int LC32_UIKit_UIApplicationMain(u32 r2, u32 r3, u32 sp) {
         return LC32RunDebuggerAwareMainRunLoop();
     }
     firstEntry = false;
+    LC32SealDeferredTextSegments();
     LC32Launch::EnterApplication();
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32UIKitLegacyCompatibilityEnabled() || LC32NativeLegacyRotationEnabled()) {

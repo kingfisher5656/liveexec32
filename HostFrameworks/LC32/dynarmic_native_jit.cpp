@@ -1077,7 +1077,10 @@ static bool BuildNativeGuestJitParts(
         Dynarmic::A32::UserConfig config;
         config.callbacks =
             DynarmicCallbacks32UserCallbacks(parts.callbacks);
-        config.coprocessors[15] = DynarmicCallbacks32CP15(parts.callbacks);
+        auto workerCp15 = DynarmicCallbacks32CP15(parts.callbacks);
+        config.coprocessors[15] = workerCp15;
+        config.cp15_uro_ptr = &workerCp15->uro;
+        config.cp15_uprw_ptr = &workerCp15->uprw;
         config.processor_id = processorId;
         LC32Translations::Attach(config);
         if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId)
@@ -1198,7 +1201,10 @@ static bool BuildNativeGuestJitParts(
     Dynarmic::A32::UserConfig config;
     config.callbacks =
         DynarmicCallbacks32UserCallbacks(parts.callbacks);
-    config.coprocessors[15] = DynarmicCallbacks32CP15(parts.callbacks);
+    auto legacyWorkerCp15 = DynarmicCallbacks32CP15(parts.callbacks);
+    config.coprocessors[15] = legacyWorkerCp15;
+    config.cp15_uro_ptr = &legacyWorkerCp15->uro;
+    config.cp15_uprw_ptr = &legacyWorkerCp15->uprw;
     config.processor_id = processorId;
     LC32Translations::Attach(config);
     if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId)

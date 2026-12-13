@@ -14,7 +14,7 @@
 namespace LC32Translations {
 namespace {
 using Cache = Dynarmic::A32::TranslationCache;
-constexpr size_t capacity = 32 << 20;
+constexpr size_t capacity = 128 << 20;  // Lazy mmap-backed; unused pages cost 0 RAM.
 std::shared_ptr<Cache> bank;
 std::unique_ptr<SnapshotFile> file;
 std::string guestHome, identifier, binary;

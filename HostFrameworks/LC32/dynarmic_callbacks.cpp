@@ -483,7 +483,8 @@ public:
         }
 #endif
         uint32_t result = 0;
-        if (!read_guest_memory_with_permissions(
+        if (!FastReadGuestCodeWord(vaddr, &result) &&
+            !read_guest_memory_with_permissions(
                 vaddr, &result, sizeof(result),
                 PROT_EXEC)) {
             return std::nullopt;

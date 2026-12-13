@@ -437,6 +437,216 @@ bool LC32SelectARMImage(
 
 } // anonymous namespace
 
+namespace {
+
+struct DeferredSealRange {
+    u32 address;
+    u32 size;
+};
+std::vector<DeferredSealRange> gDeferredSealTextRanges;
+
+bool SkipUleb128(const uint8_t *&p, const uint8_t *end) {
+    unsigned shift = 0;
+    while (p < end) {
+        const uint8_t byte = *p++;
+        if ((byte & 0x80u) == 0) return true;
+        shift += 7;
+        if (shift >= 64) return false;
+    }
+    return false;
+}
+
+bool SkipSleb128(const uint8_t *&p, const uint8_t *end) {
+    return SkipUleb128(p, end);
+}
+
+struct MachOSegmentSummary {
+    uint32_t vmaddr;
+    uint32_t vmsize;
+    bool isExec;
+};
+
+bool RebaseStreamTouchesExec(const uint8_t *base, size_t imageSize,
+                             uint32_t off, uint32_t size,
+                             const std::vector<MachOSegmentSummary> &segs) {
+    if (size == 0) return false;
+    if (static_cast<uint64_t>(off) + size > imageSize) return true;
+    const uint8_t *p = base + off;
+    const uint8_t *end = p + size;
+    while (p < end) {
+        const uint8_t byte = *p++;
+        const uint8_t opcode = byte & REBASE_OPCODE_MASK;
+        const uint8_t imm = byte & REBASE_IMMEDIATE_MASK;
+        switch (opcode) {
+        case REBASE_OPCODE_DONE:
+            return false;
+        case REBASE_OPCODE_SET_TYPE_IMM:
+        case REBASE_OPCODE_ADD_ADDR_IMM_SCALED:
+        case REBASE_OPCODE_DO_REBASE_IMM_TIMES:
+            break;
+        case REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            if (imm >= segs.size() || segs[imm].isExec) return true;
+            if (!SkipUleb128(p, end)) return true;
+            break;
+        case REBASE_OPCODE_ADD_ADDR_ULEB:
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES:
+        case REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB:
+            if (!SkipUleb128(p, end)) return true;
+            break;
+        case REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB:
+            if (!SkipUleb128(p, end) || !SkipUleb128(p, end)) return true;
+            break;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BindStreamTouchesExec(const uint8_t *base, size_t imageSize,
+                           uint32_t off, uint32_t size,
+                           const std::vector<MachOSegmentSummary> &segs) {
+    if (size == 0) return false;
+    if (static_cast<uint64_t>(off) + size > imageSize) return true;
+    const uint8_t *p = base + off;
+    const uint8_t *end = p + size;
+    while (p < end) {
+        const uint8_t byte = *p++;
+        const uint8_t opcode = byte & BIND_OPCODE_MASK;
+        const uint8_t imm = byte & BIND_IMMEDIATE_MASK;
+        switch (opcode) {
+        case BIND_OPCODE_DONE:
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
+        case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
+        case BIND_OPCODE_SET_TYPE_IMM:
+        case BIND_OPCODE_DO_BIND:
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
+            break;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
+        case BIND_OPCODE_ADD_ADDR_ULEB:
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
+            if (!SkipUleb128(p, end)) return true;
+            break;
+        case BIND_OPCODE_SET_ADDEND_SLEB:
+            if (!SkipSleb128(p, end)) return true;
+            break;
+        case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
+            if (imm >= segs.size() || segs[imm].isExec) return true;
+            if (!SkipUleb128(p, end)) return true;
+            break;
+        case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
+            while (p < end && *p != 0) ++p;
+            if (p >= end) return true;
+            ++p;
+            break;
+        case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
+            if (!SkipUleb128(p, end) || !SkipUleb128(p, end)) return true;
+            break;
+        default:
+            return true;
+        }
+    }
+    return false;
+}
+
+// Returns true if dyld may write into any executable segment (e.g. BioShock's
+// 69 weak binds into __TEXT,__text). Clean images map __TEXT as RX immediately
+// so batched translation replay works on dyld and the main binary; images with
+// text relocations map RWX during dyld and seal RX on UIApplicationMain.
+bool MachOExecutableSegmentsNeedWriteDuringDyld(
+        const struct mach_header *header, size_t imageSize) {
+    const uint8_t *base = reinterpret_cast<const uint8_t *>(header);
+    std::vector<MachOSegmentSummary> segs;
+    bool hasFirstNonZero = false;
+    uint32_t firstNonZeroVmAddr = 0;
+    const dyld_info_command *dyldInfo = nullptr;
+    const dysymtab_command *dysymtab = nullptr;
+
+    uintptr_t cur = reinterpret_cast<uintptr_t>(header) + sizeof(mach_header);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        const auto *lc = reinterpret_cast<const load_command *>(cur);
+        if (lc->cmd == LC_SEGMENT) {
+            segment_command seg = {};
+            u32 fileMappingSize = 0;
+            if (!LC32ReadSegmentCommand(reinterpret_cast<const uint8_t *>(lc),
+                                         lc->cmdsize, imageSize, &seg, &fileMappingSize)) {
+                return true;
+            }
+            const bool isPageZero = strncmp(seg.segname, "__PAGEZERO", 10) == 0;
+            const bool isExec = (seg.initprot & PROT_EXEC) != 0;
+            if (!isPageZero && !hasFirstNonZero) {
+                hasFirstNonZero = true;
+                firstNonZeroVmAddr = seg.vmaddr;
+            }
+            segs.push_back({seg.vmaddr, seg.vmsize, isExec});
+            if (isExec && seg.nsects > 0) {
+                const auto *sections = reinterpret_cast<const section *>(
+                    reinterpret_cast<const uint8_t *>(lc) + sizeof(segment_command));
+                for (uint32_t s = 0; s < seg.nsects; ++s) {
+                    if (sections[s].nreloc > 0 ||
+                        (sections[s].flags & (S_ATTR_EXT_RELOC | S_ATTR_LOC_RELOC)) != 0) {
+                        return true;
+                    }
+                }
+            }
+        } else if ((lc->cmd == LC_DYLD_INFO || lc->cmd == LC_DYLD_INFO_ONLY) &&
+                   lc->cmdsize >= sizeof(dyld_info_command)) {
+            dyldInfo = reinterpret_cast<const dyld_info_command *>(lc);
+        } else if (lc->cmd == LC_DYSYMTAB && lc->cmdsize >= sizeof(dysymtab_command)) {
+            dysymtab = reinterpret_cast<const dysymtab_command *>(lc);
+        }
+        cur += lc->cmdsize;
+    }
+
+    if (dyldInfo) {
+        if (RebaseStreamTouchesExec(base, imageSize, dyldInfo->rebase_off, dyldInfo->rebase_size, segs) ||
+            BindStreamTouchesExec(base, imageSize, dyldInfo->bind_off, dyldInfo->bind_size, segs) ||
+            BindStreamTouchesExec(base, imageSize, dyldInfo->weak_bind_off, dyldInfo->weak_bind_size, segs) ||
+            BindStreamTouchesExec(base, imageSize, dyldInfo->lazy_bind_off, dyldInfo->lazy_bind_size, segs)) {
+            return true;
+        }
+    }
+
+    if (dysymtab && (dysymtab->nlocrel > 0 || dysymtab->nextrel > 0)) {
+        auto relocsTouchExec = [&](uint32_t off, uint32_t count) -> bool {
+            if (count == 0) return false;
+            const uint64_t bytes = static_cast<uint64_t>(count) * sizeof(relocation_info);
+            if (static_cast<uint64_t>(off) + bytes > imageSize) return true;
+            const auto *relocs = reinterpret_cast<const relocation_info *>(base + off);
+            for (uint32_t r = 0; r < count; ++r) {
+                if ((relocs[r].r_address & R_SCATTERED) != 0) return true;
+                const uint64_t addr = static_cast<uint64_t>(firstNonZeroVmAddr) +
+                    static_cast<uint32_t>(relocs[r].r_address);
+                for (const auto &seg : segs) {
+                    if (seg.isExec && addr >= seg.vmaddr &&
+                        addr < static_cast<uint64_t>(seg.vmaddr) + seg.vmsize) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (relocsTouchExec(dysymtab->locreloff, dysymtab->nlocrel) ||
+            relocsTouchExec(dysymtab->extreloff, dysymtab->nextrel)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+}  // namespace
+
+void LC32SealDeferredTextSegments() {
+    if (gDeferredSealTextRanges.empty()) return;
+    for (const auto &range : gDeferredSealTextRanges) {
+        const int err = Dynarmic_mprotect(range.address, range.size, PROT_READ | PROT_EXEC);
+        fprintf(stderr, "LC32: sealed deferred __TEXT 0x%08x+0x%x to RX (ret=%d)\n",
+                range.address, range.size, err);
+    }
+    gDeferredSealTextRanges.clear();
+}
+
 u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
@@ -510,6 +720,8 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
         LC32_DEBUG_PRINTF("LC32: mapping non-PIE executable at preferred addresses\n");
     }
     
+    const bool execNeedsWriteDuringDyld =
+        MachOExecutableSegmentsNeedWriteDuringDyld(header, selectedImage.size);
     uintptr_t cur = (uintptr_t)header + sizeof(mach_header);
     load_command *lc;
     int firstIndex = 0;
@@ -584,16 +796,24 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                 map + segment.fileoff + segment.filesize,
                 guestSegmentAddress);
             /*
-             * dyld rebases and patches these direct file mappings in place,
-             * and the debugger also needs to plant software breakpoints.
-             * Preserve the loader's historically writable view while adding
-             * execute permission only to Mach-O segments that requested it;
-             * data-only segments must remain non-executable now that
-             * instruction fetches enforce guest execute permission.
+             * Map clean executable segments (no relocations or weak binds
+             * targeting __TEXT) directly as PROT_READ | PROT_EXEC so batched
+             * translation replay validates dyld and the main binary without
+             * scalar fallback. Debugger writes and code fixups write to the RW
+             * host backing directly. Images with __TEXT relocations (e.g.
+             * BioShock's weak binds) remain writable during dyld and seal RX
+             * on UIApplicationMain.
              */
-            const int segmentProtection =
-                PROT_READ | PROT_WRITE |
-                (segment.initprot & PROT_EXEC);
+            const bool isReadOnlyExecSegment =
+                (segment.initprot & PROT_EXEC) != 0 &&
+                (segment.initprot & PROT_WRITE) == 0;
+            const bool deferSeal = isReadOnlyExecSegment && execNeedsWriteDuringDyld;
+            const int segmentProtection = (isReadOnlyExecSegment && !execNeedsWriteDuringDyld)
+                ? (PROT_READ | PROT_EXEC)
+                : (PROT_READ | PROT_WRITE | (segment.initprot & PROT_EXEC));
+            if (deferSeal && segment.vmsize > 0) {
+                gDeferredSealTextRanges.push_back({guestSegmentAddress, segment.vmsize});
+            }
             u32 mappedAddr = 0;
             if(fileMappingSize > 0) {
                 mappedAddr = Dynarmic_direct_mmap(

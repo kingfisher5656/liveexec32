@@ -250,7 +250,10 @@ bool Dynarmic_nativeInitialize() {
         Dynarmic::A32::UserConfig config;
         config.callbacks =
             DynarmicCallbacks32UserCallbacks(callbacks);
-        config.coprocessors[15] = DynarmicCallbacks32CP15(callbacks);
+        auto mainCp15 = DynarmicCallbacks32CP15(callbacks);
+        config.coprocessors[15] = mainCp15;
+        config.cp15_uro_ptr = &mainCp15->uro;
+        config.cp15_uprw_ptr = &mainCp15->uprw;
         config.processor_id = 0;
         config.global_monitor = sharedHandle.monitor;
         config.always_little_endian = false;
@@ -268,6 +271,7 @@ bool Dynarmic_nativeInitialize() {
             fprintf(stderr, "nativeInitialize mmap failed[%s->%s:%d] size=0x%zx, errno=%d, msg=%s\n", __FILE__, __func__, __LINE__, size, errno, strerror(errno));
             sharedHandle.page_table = NULL;
             sharedHandle.write_page_table = NULL;
+            sharedHandle.exec_page_table = NULL;
         } else {
             sharedHandle.write_page_table = (void **)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
             if(sharedHandle.write_page_table == MAP_FAILED) {
@@ -275,6 +279,13 @@ bool Dynarmic_nativeInitialize() {
                 munmap(sharedHandle.page_table, size);
                 sharedHandle.page_table = NULL;
                 sharedHandle.write_page_table = NULL;
+                sharedHandle.exec_page_table = NULL;
+            } else {
+                sharedHandle.exec_page_table = (void **)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+                if(sharedHandle.exec_page_table == MAP_FAILED) {
+                    fprintf(stderr, "nativeInitialize exec_page_table mmap failed[%s->%s:%d] size=0x%zx, errno=%d, msg=%s\n", __FILE__, __func__, __LINE__, size, errno, strerror(errno));
+                    sharedHandle.exec_page_table = NULL;
+                }
             }
         }
         if (sharedHandle.page_table != NULL && sharedHandle.write_page_table != NULL) {
@@ -499,10 +510,15 @@ void Dynarmic_nativeDestroy() {
         }
     }
     if (sharedHandle.page_table != nullptr ||
-            sharedHandle.write_page_table != nullptr) {
+            sharedHandle.write_page_table != nullptr ||
+            sharedHandle.exec_page_table != nullptr) {
         const size_t tableSize =
             sharedHandle.num_page_table_entries *
             sizeof(void *);
+        if (sharedHandle.exec_page_table != nullptr) {
+            (void)munmap(sharedHandle.exec_page_table, tableSize);
+            sharedHandle.exec_page_table = nullptr;
+        }
         if (sharedHandle.write_page_table != nullptr) {
             const int result = munmap(
                 sharedHandle.write_page_table, tableSize);
