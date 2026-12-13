@@ -328,6 +328,11 @@ typedef struct LC32SilentAudioUnit {
     /* RemoteIO kAudioOutputUnitProperty_EnableIO: [0] input bus (microphone,
      * never captured here), [1] output bus. */
     UInt32 enableIO[2];
+    /* RemoteIO input side. Nothing is captured, so the input callback is
+     * stored but never run: the client format of microphone samples
+     * (Output scope, bus 1) and kAudioOutputUnitProperty_SetInputCallback. */
+    AudioStreamBasicDescription microphoneFormat;
+    AURenderCallbackStruct inputCallback;
     AURenderCallbackStruct renderCallback;
     LC32SilentAudioRenderNotify *renderNotifies;
     size_t renderNotifyCount;
@@ -1022,6 +1027,7 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
          * after instantiation; CRI Atom (e.g. Miku Flick/02) calls
          * AudioUnitInitialize before setting StreamFormat and RenderCallback. */
         silent->format = LC32SilentAudioCanonicalFormat(2);
+        silent->microphoneFormat = LC32SilentAudioCanonicalFormat(1);
         silent->enableIO[1] = 1;
     }
     *outInstance = (AudioComponentInstance)silent;
@@ -1078,6 +1084,34 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
                 return kAudioUnitErr_Initialized;
             }
             silent->enableIO[inElement == 0] = *(const UInt32 *)inData != 0;
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+        /* N.O.V.A. 3's VOX also enables the microphone bus, then sets the
+         * format it wants microphone samples in (Output scope of bus 1) and
+         * an input callback. A failure of either abandons all game audio
+         * (-10879 from _InitializeAudioUnit). Accept and store both. */
+        if(inID == kAudioUnitProperty_StreamFormat &&
+           inScope == kAudioUnitScope_Output && inElement == 1 &&
+           inDataSize == sizeof(silent->microphoneFormat)) {
+            if(__atomic_load_n(&silent->started, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_Initialized;
+            }
+            if(!LC32SilentAudioFormatIsValid(inData)) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            memcpy(&silent->microphoneFormat, inData,
+                sizeof(silent->microphoneFormat));
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+        if(inID == kAudioOutputUnitProperty_SetInputCallback &&
+           inScope == kAudioUnitScope_Global && inElement <= 1 &&
+           inDataSize == sizeof(silent->inputCallback)) {
+            memcpy(&silent->inputCallback, inData,
+                sizeof(silent->inputCallback));
             pthread_mutex_unlock(&silent->mutex);
             return noErr;
         }
@@ -1355,6 +1389,21 @@ OSStatus AudioUnitGetProperty(AudioUnit inUnit, AudioUnitPropertyID inID,
             return kAudio_ParamError;
         }
         memcpy(outData, &silent->format, required);
+        *ioDataSize = required;
+        pthread_mutex_unlock(&silent->mutex);
+        return noErr;
+    }
+
+    if(silent->kind == LC32SilentAudioUnitKindRemoteIO &&
+       inID == kAudioUnitProperty_StreamFormat &&
+       inScope == kAudioUnitScope_Output && inElement == 1) {
+        const UInt32 required = sizeof(silent->microphoneFormat);
+        if(*ioDataSize < required) {
+            *ioDataSize = required;
+            pthread_mutex_unlock(&silent->mutex);
+            return kAudio_ParamError;
+        }
+        memcpy(outData, &silent->microphoneFormat, required);
         *ioDataSize = required;
         pthread_mutex_unlock(&silent->mutex);
         return noErr;

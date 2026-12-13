@@ -51,6 +51,11 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * truncates mid-UUID, crashing in fwrite/flockfile(NULL) when DMD spills
      * frames to disk on the 3rd-4th shot. */
     {"com.cycloramic", "LC32_SHORT_HOME", "1"},
+    /* N.O.V.A. 3 (Gameloft VOX): 512-frame RemoteIO quanta starve on the
+     * default fixed 3-buffer (32 ms) host queue on device (pops/crackles).
+     * Opt in to the adaptive RemoteIO queue (starts at 3, grows up to ~80 ms
+     * on underruns) while keeping other games at low fixed 3-buffer latency. */
+    {"com.gameloft.nova3", "LC32_REMOTEIO_LATENCY_MS", "auto"},
 };
 
 static inline const char *LC32BuiltinGameSettingValue(

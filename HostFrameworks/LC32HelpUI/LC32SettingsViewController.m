@@ -716,6 +716,17 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
         return [value hasPrefix:@"0"] ? @"Trait layout fix off" : @"Trait layout fix on";
     if([key isEqualToString:@"LC32_SHORT_HOME"])
         return [value hasPrefix:@"0"] ? @"Short home off" : @"Short home on";
+    if([key isEqualToString:@"LC32_REMOTEIO_LATENCY_MS"]) {
+        if([value caseInsensitiveCompare:@"auto"] == NSOrderedSame ||
+                [value caseInsensitiveCompare:@"adaptive"] == NSOrderedSame) {
+            return @"Adaptive audio";
+        }
+        if([value isEqualToString:@"0"] ||
+                [value caseInsensitiveCompare:@"off"] == NSOrderedSame) {
+            return @"Default audio";
+        }
+        return [NSString stringWithFormat:@"Audio %@ ms", value];
+    }
     return key;
 }
 

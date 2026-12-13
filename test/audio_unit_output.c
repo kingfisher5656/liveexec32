@@ -26,6 +26,20 @@ typedef struct {
     volatile OSStatus selfNotifyRemoveStatus;
 } OutputState;
 
+static OSStatus input_callback(void *refCon,
+                               AudioUnitRenderActionFlags *actionFlags,
+                               const AudioTimeStamp *timeStamp,
+                               UInt32 busNumber, UInt32 frameCount,
+                               AudioBufferList *data) {
+    (void)actionFlags;
+    (void)timeStamp;
+    (void)busNumber;
+    (void)frameCount;
+    (void)data;
+    ++*(int *)refCon;
+    return noErr;
+}
+
 static int notify_arguments_valid(OutputState *state,
                                   AudioUnitRenderActionFlags *actionFlags,
                                   const AudioTimeStamp *timeStamp,
@@ -215,6 +229,44 @@ int main(void) {
         AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Input, 0, &format, sizeof(format)));
 
+    /* Gameloft VOX (N.O.V.A. 3) order: enable the microphone bus, set the
+     * microphone-side format and an input callback, then the render
+     * callback. The input callback must never run (nothing is captured). */
+    const UInt32 enableInput = 1;
+    passed &= report_status("audio-unit-output-enable-input",
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Input, 1, &enableInput, sizeof(enableInput)));
+    AudioStreamBasicDescription microphoneFormat = format;
+    microphoneFormat.mBytesPerPacket = 2;
+    microphoneFormat.mBytesPerFrame = 2;
+    microphoneFormat.mChannelsPerFrame = 1;
+    passed &= report_status("audio-unit-output-microphone-format",
+        AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output, 1, &microphoneFormat,
+            sizeof(microphoneFormat)));
+    AudioStreamBasicDescription readMicrophoneFormat = {0};
+    UInt32 readMicrophoneSize = sizeof(readMicrophoneFormat);
+    const OSStatus readMicrophoneStatus = AudioUnitGetProperty(unit,
+        kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1,
+        &readMicrophoneFormat, &readMicrophoneSize);
+    const int microphoneReadBack = readMicrophoneStatus == noErr &&
+        readMicrophoneSize == sizeof(readMicrophoneFormat) &&
+        readMicrophoneFormat.mChannelsPerFrame == 1 &&
+        readMicrophoneFormat.mBytesPerFrame == 2;
+    passed &= microphoneReadBack;
+    printf("audio-unit-output-microphone-format-read: %s (%d)\n",
+        microphoneReadBack ? "PASS" : "FAIL", (int)readMicrophoneStatus);
+    static int inputCallbackRuns;
+    AURenderCallbackStruct inputCallback = {
+        .inputProc = input_callback,
+        .inputProcRefCon = &inputCallbackRuns,
+    };
+    passed &= report_status("audio-unit-output-input-callback",
+        AudioUnitSetProperty(unit,
+            kAudioOutputUnitProperty_SetInputCallback,
+            kAudioUnitScope_Global, 1, &inputCallback,
+            sizeof(inputCallback)));
+
     OutputState state = {
         .unit = unit,
         .callbackValid = 1,
@@ -262,6 +314,10 @@ int main(void) {
     printf("audio-unit-output-rendered: %s (callbacks=%u frames=%u)\n",
         firstRunValid ? "PASS" : "FAIL", (unsigned)firstCount,
         (unsigned)state.lastFrameCount);
+    const int inputCallbackIdle = inputCallbackRuns == 0;
+    passed &= inputCallbackIdle;
+    printf("audio-unit-output-input-callback-idle: %s (%d)\n",
+        inputCallbackIdle ? "PASS" : "FAIL", inputCallbackRuns);
 
     const int notifyValid = state.notifyValid &&
         state.notifyPreCount == firstCount &&

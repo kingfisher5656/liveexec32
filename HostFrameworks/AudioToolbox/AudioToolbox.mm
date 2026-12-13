@@ -5,6 +5,8 @@
 #include "../../GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h"
 
 #include <objc/message.h>
+#include <pthread/qos.h>
+#include <strings.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -15,13 +17,34 @@
 #include <unordered_map>
 #include <vector>
 
+bool NativeGuestThreadsEnabled();
+
 namespace {
 
 constexpr size_t kMaximumPropertyBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaximumAudioBytes = 256u * 1024u * 1024u;
 constexpr u32 kMaximumAudioBuffers = 64;
-constexpr u32 kRemoteIOOutputBufferCount = 3;
+/* The RemoteIO sink defaults to a fixed three guest quanta (32 ms for 512
+ * frames at 48 kHz) so existing games keep their low latency and A/V sync.
+ * LC32_REMOTEIO_LATENCY_MS=auto (or adaptive) opts a game in to adaptive
+ * growth (3 buffers, +2 per dry event up to ~80 ms) for games like N.O.V.A. 3
+ * that starve at three buffers on device. A numeric value (10-1000) fixes the
+ * target queue depth in milliseconds instead. */
+constexpr u32 kRemoteIOOutputMinimumBufferCount = 3;
+constexpr u32 kRemoteIOOutputMaximumBufferCount = 16;
+constexpr u32 kRemoteIOOutputDefaultLatencyMilliseconds = 80;
+constexpr u32 kRemoteIOOutputGrowthBuffers = 2;
+/* Starvation that follows a longer stall (a movie pausing the game's audio,
+ * a load, a dropped quantum) is not helped by a deeper queue, and the native
+ * queue's catch-up afterwards reads as many dry submits. Do not grow for
+ * those. */
+constexpr auto kRemoteIOOutputLongStall = std::chrono::milliseconds(250);
+constexpr auto kRemoteIOOutputLongStallQuiet = std::chrono::seconds(3);
+/* One starvation episode can leave several consecutive submits dry. */
+constexpr auto kRemoteIOOutputGrowthSpacing = std::chrono::milliseconds(500);
 constexpr u32 kRemoteIOOutputPrimeBufferCount = 2;
+static_assert(kRemoteIOOutputPrimeBufferCount <=
+    kRemoteIOOutputMinimumBufferCount);
 constexpr u32 kRemoteIOOutputMaximumFrames = 4096;
 constexpr u32 kRemoteIOOutputMaximumChannels = 32;
 constexpr size_t kRemoteIOOutputMaximumBufferBytes =
@@ -185,7 +208,28 @@ struct RemoteIOOutputEntry {
     u32 nativeBufferBytes = 0;
     u32 submitTimeoutMilliseconds = 100;
     bool nonInterleaved = false;
-    RemoteIOOutputBufferEntry buffers[kRemoteIOOutputBufferCount];
+    /* Allocated native buffers, and how many of them may be queued at once
+     * (fixed at 3 by default; grows on underruns only with
+     * LC32_REMOTEIO_LATENCY_MS=auto/adaptive). */
+    u32 bufferCount = kRemoteIOOutputMinimumBufferCount;
+    u32 queueLimit = kRemoteIOOutputMinimumBufferCount;
+    RemoteIOOutputBufferEntry buffers[kRemoteIOOutputMaximumBufferCount];
+    /* Underrun diagnostics, guarded by mutex. A submit that finds no buffer
+     * still queued means the native queue ran out of guest PCM. */
+    std::chrono::steady_clock::time_point started;
+    std::chrono::steady_clock::time_point windowStart;
+    std::chrono::steady_clock::time_point lastSubmitDone;
+    std::chrono::steady_clock::time_point lastCallback;
+    std::chrono::steady_clock::time_point lastLongStall;
+    std::chrono::steady_clock::time_point lastGrowth;
+    u32 windowSubmits = 0;
+    u32 windowDry = 0;
+    u32 windowDropped = 0;
+    double windowRenderMaxMs = 0;
+    double windowEnqueueMaxMs = 0;
+    double windowCallbackGapMaxMs = 0;
+    uint64_t totalDry = 0;
+    bool cadenceLogged = false;
     std::mutex mutex;
     std::condition_variable condition;
     u32 activeUsers = 0;
@@ -1546,7 +1590,18 @@ void RemoteIOOutputCallback(void *rawEntry, AudioQueueRef queue,
         std::lock_guard<std::mutex> lock(entry->mutex);
         ++entry->activeCallbacks;
         if(!entry->disposing && queue == entry->queue) {
-            for(auto &candidate : entry->buffers) {
+            const auto now = std::chrono::steady_clock::now();
+            if(entry->lastCallback.time_since_epoch().count()) {
+                const double gap = std::chrono::duration<double,
+                    std::milli>(now - entry->lastCallback).count();
+                if(gap > entry->windowCallbackGapMaxMs)
+                    entry->windowCallbackGapMaxMs = gap;
+                if(now - entry->lastCallback > kRemoteIOOutputLongStall)
+                    entry->lastLongStall = now;
+            }
+            entry->lastCallback = now;
+            for(u32 index = 0; index < entry->bufferCount; ++index) {
+                auto &candidate = entry->buffers[index];
                 if(candidate.buffer != nativeBuffer) continue;
                 if(candidate.state ==
                         RemoteIOOutputBufferState::Enqueued) {
@@ -1587,6 +1642,46 @@ private:
     std::shared_ptr<RemoteIOOutputEntry> entry_;
     bool active_ = false;
 };
+
+enum class RemoteIOOutputLatencyMode : uint8_t {
+    DefaultFixed,
+    FixedMilliseconds,
+    Adaptive,
+};
+
+struct RemoteIOOutputLatency {
+    u32 milliseconds;
+    RemoteIOOutputLatencyMode mode;
+};
+
+RemoteIOOutputLatency RemoteIOOutputLatencySetting() {
+    static const RemoteIOOutputLatency latency = [] {
+        const char *value = getenv("LC32_REMOTEIO_LATENCY_MS");
+        if(value && *value) {
+            if(strcasecmp(value, "auto") == 0 ||
+               strcasecmp(value, "adaptive") == 0) {
+                fprintf(stderr, "LC32 audio: RemoteIO output adaptive "
+                    "queue up to %u ms (LC32_REMOTEIO_LATENCY_MS)\n",
+                    kRemoteIOOutputDefaultLatencyMilliseconds);
+                return RemoteIOOutputLatency{
+                    kRemoteIOOutputDefaultLatencyMilliseconds,
+                    RemoteIOOutputLatencyMode::Adaptive};
+            }
+            char *end = nullptr;
+            const long parsed = strtol(value, &end, 10);
+            if(end != value && *end == '\0' && parsed >= 10 &&
+               parsed <= 1000) {
+                fprintf(stderr, "LC32 audio: RemoteIO output latency "
+                    "fixed at %ld ms (LC32_REMOTEIO_LATENCY_MS)\n", parsed);
+                return RemoteIOOutputLatency{static_cast<u32>(parsed),
+                    RemoteIOOutputLatencyMode::FixedMilliseconds};
+            }
+        }
+        return RemoteIOOutputLatency{0,
+            RemoteIOOutputLatencyMode::DefaultFixed};
+    }();
+    return latency;
+}
 
 OSStatus ConfigureRemoteIOOutputEntry(
         RemoteIOOutputEntry &entry,
@@ -1646,6 +1741,22 @@ OSStatus ConfigureRemoteIOOutputEntry(
     entry.nativeBytesPerFrame = nativeFormat.mBytesPerFrame;
     entry.nativeBufferBytes = static_cast<u32>(nativeBufferBytes);
     entry.nonInterleaved = nonInterleaved;
+    const RemoteIOOutputLatency latency = RemoteIOOutputLatencySetting();
+    if(latency.mode == RemoteIOOutputLatencyMode::DefaultFixed) {
+        entry.bufferCount = kRemoteIOOutputMinimumBufferCount;
+        entry.queueLimit = kRemoteIOOutputMinimumBufferCount;
+    } else {
+        const double wantedBuffers = latency.milliseconds *
+            guestFormat.mSampleRate / (1000.0 * framesPerQuantum);
+        entry.bufferCount = wantedBuffers <= kRemoteIOOutputMinimumBufferCount
+            ? kRemoteIOOutputMinimumBufferCount
+            : wantedBuffers >= kRemoteIOOutputMaximumBufferCount
+                ? kRemoteIOOutputMaximumBufferCount
+                : static_cast<u32>(ceil(wantedBuffers));
+        entry.queueLimit =
+            latency.mode == RemoteIOOutputLatencyMode::FixedMilliseconds
+                ? entry.bufferCount : kRemoteIOOutputMinimumBufferCount;
+    }
     const double timeoutMilliseconds =
         3000.0 * framesPerQuantum / guestFormat.mSampleRate;
     entry.submitTimeoutMilliseconds = static_cast<u32>(
@@ -1730,7 +1841,8 @@ OSStatus DispatchRemoteIOOutputStart(
     }
     if(status != noErr) return status;
     entry->queue = queue;
-    for(auto &buffer : entry->buffers) {
+    for(u32 index = 0; index < entry->bufferCount; ++index) {
+        auto &buffer = entry->buffers[index];
         {
             AudioToolboxGuestHostCallQuiescence quiescence;
             status = AudioQueueAllocateBuffer(
@@ -1778,6 +1890,7 @@ OSStatus DispatchRemoteIOOutputStart(
         return status;
     }
 
+    entry->started = entry->windowStart = std::chrono::steady_clock::now();
     if(!PublishRemoteIOOutput(entry)) {
         OSStatus disposeStatus;
         {
@@ -1802,12 +1915,93 @@ OSStatus DispatchRemoteIOOutputStart(
     return noErr;
 }
 
+/* Called with entry.mutex held once a submit has finished. Fills `line` and
+ * returns true when a 10-second window closes that is worth a log line: the
+ * first one (it shows the native queue's cadence on this device) and any in
+ * which the queue ran dry or a quantum was dropped. */
+bool CloseRemoteIOOutputWindowLocked(RemoteIOOutputEntry &entry,
+        std::chrono::steady_clock::time_point now, char *line,
+        size_t lineSize) {
+    if(now - entry.windowStart < std::chrono::seconds(10)) return false;
+    const bool report = !entry.cadenceLogged || entry.windowDry ||
+        entry.windowDropped;
+    if(report) {
+        snprintf(line, lineSize, "LC32 audio: RemoteIO output %u/%u x %u "
+            "frames (%.0f ms), last 10 s: submits=%u dry=%u dropped=%u "
+            "renderMax=%.1f ms enqueueMax=%.1f ms callbackGapMax=%.1f ms "
+            "(total dry %llu)\n", entry.queueLimit, entry.bufferCount,
+            entry.framesPerQuantum,
+            1000.0 * entry.queueLimit * entry.framesPerQuantum /
+                entry.guestFormat.mSampleRate,
+            entry.windowSubmits, entry.windowDry, entry.windowDropped,
+            entry.windowRenderMaxMs, entry.windowEnqueueMaxMs,
+            entry.windowCallbackGapMaxMs,
+            static_cast<unsigned long long>(entry.totalDry));
+    }
+    entry.cadenceLogged = true;
+    entry.windowStart = now;
+    entry.windowSubmits = 0;
+    entry.windowDry = 0;
+    entry.windowDropped = 0;
+    entry.windowRenderMaxMs = 0;
+    entry.windowEnqueueMaxMs = 0;
+    entry.windowCallbackGapMaxMs = 0;
+    return report;
+}
+
+/* Called with entry.mutex held when the native queue ran out of guest PCM.
+ * Returns true (and fills `line`) when the queue limit grew. */
+bool RecordRemoteIOOutputDryLocked(RemoteIOOutputEntry &entry,
+        std::chrono::steady_clock::time_point now, char *line,
+        size_t lineSize) {
+    if(now - entry.started <= std::chrono::seconds(1)) return false;
+    ++entry.windowDry;
+    ++entry.totalDry;
+    if(entry.queueLimit >= entry.bufferCount ||
+       (entry.lastLongStall.time_since_epoch().count() &&
+        now - entry.lastLongStall < kRemoteIOOutputLongStallQuiet) ||
+       (entry.lastGrowth.time_since_epoch().count() &&
+        now - entry.lastGrowth < kRemoteIOOutputGrowthSpacing)) {
+        return false;
+    }
+    entry.lastGrowth = now;
+    entry.queueLimit = entry.queueLimit + kRemoteIOOutputGrowthBuffers <
+            entry.bufferCount
+        ? entry.queueLimit + kRemoteIOOutputGrowthBuffers
+        : entry.bufferCount;
+    snprintf(line, lineSize, "LC32 audio: RemoteIO output ran dry; queue "
+        "now %u x %u frames (%.0f ms)\n", entry.queueLimit,
+        entry.framesPerQuantum,
+        1000.0 * entry.queueLimit * entry.framesPerQuantum /
+            entry.guestFormat.mSampleRate);
+    return true;
+}
+
+void LogRemoteIOOutputWindow(const char *line) {
+    static std::atomic<u32> lines{0};
+    if(lines.fetch_add(1, std::memory_order_relaxed) < 200)
+        fputs(line, stderr);
+}
+
 OSStatus DispatchRemoteIOOutputSubmit(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 4)) return kAudio_ParamError;
     auto entry = FindRemoteIOOutput(SlotU32(call, 0));
     RemoteIOOutputUse outputUse(entry);
     if(!outputUse) return kAudioUnitErr_Uninitialized;
+    /* iOS renders RemoteIO on a high-priority audio thread. Only the guest's
+     * render thread submits here, so raise that thread once. */
+    static thread_local bool renderThreadRaised = false;
+    if(!renderThreadRaised) {
+        renderThreadRaised = true;
+        /* Without native guest threads one host thread runs every guest
+         * thread, so leave its priority alone. */
+        if(NativeGuestThreadsEnabled()) {
+            (void)pthread_set_qos_class_self_np(
+                QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+    const auto submitStart = std::chrono::steady_clock::now();
     if(SlotU32(call, 2) != entry->framesPerQuantum)
         return kAudio_ParamError;
     const bool silence = SlotU32(call, 3) != 0;
@@ -1837,6 +2031,9 @@ OSStatus DispatchRemoteIOOutputSubmit(
     }
 
     RemoteIOOutputBufferEntry *selected = nullptr;
+    char growthLine[160];
+    bool growthReported = false;
+    bool dryCounted = false;
     {
         AudioToolboxGuestHostCallQuiescence quiescence;
         std::unique_lock<std::mutex> lock(entry->mutex);
@@ -1845,13 +2042,17 @@ OSStatus DispatchRemoteIOOutputSubmit(
         const bool available = entry->condition.wait_until(
             lock, deadline, [&] {
                 if(entry->disposing) return true;
-                for(const auto &buffer : entry->buffers) {
-                    if(buffer.state ==
+                u32 queued = 0;
+                bool free = false;
+                for(u32 index = 0; index < entry->bufferCount; ++index) {
+                    if(entry->buffers[index].state ==
                             RemoteIOOutputBufferState::Free) {
-                        return true;
+                        free = true;
+                    } else {
+                        ++queued;
                     }
                 }
-                return false;
+                return free && queued < entry->queueLimit;
             });
         if(!available) {
             // The native queue can stop returning buffers for a while, e.g.
@@ -1861,13 +2062,22 @@ OSStatus DispatchRemoteIOOutputSubmit(
             // this quantum, nudge the queue to resume, and keep the route.
             // The wait above already paced the guest's render thread.
             AudioQueueRef stalledQueue = entry->queue;
+            ++entry->windowDropped;
+            const auto now = std::chrono::steady_clock::now();
+            entry->lastSubmitDone = now;
+            entry->lastLongStall = now;
+            char line[320];
+            const bool report = CloseRemoteIOOutputWindowLocked(*entry,
+                now, line, sizeof(line));
             lock.unlock();
+            if(report) LogRemoteIOOutputWindow(line);
             if(stalledQueue) (void)AudioQueueStart(stalledQueue, nullptr);
             return noErr;
         }
         if(entry->disposing || !entry->queue)
             return kAudioUnitErr_Uninitialized;
-        for(auto &buffer : entry->buffers) {
+        for(u32 index = 0; index < entry->bufferCount; ++index) {
+            auto &buffer = entry->buffers[index];
             if(buffer.state != RemoteIOOutputBufferState::Free) continue;
             buffer.state = RemoteIOOutputBufferState::Filling;
             selected = &buffer;
@@ -1951,17 +2161,89 @@ OSStatus DispatchRemoteIOOutputSubmit(
             entry->condition.notify_all();
             return kAudioUnitErr_Uninitialized;
         }
+        if(entry->lastSubmitDone.time_since_epoch().count()) {
+            const double render = std::chrono::duration<double,
+                std::milli>(submitStart - entry->lastSubmitDone).count();
+            if(render > entry->windowRenderMaxMs)
+                entry->windowRenderMaxMs = render;
+            if(submitStart - entry->lastSubmitDone > kRemoteIOOutputLongStall)
+                entry->lastLongStall = submitStart;
+        }
+        /* submitStart can be stale here (the wait, a descheduled thread),
+         * so judge the native queue's silence and the dry state now. */
+        const auto checkTime = std::chrono::steady_clock::now();
+        if(entry->lastCallback.time_since_epoch().count() &&
+           checkTime - entry->lastCallback > kRemoteIOOutputLongStall) {
+            entry->lastLongStall = checkTime;
+        }
+        bool dry = true;
+        for(u32 index = 0; index < entry->bufferCount; ++index) {
+            if(entry->buffers[index].state ==
+                    RemoteIOOutputBufferState::Enqueued) {
+                dry = false;
+                break;
+            }
+        }
+        if(dry) {
+            dryCounted = true;
+            growthReported = RecordRemoteIOOutputDryLocked(*entry,
+                checkTime, growthLine, sizeof(growthLine));
+        }
+        ++entry->windowSubmits;
         selected->state = RemoteIOOutputBufferState::Enqueued;
     }
     OSStatus status;
+    const auto enqueueStart = std::chrono::steady_clock::now();
     {
         AudioToolboxGuestHostCallQuiescence quiescence;
         status = AudioQueueEnqueueBuffer(
             entry->queue, selected->buffer, 0, nullptr);
     }
+    const auto enqueueEnd = std::chrono::steady_clock::now();
     if(status != noErr) {
         releaseSelected();
+        return status;
     }
+    char line[320];
+    bool report;
+    {
+        std::lock_guard<std::mutex> lock(entry->mutex);
+        const auto now = std::chrono::steady_clock::now();
+        const double enqueue = std::chrono::duration<double,
+            std::milli>(enqueueEnd - enqueueStart).count();
+        if(enqueue > entry->windowEnqueueMaxMs)
+            entry->windowEnqueueMaxMs = enqueue;
+        /* The buffer counts as queued from before the native call, so a
+         * native enqueue that stalls longer than one quantum while every
+         * other buffer comes back means the queue drained meanwhile. */
+        const double quantum = 1000.0 * entry->framesPerQuantum /
+            entry->guestFormat.mSampleRate;
+        if(enqueueEnd - enqueueStart > kRemoteIOOutputLongStall)
+            entry->lastLongStall = enqueueEnd;
+        /* If our own buffer already came back, the next submit sees the
+         * empty queue and counts it once. */
+        if(enqueue > quantum && !dryCounted &&
+           selected->state == RemoteIOOutputBufferState::Enqueued) {
+            bool othersQueued = false;
+            for(u32 index = 0; index < entry->bufferCount; ++index) {
+                if(&entry->buffers[index] != selected &&
+                   entry->buffers[index].state ==
+                       RemoteIOOutputBufferState::Enqueued) {
+                    othersQueued = true;
+                    break;
+                }
+            }
+            if(!othersQueued) {
+                growthReported = RecordRemoteIOOutputDryLocked(*entry,
+                    enqueueEnd, growthLine, sizeof(growthLine));
+            }
+        }
+        entry->lastSubmitDone = now;
+        report = CloseRemoteIOOutputWindowLocked(*entry, now, line,
+            sizeof(line));
+    }
+    if(growthReported) LogRemoteIOOutputWindow(growthLine);
+    if(report) LogRemoteIOOutputWindow(line);
     return status;
 }
 
