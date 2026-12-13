@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 #include <exception>
 #include <mach-o/loader.h>
+#include <mutex>
+#include <thread>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/translation_cache.h>
 
@@ -21,6 +23,9 @@ std::string guestHome, identifier, binary;
 bool trace = false;
 size_t saved = 0;
 unsigned ticks = 0;
+std::mutex startupMutex;
+std::thread startupLoader;
+bool startupPending = false;
 
 bool FrameworkID(BuildID& id) {
     Dl_info image{};
@@ -131,7 +136,13 @@ void Configure(const std::string& home, const std::string& bundle, const char* e
     binary = executable;
 }
 
-void Startup::Start(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
+void StartStartup(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
+    FinishStartup();
+    bank.reset();
+    file.reset();
+    times = {};
+    saved = 0;
+    ticks = 0;
     Observe(main);
     if (!nativeThreads) return;
     const char* mode = getenv("LC32_JIT_TRANSLATIONS");
@@ -147,6 +158,10 @@ void Startup::Start(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
         return;
     }
     main.translation_cache = bank;
+    {
+        std::lock_guard<std::mutex> lock(startupMutex);
+        startupPending = true;
+    }
     if (!disk) {
         LC32Launch::Mark("translations-ready");
         return;
@@ -154,7 +169,9 @@ void Startup::Start(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
     const char* parallel = getenv("LC32_LAUNCH_PARALLEL");
     if (!parallel || !strcmp(parallel, "1")) {
         try {
-            loader = std::thread(Restore);
+            std::thread loader(Restore);
+            std::lock_guard<std::mutex> lock(startupMutex);
+            startupLoader = std::move(loader);
             return;
         } catch (const std::exception&) {
             // Thread creation failed. Use the same authenticated serial path.
@@ -164,16 +181,23 @@ void Startup::Start(Dynarmic::A32::UserConfig& main, bool nativeThreads) {
     Restore();
 }
 
-Startup::~Startup() {
-    if (loader.joinable()) loader.join();
-}
-
-void Startup::Finish() {
-    if (!bank) return;
+void FinishStartup() {
+    std::thread loader;
+    bool pending = false;
+    {
+        std::lock_guard<std::mutex> lock(startupMutex);
+        pending = startupPending;
+        startupPending = false;
+        loader = std::move(startupLoader);
+    }
+    if (!pending) {
+        if (loader.joinable()) loader.join();
+        return;
+    }
     const bool parallel = loader.joinable();
     const auto wait = Clock::now();
     if (parallel) loader.join();
-    if (!trace) return;
+    if (!bank || !trace) return;
     if (times.start != Clock::time_point{}) {
         auto ms = [](auto duration) {
             return std::chrono::duration<double, std::milli>(duration).count();

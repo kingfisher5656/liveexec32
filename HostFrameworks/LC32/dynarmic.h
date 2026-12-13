@@ -285,6 +285,7 @@ u32 LC32GuestCallbackExecutorCreationResult(u32 error, u32 unused1,
                                             u32 unused2);
 
 bool Dynarmic_nativeInitialize();
+void Dynarmic_finishStartup();
 // Faster floating point, on unless LC32_FAST_FP=0 (environment or LiveExec32.env).
 bool LC32FastFPEnabled();
 void LC32ApplyFastFP(Dynarmic::A32::UserConfig &config);

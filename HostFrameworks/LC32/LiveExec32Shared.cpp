@@ -432,6 +432,9 @@ bool LC32SelectARMImage(
         const char *path, const char *message) {
     fprintf(stderr, "LC32: could not map %s: %s\n",
         path ? path : "(null)", message);
+    // Join any in-flight background snapshot reader before exit(1) skips stack
+    // destructors and runs static destructors.
+    LC32Translations::FinishStartup();
     exit(1);
 }
 
@@ -1836,6 +1839,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     // Go!
     Dynarmic_reg_1write(13, dyldStackPtr);
 
+    Dynarmic_finishStartup();
     LC32Launch::Mark("guest-ready");
     const char *gdbListenAddress = getenv("GDB_LISTEN_ADDRESS");
     if (gdbListenAddress != NULL && gdbListenAddress[0] != '\0') {

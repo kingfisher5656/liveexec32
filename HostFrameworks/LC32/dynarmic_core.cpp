@@ -289,7 +289,12 @@ bool Dynarmic_nativeInitialize() {
         abort();
         return 0;
     }
-    LC32Translations::Startup translations;
+    struct StartupAbortGuard {
+        bool armed = true;
+        ~StartupAbortGuard() {
+            if (armed) LC32Translations::FinishStartup();
+        }
+    } startupAbortGuard;
     sharedHandle.monitor =
         new Dynarmic::ExclusiveMonitor(
             MaxNativeGuestProcessors);
@@ -358,7 +363,7 @@ bool Dynarmic_nativeInitialize() {
         }
 
         sharedHandle.cb = callbacks;
-        translations.Start(config, NativeGuestThreadsEnabled());
+        LC32Translations::StartStartup(config, NativeGuestThreadsEnabled());
         LC32Launch::Mark("main-jit-start");
         ApplyMainGuestJitCacheSize(config);
         threadHandle.jit = new Dynarmic::A32::Jit(config);
@@ -375,14 +380,18 @@ bool Dynarmic_nativeInitialize() {
     }
     InitializeNativeGuestJitPools();
     LC32Launch::Mark("pools-ready");
-    translations.Finish();
     LC32Launch::Mark("runtime-ready");
     nativeLifecycleState =
         NativeLifecycleState::Running;
-    StartJit26TracedMonitorIfNeeded();
+    startupAbortGuard.armed = false;
     lifecycleLock.unlock();
     nativeLifecycleCondition.notify_all();
     return true;
+}
+
+void Dynarmic_finishStartup() {
+    LC32Translations::FinishStartup();
+    StartJit26TracedMonitorIfNeeded();
 }
 
 /*
@@ -487,6 +496,7 @@ void Dynarmic_nativeDestroy() {
             return nativeDetachedPumpsInFlight == 0;
         });
     }
+    LC32Translations::FinishStartup();
     StopJit26TracedMonitor();
     // Disable native run-loop delivery after publishing shutdown, before
     // destroying the guest JIT and its callback address space.

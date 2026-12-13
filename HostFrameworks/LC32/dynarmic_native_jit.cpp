@@ -439,6 +439,8 @@ static double HostProcessFootprintMB() {
     return static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0);
 }
 
+static void ObserveSharedSlabUsageForLaunch();
+
 static void *RunJit26TracedMonitor(void *) {
     int lastTraced = HostProcessTraced();
     for (;;) {
@@ -454,6 +456,7 @@ static void *RunJit26TracedMonitor(void *) {
                 break;
             }
         }
+        ObserveSharedSlabUsageForLaunch();
         LC32Launch::MonitorTick();
         LC32Translations::MonitorTick();
         if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
@@ -566,6 +569,37 @@ static size_t mainJitGrowthSize = 0;
 static std::mutex sharedSlabStatsMutex;
 static std::shared_ptr<oaknut::CodeSlab> sharedMainJitSlab;
 static std::shared_ptr<oaknut::CodeSlab> sharedWorkerJitSlab;
+static size_t activeSlabMainMiB = 0;
+static size_t activeSlabWorkerMiB = 0;
+static bool activeSlabManualOverride = false;
+
+static void ObserveSharedSlabUsageForLaunch() {
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    size_t mainMiB = 0;
+    size_t workerMiB = 0;
+    bool manualOverride = false;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        mainSlab = sharedMainJitSlab;
+        workerSlab = sharedWorkerJitSlab;
+        mainMiB = activeSlabMainMiB;
+        workerMiB = activeSlabWorkerMiB;
+        manualOverride = activeSlabManualOverride;
+    }
+    if (mainSlab == nullptr || manualOverride) return;
+    const auto mStats = mainSlab->GetStats();
+    size_t peakChunks = mStats.peak_used_chunks;
+    bool exhausted = mStats.exhausted_allocations > 0;
+    if (workerSlab != nullptr && workerSlab != mainSlab) {
+        const auto wStats = workerSlab->GetStats();
+        peakChunks += wStats.peak_used_chunks;
+        exhausted = exhausted || wStats.exhausted_allocations > 0;
+    }
+    const size_t peakBytes = peakChunks * oaknut::CodeSlab::kChunkSize;
+    const size_t peakMiB = (peakBytes + (1u << 20) - 1u) >> 20;
+    LC32Launch::ObserveSlab(mainMiB, workerMiB, peakMiB, exhausted);
+}
 
 static bool NativeGuestJitSlabEnabled() {
     static const bool enabled = [] {
@@ -712,7 +746,11 @@ void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
             if (mainSlabMiB < 128) mainSlabMiB = 128;
         }
         try {
-            const size_t mainReserve = workerSlabMiB ? 4 : 32;
+            const size_t mainTotalChunks =
+                (mainSlabMiB << 20) / oaknut::CodeSlab::kChunkSize;
+            const size_t desiredMainReserve = workerSlabMiB ? 4 : 32;
+            const size_t mainReserve =
+                std::min(desiredMainReserve, mainTotalChunks / 4);
             auto mainSlab = std::make_shared<oaknut::CodeSlab>(
                 mainSlabMiB << 20, mainReserve);
             auto workerSlab = workerSlabMiB > 0
@@ -722,16 +760,20 @@ void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
                 std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
                 sharedMainJitSlab = mainSlab;
                 sharedWorkerJitSlab = workerSlab;
+                activeSlabMainMiB = mainSlabMiB;
+                activeSlabWorkerMiB = workerSlabMiB;
+                activeSlabManualOverride = overrideSet;
             }
             config.code_slab = mainSlab;
             config.code_slab_max_bytes = mainSlabMiB << 20;
             config.code_cache_size = mainSlabMiB << 20;
             mainJitGrowthSize = 0;
             fprintf(stderr,
-                "LC32LAUNCH slab main=%zu MiB worker=%zu MiB chunks=%zu dual=%d\n",
+                "LC32LAUNCH slab main=%zu MiB worker=%zu MiB chunks=%zu reserve=%zu dual=%d\n",
                 mainSlabMiB, workerSlabMiB,
                 mainSlab->GetStats().total_chunks +
                     (workerSlabMiB ? workerSlab->GetStats().total_chunks : 0),
+                mainReserve,
                 mainSlab->is_dual_mapped() ? 1 : 0);
             return;
         } catch (const std::bad_alloc &) {
@@ -741,6 +783,9 @@ void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
             std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
             sharedMainJitSlab.reset();
             sharedWorkerJitSlab.reset();
+            activeSlabMainMiB = 0;
+            activeSlabWorkerMiB = 0;
+            activeSlabManualOverride = false;
         }
     }
     // A manual pool configuration always wins. Test hosts can exercise
@@ -1122,7 +1167,14 @@ void InitializeNativeGuestJitPools() {
 static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
-    if (sharedWorkerJitSlab != nullptr) {
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        workerSlab = sharedWorkerJitSlab;
+        mainSlab = sharedMainJitSlab;
+    }
+    if (workerSlab != nullptr) {
         parts.callbacks =
             CreateDynarmicCallbacks32(sharedHandle.memory);
 
@@ -1145,9 +1197,28 @@ static bool BuildNativeGuestJitParts(
         config.define_unpredictable_behaviour = true;
         LC32ApplyFastFP(config);
         LC32ApplyJitOptimizations(config);
-        config.code_slab = sharedWorkerJitSlab;
-        config.code_slab_max_bytes = codeCacheSize;
-        config.code_cache_size = codeCacheSize;
+        const auto wStats = workerSlab->GetStats();
+        const size_t usableSlabBytes =
+            wStats.total_chunks > wStats.reserved_floor_chunks
+                ? (wStats.total_chunks - wStats.reserved_floor_chunks) *
+                      oaknut::CodeSlab::kChunkSize
+                : oaknut::CodeSlab::kChunkSize;
+        const bool dedicatedWorkerSlab = (workerSlab != mainSlab);
+        // On slabs < 128 MiB let a heavy worker reach usableSlabBytes so real
+        // slab exhaustion triggers adaptive tier promotion rather than silent
+        // per-JIT clears. On 128 MiB shared slabs (e.g. Zen Garden where UE4's
+        // render worker holds ~65-80 MiB while main uses ~12 MiB), cap a single
+        // worker at 3/4 of the slab (96 MiB) while preserving headroom for main
+        // and sibling threads.
+        const size_t workerMaxBytes =
+            (dedicatedWorkerSlab || wStats.slab_bytes < (size_t{128} << 20))
+                ? usableSlabBytes
+                : std::min(usableSlabBytes,
+                           std::max(codeCacheSize, (wStats.slab_bytes * 3) / 4));
+        config.code_slab = workerSlab;
+        config.code_slab_max_bytes =
+            std::max(oaknut::CodeSlab::kChunkSize, workerMaxBytes);
+        config.code_cache_size = config.code_slab_max_bytes;
 
         DynarmicCallbacks32SetPageTable(
             parts.callbacks,

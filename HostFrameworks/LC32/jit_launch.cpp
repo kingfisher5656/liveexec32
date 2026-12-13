@@ -269,6 +269,21 @@ void Frame(bool metal) {
 
 bool History::Open(const std::string& home, const std::string& identifier,
                    const char* executable, bool allowAllGames) {
+    launch = {};
+    saved = {};
+    for (auto& p : observed) p.store(0, std::memory_order_relaxed);
+    path.clear();
+    trained = false;
+    windows = 0;
+    slabLaunch = {};
+    slabSaved = {};
+    observedSlabPeakMiB.store(0, std::memory_order_relaxed);
+    observedSlabFloorMiB.store(0, std::memory_order_relaxed);
+    observedSlabFlags.store(0, std::memory_order_relaxed);
+    slabPath.clear();
+    slabTrained = false;
+    slabWindows = 0;
+
     if (home.size() < 2 || home.front() != '/' || identifier.empty() ||
         (!allowAllGames && !EligibleGame(identifier))) return false;
     struct stat st{};
@@ -278,6 +293,8 @@ bool History::Open(const std::string& home, const std::string& identifier,
     const uint64_t key = Hash(stamp, sizeof(stamp), Hash(identifier.data(), identifier.size()));
     char name[64];
     snprintf(name, sizeof(name), "/LC32-JIT-v1-%016llx", static_cast<unsigned long long>(key));
+    char slabName[64];
+    snprintf(slabName, sizeof(slabName), "/LC32-JIT-Slab-v1-%016llx", static_cast<unsigned long long>(key));
     const std::string library = home + "/Library";
     if (lstat(library.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
     const std::string directory = library + "/Caches";
@@ -287,22 +304,43 @@ bool History::Open(const std::string& home, const std::string& identifier,
         return false;
     }
     path = directory + name;
+    slabPath = directory + slabName;
     // Accept only a complete, matching record. A missing or damaged profile
     // starts a new full-size training run.
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return true;
-    Peaks prior{};
-    uint64_t checksum = 0;
-    const bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-        st.st_size == static_cast<off_t>(prior.size() + sizeof(checksum)) &&
-        read(fd, prior.data(), prior.size()) == static_cast<ssize_t>(prior.size()) &&
-        read(fd, &checksum, sizeof(checksum)) == sizeof(checksum) &&
-        checksum == Hash(prior.data(), prior.size()) && prior[0] > 0 &&
-        *std::max_element(prior.begin(), prior.end()) <= 128;
-    close(fd);
-    if (valid) {
-        launch = saved = prior;
-        trained = true;
+    if (fd >= 0) {
+        Peaks prior{};
+        uint64_t checksum = 0;
+        const bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size == static_cast<off_t>(prior.size() + sizeof(checksum)) &&
+            read(fd, prior.data(), prior.size()) == static_cast<ssize_t>(prior.size()) &&
+            read(fd, &checksum, sizeof(checksum)) == sizeof(checksum) &&
+            checksum == Hash(prior.data(), prior.size()) && prior[0] > 0 &&
+            *std::max_element(prior.begin(), prior.end()) <= 128;
+        close(fd);
+        if (valid) {
+            launch = saved = prior;
+            trained = true;
+        }
+    }
+    const int sfd = open(slabPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (sfd >= 0) {
+        SlabRecord priorSlab{};
+        uint64_t checksum = 0;
+        const bool valid = fstat(sfd, &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_size == static_cast<off_t>(sizeof(priorSlab) + sizeof(checksum)) &&
+            read(sfd, &priorSlab, sizeof(priorSlab)) == static_cast<ssize_t>(sizeof(priorSlab)) &&
+            read(sfd, &checksum, sizeof(checksum)) == sizeof(checksum) &&
+            checksum == Hash(&priorSlab, sizeof(priorSlab)) &&
+            priorSlab.peakMiB > 0 && priorSlab.peakMiB <= 512 &&
+            priorSlab.minSlabMiB <= 128 &&
+            (priorSlab.flags & ~(kSlabFlagExhausted | kSlabFlagWorkerSlab)) == 0 &&
+            priorSlab.reserved[0] == 0 && priorSlab.reserved[1] == 0 && priorSlab.reserved[2] == 0;
+        close(sfd);
+        if (valid) {
+            slabLaunch = slabSaved = priorSlab;
+            slabTrained = true;
+        }
     }
     return true;
 }
@@ -317,7 +355,74 @@ void History::Observe(size_t id, size_t bytes) {
     while (old < mib && !peak.compare_exchange_weak(old, mib, std::memory_order_relaxed)) {}
 }
 
+void History::ObserveSlab(size_t activeMainMiB, size_t activeWorkerMiB, size_t peakMiB, bool exhausted) {
+    const uint16_t clampedPeak = static_cast<uint16_t>(std::min<size_t>(peakMiB, 512));
+    uint16_t oldPeak = observedSlabPeakMiB.load(std::memory_order_relaxed);
+    while (oldPeak < clampedPeak &&
+           !observedSlabPeakMiB.compare_exchange_weak(oldPeak, clampedPeak, std::memory_order_relaxed)) {}
+    if (!exhausted) return;
+    uint8_t addFlags = kSlabFlagExhausted;
+    uint16_t nextFloor = 128;
+    if (activeMainMiB < 48) nextFloor = 48;
+    else if (activeMainMiB < 64) nextFloor = 64;
+    else if (activeMainMiB < 96) nextFloor = 96;
+    else if (activeMainMiB < 128) nextFloor = 128;
+    else if (activeWorkerMiB == 0 && observed[0].load(std::memory_order_relaxed) > 64) {
+        addFlags |= kSlabFlagWorkerSlab;
+    }
+    uint16_t oldFloor = observedSlabFloorMiB.load(std::memory_order_relaxed);
+    while (oldFloor < nextFloor &&
+           !observedSlabFloorMiB.compare_exchange_weak(oldFloor, nextFloor, std::memory_order_relaxed)) {}
+    observedSlabFlags.fetch_or(addFlags, std::memory_order_relaxed);
+}
+
 void History::Sample(bool drew) {
+    // 1. Slab sizing profile (15s provisional save, immediate promotion on exhaustion).
+    if (!slabPath.empty()) {
+        const uint16_t peak = observedSlabPeakMiB.load(std::memory_order_relaxed);
+        const uint16_t floor = observedSlabFloorMiB.load(std::memory_order_relaxed);
+        const uint8_t flags = observedSlabFlags.load(std::memory_order_relaxed);
+        const bool hadObservation = (peak > 0 || floor > 0 || flags != 0);
+        if (hadObservation) {
+            if (!slabTrained && drew && slabWindows < slabTrainingWindows)
+                ++slabWindows;
+            const bool urgent = (flags & kSlabFlagExhausted) != 0;
+            if (slabTrained || urgent || slabWindows >= slabTrainingWindows) {
+                SlabRecord next = slabSaved;
+                next.peakMiB = std::max(next.peakMiB, peak);
+                next.minSlabMiB = std::max(next.minSlabMiB, floor);
+                next.flags |= flags;
+                if (next.peakMiB == 0 && next.minSlabMiB > 0)
+                    next.peakMiB = next.minSlabMiB;
+                if (next.peakMiB > 0 && next != slabSaved) {
+                    const uint64_t checksum = Hash(&next, sizeof(next));
+                    std::string temp = slabPath + ".XXXXXX";
+                    const int fd = mkstemp(temp.data());
+                    bool ok = false;
+                    if (fd >= 0) {
+                        const bool wrote =
+                            write(fd, &next, sizeof(next)) == static_cast<ssize_t>(sizeof(next)) &&
+                            write(fd, &checksum, sizeof(checksum)) == sizeof(checksum);
+                        ok = close(fd) == 0 && wrote && rename(temp.c_str(), slabPath.c_str()) == 0;
+                        if (!ok) unlink(temp.c_str());
+                    }
+                    if (!ok) {
+                        fprintf(stderr, "LC32LAUNCH slab-profile write failed, slab tracking stopped\n");
+                        slabPath.clear();
+                    } else {
+                        if (timing)
+                            fprintf(stderr,
+                                "LC32LAUNCH slab-profile saved peak=%u MiB floor=%u MiB workerSlab=%d\n",
+                                unsigned(next.peakMiB), unsigned(next.minSlabMiB),
+                                (next.flags & kSlabFlagWorkerSlab) ? 1 : 0);
+                        slabSaved = next;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Legacy per-JIT profile (60s training window).
     if (path.empty()) return;
     if (!trained && windows < trainingWindows) {
         if (drew) ++windows;
@@ -368,23 +473,33 @@ size_t History::MainMiB() const {
     return launch[0] > 62 ? 128 : 64;
 }
 
+static size_t TierForSlabPeakMiB(size_t peakMiB) {
+    if (peakMiB <= 16) return 32;  // 128 ch (24 reserved -> 26 MiB non-initial)
+    if (peakMiB <= 28) return 48;  // 192 ch (32 reserved -> 40 MiB non-initial)
+    if (peakMiB <= 40) return 64;  // 256 ch (32 reserved -> 56 MiB non-initial)
+    if (peakMiB <= 72) return 96;  // 384 ch (32 reserved -> 88 MiB non-initial)
+    return 128;                    // 512 ch
+}
+
 size_t History::SlabMainMiB() const {
-    if (!trained) return 96;
-    if (launch[0] > 64) return 128;
-    size_t total = 0;
-    for (size_t i = 0; i <= primary; ++i) total += launch[i];
-    if (launch.back()) total += size_t(launch.back()) * 2;
-    if (total > 80) return 128;
-    if (total <= 20 && !launch.back()) return 48;
-    if (total <= 36 && !launch.back()) return 64;
+    if (slabTrained) {
+        const size_t tier = TierForSlabPeakMiB(slabLaunch.peakMiB);
+        const size_t floor = std::min<size_t>(128, slabLaunch.minSlabMiB);
+        return std::min<size_t>(128, std::max(tier, floor));
+    }
+    // Before the first 15s slab profile is recorded, stay at 96 MiB
+    // (or 128 MiB if legacy history already observed >64 MiB main code).
+    if (trained && launch[0] > 64) return 128;
     return 96;
 }
 
 size_t History::SlabWorkerMiB() const {
-    if (!trained) return 0;
-    // BioShock-class titles with >64 MiB main code get a dedicated 64 MiB
-    // worker slab alongside a 128 MiB main slab (2 TXM traps total).
-    return launch[0] > 64 ? 64 : 0;
+    // Only split off a dedicated 64 MiB worker slab for BioShock-class titles
+    // where main alone exceeds 64 MiB. Worker-heavy titles (e.g. Zen Garden,
+    // where main uses ~12 MiB and one worker needs >64 MiB) get higher per-
+    // worker capacity (96 MiB) by staying on the unified 128 MiB slab.
+    if (slabTrained && (slabLaunch.flags & kSlabFlagWorkerSlab)) return 64;
+    return (trained && launch[0] > 64) ? 64 : 0;
 }
 
 bool Configure(bool debugger, bool eligible, bool allowAllGames) {
@@ -395,9 +510,17 @@ bool Configure(bool debugger, bool eligible, bool allowAllGames) {
         history.Open(guestHome, bundle, binary.c_str(), allowAllGames);
     const char* workers = getenv("LC32_JIT_COMPACT");
     compact = active && (!workers || strcmp(workers, "1") == 0);
-    if (active && timing)
-        fprintf(stderr, "LC32LAUNCH adaptive=%s main=%zu MiB compact=%d\n",
-            history.Trained() ? "learned" : "training", history.MainMiB(), compact);
+    if (active && timing) {
+        if (history.SlabTrained()) {
+            fprintf(stderr,
+                "LC32LAUNCH adaptive=%s main=%zu MiB compact=%d slabProfile=learned(peak=%zuMiB,floor=%zuMiB)\n",
+                history.Trained() ? "learned" : "training", history.MainMiB(), compact,
+                history.SlabLearnedPeakMiB(), history.SlabLearnedFloorMiB());
+        } else {
+            fprintf(stderr, "LC32LAUNCH adaptive=%s main=%zu MiB compact=%d slabProfile=training\n",
+                history.Trained() ? "learned" : "training", history.MainMiB(), compact);
+        }
+    }
     return active;
 }
 
@@ -405,9 +528,12 @@ bool Active() { return active; }
 bool CompactWorkers() { return compact; }
 size_t PthreadMiB(size_t id, size_t normal) { return history.PthreadMiB(id, normal); }
 size_t MainMiB() { return history.MainMiB(); }
-size_t SlabMainMiB() { return history.SlabMainMiB(); }
-size_t SlabWorkerMiB() { return history.SlabWorkerMiB(); }
+size_t SlabMainMiB() { return active ? history.SlabMainMiB() : 96; }
+size_t SlabWorkerMiB() { return active ? history.SlabWorkerMiB() : 0; }
 void Observe(size_t id, size_t bytes) { history.Observe(id, bytes); }
+void ObserveSlab(size_t activeMainMiB, size_t activeWorkerMiB, size_t peakMiB, bool exhausted) {
+    if (active) history.ObserveSlab(activeMainMiB, activeWorkerMiB, peakMiB, exhausted);
+}
 void MonitorTick() {
     if (Measuring() && ++profileTicks >= 3) FinishSamples("timeout");
     if (active) history.Sample(rendered.exchange(false, std::memory_order_relaxed));

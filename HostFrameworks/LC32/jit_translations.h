@@ -9,17 +9,11 @@ struct UserConfig;
 
 namespace LC32Translations {
 void Configure(const std::string& home, const std::string& bundle, const char* executable);
-// Lives under the native lifecycle lock. Always join before publishing a
-// runnable guest or starting the monitor, including on initialization failure.
-class Startup {
-public:
-    void Start(Dynarmic::A32::UserConfig& main, bool nativeThreads);
-    void Finish();
-    ~Startup();
-
-private:
-    std::thread loader;
-};
+// Starts background snapshot loading during Dynarmic_nativeInitialize().
+// Always call FinishStartup() before entering guest code, starting the
+// monitor thread, or destroying the native runtime (idempotent).
+void StartStartup(Dynarmic::A32::UserConfig& main, bool nativeThreads);
+void FinishStartup();
 void Attach(Dynarmic::A32::UserConfig& worker);
 bool Active();
 void MonitorTick();

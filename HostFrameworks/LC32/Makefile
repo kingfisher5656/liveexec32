@@ -80,7 +80,7 @@ LiveExec32Shared_FILES = \
 	../AudioToolbox/AudioToolbox.mm \
 	../Accelerate/Accelerate.mm ../CloudKit/CloudKit.mm \
 	../OpenAL/OpenAL.mm ../OpenGLES/OpenGLES.mm ../Metal/Metal.mm ../UIKit/UIKit.mm \
-	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyTraitLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyAlerts.mm \
+	../UIKit/LegacyAutoLayout.mm ../UIKit/LegacyTraitLayout.mm ../UIKit/LegacyFonts.mm ../UIKit/LegacyPasteboard.mm ../UIKit/LegacyAlerts.mm \
 	../UIKit/LegacyRotation.mm ../UIKit/LegacyNibLoading.mm ../UIKit/LegacyNibClasses.mm ../UIKit/GuestSelectorHooks.mm \
 	../UIKit/GuestScreenMetrics.mm ../UIKit/GuestStatusBar.mm ../UIKit/ClassicPresentation.mm \
 	../UIKit/LegacyMoviePlayer.mm ../UIKit/LegacyFrameRate.mm \
@@ -99,6 +99,7 @@ crash_exception.mm_CFLAGS = -fobjc-arc
 ../CloudKit/CloudKit.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyTraitLayout.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyFonts.mm_CFLAGS = -fobjc-arc
+../UIKit/LegacyPasteboard.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyAlerts.mm_CFLAGS = -fobjc-arc
 ../UIKit/LegacyRotation.mm_CFLAGS = -fobjc-arc
 ../UIKit/GuestStatusBar.mm_CFLAGS = -fobjc-arc

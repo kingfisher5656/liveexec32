@@ -56,17 +56,35 @@ class History {
 public:
     static constexpr size_t primary = 12;
     static constexpr unsigned trainingWindows = 12;
+    static constexpr unsigned slabTrainingWindows = 3;  // 15s provisional slab save
     bool Open(const std::string& home, const std::string& identifier, const char* executable,
               bool allowAllGames = false);
     void Observe(size_t id, size_t bytes);
+    void ObserveSlab(size_t activeMainMiB, size_t activeWorkerMiB, size_t peakMiB, bool exhausted);
     void Sample(bool rendered);  // single writer, once per five-second monitor tick
     size_t PthreadMiB(size_t id, size_t normal) const;
     size_t MainMiB() const;
     size_t SlabMainMiB() const;
     size_t SlabWorkerMiB() const;
     bool Trained() const { return trained; }
+    bool SlabTrained() const { return slabTrained; }
+    size_t SlabLearnedPeakMiB() const { return slabLaunch.peakMiB; }
+    size_t SlabLearnedFloorMiB() const { return slabLaunch.minSlabMiB; }
 
 private:
+    struct SlabRecord {
+        uint16_t peakMiB = 0;
+        uint16_t minSlabMiB = 0;
+        uint8_t flags = 0;
+        uint8_t reserved[3]{};
+        bool operator==(const SlabRecord& o) const {
+            return peakMiB == o.peakMiB && minSlabMiB == o.minSlabMiB && flags == o.flags;
+        }
+        bool operator!=(const SlabRecord& o) const { return !(*this == o); }
+    };
+    static constexpr uint8_t kSlabFlagExhausted = 1u << 0;
+    static constexpr uint8_t kSlabFlagWorkerSlab = 1u << 1;
+
     using Peaks = std::array<uint8_t, primary + 2>;
     Peaks launch{};  // Immutable after Open. Cache plans never change mid-run.
     Peaks saved{};
@@ -74,6 +92,15 @@ private:
     std::string path;
     bool trained = false;
     unsigned windows = 0;
+
+    SlabRecord slabLaunch{};  // Immutable after Open.
+    SlabRecord slabSaved{};
+    std::atomic<uint16_t> observedSlabPeakMiB{0};
+    std::atomic<uint16_t> observedSlabFloorMiB{0};
+    std::atomic<uint8_t> observedSlabFlags{0};
+    std::string slabPath;
+    bool slabTrained = false;
+    unsigned slabWindows = 0;
 };
 
 bool Configure(bool debugger, bool eligible, bool allowAllGames = false);
@@ -84,6 +111,7 @@ size_t MainMiB();
 size_t SlabMainMiB();
 size_t SlabWorkerMiB();
 void Observe(size_t id, size_t bytes);
+void ObserveSlab(size_t activeMainMiB, size_t activeWorkerMiB, size_t peakMiB, bool exhausted);
 void MonitorTick();
 
 }  // namespace LC32Launch
