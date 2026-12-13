@@ -108,11 +108,14 @@ extern int guestMappingLen;
 extern guest_file_mapping guestMappings[1000];
 extern size_t guestMappingGeneration;
 
+typedef void (*LC32MemoryBackingReleaseFn)(void *context);
+
 typedef struct memory_page {
     void *addr;
     int perms;
     bool enforceDataPermissions;
     struct memory_backing *backing;
+    uint64_t generation;
 } *t_memory_page;
 
 typedef struct memory_backing {
@@ -292,6 +295,18 @@ std::uint32_t LC32GuestInitialFpscr();
 void Dynarmic_nativeDestroy();
 int Dynarmic_munmap(u64 address, u64 size);
 int Dynarmic_munmap_direct(u32 address, u64 size, const void *host);
+void Dynarmic_register_direct_mapping_epoch_addr(u32 guestAddr);
+int Dynarmic_munmap_direct_tracked(
+    u32 address, u64 size, const void *host,
+    uint64_t vmInstanceId, uint64_t generation,
+    LC32MemoryBackingReleaseFn customRelease, void *customReleaseContext);
+bool Dynarmic_validate_direct_mmap(
+    u32 address, u64 size, const void *host,
+    uint64_t vmInstanceId, uint64_t generation);
+u32 Dynarmic_direct_mmap_tracked(
+    u32 address, u64 size, int protection, int flags,
+    void *src, u64 off, bool volatileExternal,
+    uint64_t *outVmInstanceId, uint64_t *outGeneration);
 u32 Dynarmic_direct_mmap(u32 address, u64 size, int protection, int flags,
                          void *src, u64 off, bool volatileExternal = false);
 u32 Dynarmic_mmap(u32 address, u64 size, int protection, int flags,

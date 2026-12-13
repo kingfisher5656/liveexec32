@@ -563,6 +563,7 @@ static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
 static constexpr long DefaultSpareJitCaches = 2;
 static void *mainJitGrowthReservation = nullptr;
 static size_t mainJitGrowthSize = 0;
+static std::mutex sharedSlabStatsMutex;
 static std::shared_ptr<oaknut::CodeSlab> sharedMainJitSlab;
 static std::shared_ptr<oaknut::CodeSlab> sharedWorkerJitSlab;
 
@@ -712,29 +713,32 @@ void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
         }
         try {
             const size_t mainReserve = workerSlabMiB ? 4 : 32;
-            sharedMainJitSlab = std::make_shared<oaknut::CodeSlab>(
+            auto mainSlab = std::make_shared<oaknut::CodeSlab>(
                 mainSlabMiB << 20, mainReserve);
-            if (workerSlabMiB > 0) {
-                sharedWorkerJitSlab = std::make_shared<oaknut::CodeSlab>(
-                    workerSlabMiB << 20, 32);
-            } else {
-                sharedWorkerJitSlab = sharedMainJitSlab;
+            auto workerSlab = workerSlabMiB > 0
+                ? std::make_shared<oaknut::CodeSlab>(workerSlabMiB << 20, 32)
+                : mainSlab;
+            {
+                std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+                sharedMainJitSlab = mainSlab;
+                sharedWorkerJitSlab = workerSlab;
             }
-            config.code_slab = sharedMainJitSlab;
+            config.code_slab = mainSlab;
             config.code_slab_max_bytes = mainSlabMiB << 20;
             config.code_cache_size = mainSlabMiB << 20;
             mainJitGrowthSize = 0;
             fprintf(stderr,
                 "LC32LAUNCH slab main=%zu MiB worker=%zu MiB chunks=%zu dual=%d\n",
                 mainSlabMiB, workerSlabMiB,
-                sharedMainJitSlab->GetStats().total_chunks +
-                    (workerSlabMiB ? sharedWorkerJitSlab->GetStats().total_chunks : 0),
-                sharedMainJitSlab->is_dual_mapped() ? 1 : 0);
+                mainSlab->GetStats().total_chunks +
+                    (workerSlabMiB ? workerSlab->GetStats().total_chunks : 0),
+                mainSlab->is_dual_mapped() ? 1 : 0);
             return;
         } catch (const std::bad_alloc &) {
             fprintf(stderr,
                 "LC32: shared code slab (%zu MiB) allocation failed, falling back to per-JIT caches\n",
                 mainSlabMiB);
+            std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
             sharedMainJitSlab.reset();
             sharedWorkerJitSlab.reset();
         }
@@ -902,6 +906,51 @@ static bool TakePooledNativeGuestJit(
     parts = slot;
     slot = PooledNativeGuestJit{};
     return true;
+}
+
+static size_t CountPooledNativeGuestJits() {
+    std::lock_guard<std::mutex> lock(pooledNativeGuestJitMutex);
+    size_t count = 0;
+    for (const auto &slot : pooledNativeGuestJits) {
+        if (slot.jit != nullptr) ++count;
+    }
+    return count;
+}
+
+extern "C" void LC32SlabStatsForProfile(void) {
+    std::shared_ptr<oaknut::CodeSlab> mainSlab;
+    std::shared_ptr<oaknut::CodeSlab> workerSlab;
+    {
+        std::lock_guard<std::mutex> lock(sharedSlabStatsMutex);
+        mainSlab = sharedMainJitSlab;
+        workerSlab = sharedWorkerJitSlab;
+    }
+    if (mainSlab == nullptr) return;
+    const auto mainStats = mainSlab->GetStats();
+    const size_t mainUsed = mainStats.total_chunks - mainStats.free_chunks;
+    const size_t pooled = CountPooledNativeGuestJits();
+    if (workerSlab != nullptr && workerSlab != mainSlab) {
+        const auto wStats = workerSlab->GetStats();
+        const size_t wUsed = wStats.total_chunks - wStats.free_chunks;
+        fprintf(stderr,
+            "LC32PROF   code slabs: main %zu/%zu chunks (peak %zu, %.1f/%.0f MB), "
+            "worker %zu/%zu chunks (peak %zu, %.1f/%.0f MB), pooled workers %zu\n",
+            mainUsed, mainStats.total_chunks, mainStats.peak_used_chunks,
+            double(mainUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(mainStats.slab_bytes) / 1048576.0,
+            wUsed, wStats.total_chunks, wStats.peak_used_chunks,
+            double(wUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(wStats.slab_bytes) / 1048576.0,
+            pooled);
+    } else {
+        fprintf(stderr,
+            "LC32PROF   code slab: %zu/%zu chunks used (peak %zu, %.1f/%.0f MB, "
+            "free %zu), pooled workers %zu\n",
+            mainUsed, mainStats.total_chunks, mainStats.peak_used_chunks,
+            double(mainUsed * oaknut::CodeSlab::kChunkSize) / 1048576.0,
+            double(mainStats.slab_bytes) / 1048576.0,
+            mainStats.free_chunks, pooled);
+    }
 }
 
 static bool PoolNativeGuestJit(
@@ -1279,7 +1328,7 @@ static NativeGuestJit *CreateNativeGuestJit(
     PooledNativeGuestJit parts;
     if (TakePooledNativeGuestJit(processorId, parts)) {
         parts.jit->Reset();
-        parts.jit->ClearCache();
+        parts.jit->ClearCacheNow();
     } else if (!allowFreshBuild ||
             !BuildNativeGuestJitParts(
                 processorId, codeCacheSize, parts, /*isPrewarm=*/false)) {
@@ -1343,6 +1392,11 @@ void DestroyNativeGuestJit(
     // immediately while preserving any CacheInvalidation queued before removal.
     if (runtime->jit != nullptr) {
         runtime->jit->ClearExclusiveState();
+        // Release extra slab chunks immediately on retirement so finished
+        // loader/worker threads do not hoard shared CodeSlab capacity while
+        // sitting idle in pooledNativeGuestJits. The worker is already out of
+        // nativeGuestJits and quiescent here.
+        runtime->jit->ClearCacheNow();
         constexpr u32 nonInvalidationHalts =
             ~static_cast<u32>(Dynarmic::HaltReason::CacheInvalidation);
         runtime->jit->ClearHalt(

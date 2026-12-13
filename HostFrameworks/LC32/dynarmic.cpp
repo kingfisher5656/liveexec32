@@ -1,4 +1,5 @@
 #include "dynarmic_internal.h"
+#include <dispatch/dispatch.h>
 
 std::atomic<int> guestStopSignal{SIGTRAP};
 std::atomic<int> pendingGuestFatalSignal{0};
@@ -77,7 +78,8 @@ static std::vector<GuestVmEpochParticipant *>
 static std::vector<RetiredMemoryBacking>
     retiredMemoryBackings;
 
-static void ReclaimRetiredMemoryBackingsLocked() {
+static void CollectReclaimableMemoryBackingsLocked(
+        std::vector<RetiredMemoryBacking> &ready) {
     for (auto iterator = retiredMemoryBackings.begin();
             iterator != retiredMemoryBackings.end();) {
         bool safe = true;
@@ -95,20 +97,35 @@ static void ReclaimRetiredMemoryBackingsLocked() {
             ++iterator;
             continue;
         }
-        t_memory_backing backing =
-            iterator->backing;
-        if (backing != nullptr &&
-                munmap(backing->addr,
-                    backing->size) != 0) {
-            fprintf(stderr,
-                "munmap retired backing failed: "
-                "addr=%p, size=0x%zx, errno=%d\n",
-                backing->addr, backing->size,
-                errno);
-        }
-        free(backing);
+        ready.push_back(*iterator);
         iterator =
             retiredMemoryBackings.erase(iterator);
+    }
+}
+
+static void FinalizeReclaimedMemoryBackings(
+        std::vector<RetiredMemoryBacking> &ready) {
+    for (const RetiredMemoryBacking &retired : ready) {
+        if (retired.customRelease != nullptr) {
+            // Dispatch asynchronously outside all VM/epoch locks so external
+            // owners (e.g. MTLBuffer CFRelease) never reenter under a lock.
+            dispatch_async_f(
+                dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+                retired.customReleaseContext,
+                retired.customRelease);
+        }
+        t_memory_backing backing = retired.backing;
+        if (backing != nullptr) {
+            if (backing->addr != nullptr &&
+                    munmap(backing->addr, backing->size) != 0) {
+                fprintf(stderr,
+                    "munmap retired backing failed: "
+                    "addr=%p, size=0x%zx, errno=%d\n",
+                    backing->addr, backing->size,
+                    errno);
+            }
+            free(backing);
+        }
     }
 }
 
@@ -134,18 +151,22 @@ void UnregisterGuestVmEpochParticipant(
     if (participant == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(
-        guestVmEpochMutex);
-    if (!participant->registered) {
-        return;
+    std::vector<RetiredMemoryBacking> ready;
+    {
+        std::lock_guard<std::mutex> lock(
+            guestVmEpochMutex);
+        if (!participant->registered) {
+            return;
+        }
+        assert(participant->activeDepth == 0);
+        guestVmEpochParticipants.erase(std::remove(
+            guestVmEpochParticipants.begin(),
+            guestVmEpochParticipants.end(),
+            participant), guestVmEpochParticipants.end());
+        participant->registered = false;
+        CollectReclaimableMemoryBackingsLocked(ready);
     }
-    assert(participant->activeDepth == 0);
-    guestVmEpochParticipants.erase(std::remove(
-        guestVmEpochParticipants.begin(),
-        guestVmEpochParticipants.end(),
-        participant), guestVmEpochParticipants.end());
-    participant->registered = false;
-    ReclaimRetiredMemoryBackingsLocked();
+    FinalizeReclaimedMemoryBackings(ready);
 }
 
 void RetireMemoryBacking(
@@ -153,13 +174,38 @@ void RetireMemoryBacking(
     if (backing == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(
-        guestVmEpochMutex);
-    retiredMemoryBackings.push_back({
-        .backing = backing,
-        .retirementEpoch = ++guestVmEpoch,
-    });
-    ReclaimRetiredMemoryBackingsLocked();
+    std::vector<RetiredMemoryBacking> ready;
+    {
+        std::lock_guard<std::mutex> lock(
+            guestVmEpochMutex);
+        retiredMemoryBackings.push_back({
+            .backing = backing,
+            .retirementEpoch = ++guestVmEpoch,
+        });
+        CollectReclaimableMemoryBackingsLocked(ready);
+    }
+    FinalizeReclaimedMemoryBackings(ready);
+}
+
+void RetireExternalMemoryOwner(
+        LC32MemoryBackingReleaseFn customRelease,
+        void *customReleaseContext, size_t bytes) {
+    if (customRelease == nullptr) {
+        return;
+    }
+    std::vector<RetiredMemoryBacking> ready;
+    {
+        std::lock_guard<std::mutex> lock(
+            guestVmEpochMutex);
+        retiredMemoryBackings.push_back({
+            .customRelease = customRelease,
+            .customReleaseContext = customReleaseContext,
+            .externalBytes = bytes,
+            .retirementEpoch = ++guestVmEpoch,
+        });
+        CollectReclaimableMemoryBackingsLocked(ready);
+    }
+    FinalizeReclaimedMemoryBackings(ready);
 }
 
 extern "C" void LC32RetiredGuestMemoryForProfile(
@@ -168,6 +214,7 @@ extern "C" void LC32RetiredGuestMemoryForProfile(
     uint64_t total = 0;
     for (const RetiredMemoryBacking &retired : retiredMemoryBackings) {
         if (retired.backing != nullptr) total += retired.backing->size;
+        else total += retired.externalBytes;
     }
     *count = retiredMemoryBackings.size();
     *bytes = total;
@@ -195,16 +242,20 @@ GuestVmEpochPark::GuestVmEpochPark(
     if (participant == nullptr) {
         return;
     }
-    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
-    if (!participant->registered || participant->activeDepth == 0) {
-        this->participant = nullptr;
-        return;
+    std::vector<RetiredMemoryBacking> ready;
+    {
+        std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+        if (!participant->registered || participant->activeDepth == 0) {
+            this->participant = nullptr;
+            return;
+        }
+        savedDepth = participant->activeDepth;
+        savedThreadDepth = currentThreadGuestVmEpochDepth;
+        currentThreadGuestVmEpochDepth = 0;
+        participant->activeDepth = 0;
+        CollectReclaimableMemoryBackingsLocked(ready);
     }
-    savedDepth = participant->activeDepth;
-    savedThreadDepth = currentThreadGuestVmEpochDepth;
-    currentThreadGuestVmEpochDepth = 0;
-    participant->activeDepth = 0;
-    ReclaimRetiredMemoryBackingsLocked();
+    FinalizeReclaimedMemoryBackings(ready);
 }
 
 GuestVmEpochPark::~GuestVmEpochPark() {
@@ -241,11 +292,15 @@ GuestVmEpochGuard::~GuestVmEpochGuard() {
     }
     assert(currentThreadGuestVmEpochDepth != 0);
     --currentThreadGuestVmEpochDepth;
-    std::lock_guard<std::mutex> lock(guestVmEpochMutex);
-    assert(participant->activeDepth != 0);
-    if (--participant->activeDepth == 0) {
-        ReclaimRetiredMemoryBackingsLocked();
+    std::vector<RetiredMemoryBacking> ready;
+    {
+        std::lock_guard<std::mutex> lock(guestVmEpochMutex);
+        assert(participant->activeDepth != 0);
+        if (--participant->activeDepth == 0) {
+            CollectReclaimableMemoryBackingsLocked(ready);
+        }
     }
+    FinalizeReclaimedMemoryBackings(ready);
 }
 
 /*

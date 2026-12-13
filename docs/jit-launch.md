@@ -7,15 +7,29 @@ this experiment. Turn it off globally under Advanced or for an individual
 game under Performance with `LC32_JIT_ADAPTIVE=0`. The existing cache size
 and translation reuse settings are independent.
 
-## Worker cache preparation
+## Shared CodeSlab & worker cache preparation
 
-All 32 pthreads and five workqueues keep private caches. Compact workers
-reserve 128 KiB at the end of each cache, down from 2 MiB. The allocation
-shrinks by that same difference, leaving the same space for translations
-before a growth request. A regular primary worker starts at 6.125 MiB
-with 6 MiB available for its prelude and blocks. A regular secondary
-starts at 4.125 MiB with 4 MiB available. The smallest learned worker
-starts at 1.125 MiB with 1 MiB available.
+On native dual-mapped JIT26 runs, LiveExec32 defaults to a shared chunked
+`oaknut::CodeSlab` (48–128 MiB main slab, plus an optional 64 MiB worker slab
+for BioShock-class titles with >64 MiB main code) partitioned into 256 KiB
+chunks. Preparing the slab takes 1–2 TXM `brk #0xf00d` traps total with zero
+per-worker prewarm or launch spares, and late workers claim 256 KiB chunks on
+demand even after the JIT debugger detaches. Set `LC32_JIT_SLAB=0` to fall back
+to legacy per-JIT growing caches (or `LC32_JIT_SLAB_MB=<N>` to force a fixed
+slab size).
+
+Each slab chunk packs emitted code down to a 16 KiB rollover reserve (~94–97%
+usable capacity per 256 KiB chunk), rolling over to a fresh chunk if a larger
+block hits the tail. Retired worker JITs synchronously release their extra
+chunks (`chunks[1..N-1]`) back to the slab when parked in the worker pool.
+In both slab and compact-worker modes, A32 blocks are capped at 512 guest
+instructions and a checked writer bounds each block to 64 KiB of native code;
+unusually dense branchless blocks rewind before publishing and back off the
+instruction cap geometrically (`attempted / 4`) so compilation stays linear.
+
+When `LC32_JIT_SLAB=0` (legacy per-JIT growing mode), all 32 pthreads and five
+workqueues keep private caches, and compact workers reserve 128 KiB at the end
+of each cache, down from 2 MiB:
 
 | Launch plan with 64 MiB main and two 32 MiB spares | Standard workers | Compact workers | Total with compact workers |
 | --- | ---: | ---: | ---: |
@@ -28,12 +42,9 @@ memory depend on the device and game. A learned 128 MiB main adds 64 MiB
 to either total. Spares, fresh overflow threads and grown caches use
 their usual sizes.
 
-ARM and Thumb keep their usual translation boundaries. A checked writer
-limits each compact worker block to 64 KiB of native code. If it would
-overflow, the compiler discards the unpublished bytes and
-retries one guest instruction at the same address. Replayed templates
-are already smaller than 64 KiB. When the cache reaches its reserve the
-dispatcher requests a stop, then grows or clears it between runs.
+Replayed templates are already smaller than 64 KiB. When a cache reaches its
+reserve (and no further slab chunk can be allocated), the dispatcher requests
+a stop, then grows or clears it between runs.
 
 Set `LC32_JIT_COMPACT=0` in a game environment file to compare the previous
 reserve with the same adaptive profile. The launch log shows `compact=1`
@@ -84,19 +95,21 @@ Info.plist cannot change this setting.
 For a repeat launch, let the first session run until the log says
 `LC32LAUNCH translations saved=`. The background monitor checks after
 approximately 5, 15 and 60 seconds. After the first save, it writes only if
-at least 256 KiB was added. A fast exit can skip writing. To reset the
-cache, close the game and remove its `Library/Caches/LC32-Translations-v1-*`
-file. Deleting the separate sizing profile is unnecessary.
+at least 256 KiB was added. A fast exit can skip writing. To reset the cache, close the game and remove its
+`Library/Caches/LC32-Translations-v2-*` file. Deleting the separate sizing
+profile is unnecessary.
 
-The host retains up to 32 MiB of translation data plus an index for at
-most 131,072 blocks. Once full, existing hits still work and new misses
-compile normally. Each JIT keeps its own executable pages. Translations
-are copied before linking, and branch targets, return stack references,
-flags entries and callback trampolines are linked in the receiving JIT.
-No cross-thread executable pointers survive a clear. The cache skips
-blocks containing instance pointers, such as CP15 thread state, host
-functions and certain vector fallbacks. It also skips failed instruction
-fetches, large blocks, fastmem and verbose code generation.
+The host retains up to 128 MiB of translation data (mmap-backed) plus an index
+for up to 524,288 blocks (`LC32-Translations-v2-*` streaming HMAC-SHA256 disk
+snapshots). Once full, existing hits still work and new misses compile normally.
+Each JIT keeps its own executable chunks. Translations are copied before
+linking, and branch targets, return stack references, flags entries and
+callback trampolines are linked in the receiving JIT. No cross-thread
+executable pointers survive a clear. Relocatable CP15 thread pointers
+(`cp15_uro_ptr` / `cp15_uprw_ptr` in `A32JitState`) allow TLS-reading blocks to
+be shared across threads. The cache still skips blocks containing host-instance
+pointers, failed instruction fetches, large blocks, fastmem and verbose code
+generation.
 
 A disk snapshot contains guest instruction words, unlinked AArch64 code
 and relocation metadata. Keep it private. The file is authenticated with
@@ -120,21 +133,20 @@ dispatches to code already installed in a JIT.
 
 ### Batched replay
 
-With translation reuse enabled, a JIT can install up to 16 directly linked
-blocks together. It follows consecutive translations from the same JIT
-in the order they were recorded. All must be on the same executable,
-non-writable 4 KiB guest page. The host checks each block's instruction
-words under the VM lock and applies the same instruction substitutions
-as a normal fetch. It retains no guest memory pointer. A missing or
-changed successor ends the batch. Already installed blocks keep their
-usual invalidation and debugger behavior.
+With translation reuse enabled, a JIT can install up to 64 directly linked
+blocks together (up to 32 KiB of native code) across validated read-only
+executable (`exec_page_table`) guest pages. It follows consecutive translations
+from the same JIT in the order they were recorded, applying the same
+instruction substitutions as a normal fetch. It retains no guest memory
+pointer. A missing or changed successor ends the batch. Already installed
+blocks keep their usual invalidation and debugger behavior.
 
-Read-ahead stops at 8 KiB of native code, in the last quarter of the
-cache or near the growth reserve. Larger individual blocks still install
-on demand. Single stepping, writable code, instructions crossing a page
-and branch tracing use scalar checks. The JIT links copies in its private
-cache and synchronizes the instruction cache once for the new range.
-Patches to distant older blocks are synchronized separately.
+Read-ahead stops at 32 KiB of native code or near the chunk/growth reserve.
+Larger individual blocks still install on demand. Single stepping, writable
+code, instructions crossing a page and branch tracing use scalar checks. The
+JIT links copies in its private cache and synchronizes the instruction cache
+once for the new range. Patches to distant older blocks are synchronized
+separately.
 
 The log's `batches` counts groups of at least two blocks. `ahead` counts
 the extra installations, which are also included in the hit counts. A

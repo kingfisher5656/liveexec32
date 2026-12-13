@@ -37,7 +37,7 @@ void ExitScope(Work work, uint64_t start, size_t units = 1);
 class Sample {
 public:
     explicit Sample(Work work, const char* detail = nullptr)
-        : work(work), start(EnterScope(work, detail)) {}
+        : work(work), start(Measuring() ? EnterScope(work, detail) : 0) {}
     Sample(const Sample&) = delete;
     Sample& operator=(const Sample&) = delete;
     void SetUnits(size_t value) { units = value; }

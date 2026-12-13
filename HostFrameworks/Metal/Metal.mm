@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "bridge.h"
+#include "guest_yield_backoff.h"
 #include "lc32_profile.h"
 #include "jit_launch.h"
 #include "../../include/LC32MetalBridge.h"
@@ -52,14 +53,47 @@ void LogOnce(uint32_t opcode, const char *what) {
     fprintf(stderr, "LC32 Metal: opcode %u: %s\n", opcode, what);
 }
 
+bool GuestRangeValid(uint32_t guestAddress, size_t byteCount) {
+    return static_cast<uint64_t>(byteCount) <=
+        (UINT64_C(1) << 32) - static_cast<uint64_t>(guestAddress);
+}
+
 bool ReadCall(uint32_t guestAddress, LC32MetalCall &call) {
+    constexpr uint32_t slotsOffset =
+        static_cast<uint32_t>(offsetof(LC32MetalCall, slots));
+    static_assert(slotsOffset == 8, "unexpected LC32MetalCall header size");
+    if(!guestAddress) return false;
+
+    // Fast path: single epoch-protected ordinary page lookup (matches GL C1a).
+    size_t spanBytes = 0;
+    if(const char *span = Dynarmic_direct_read_page_span(guestAddress, &spanBytes)) {
+        if(spanBytes >= slotsOffset) {
+            uint32_t version = 0;
+            uint32_t slotCount = 0;
+            memcpy(&version, span, sizeof(version));
+            memcpy(&slotCount, span + sizeof(version), sizeof(slotCount));
+            if(version != LC32MetalABIVersion || slotCount > LC32MetalMaxSlots) {
+                return false;
+            }
+            const size_t bytes = slotCount * sizeof(call.slots[0]);
+            if(spanBytes >= slotsOffset + bytes) {
+                call.version = version;
+                call.slotCount = slotCount;
+                if(bytes) {
+                    memcpy(call.slots, span + slotsOffset, bytes);
+                }
+                return true;
+            }
+        }
+    }
+
     struct {
         uint32_t version;
         uint32_t slotCount;
     } header = {};
-    if(!guestAddress ||
-       Dynarmic_mem_1read(guestAddress, sizeof(header),
-                          reinterpret_cast<char *>(&header)) != 0 ||
+    if(!GuestRangeValid(guestAddress, sizeof(header)) ||
+       !Dynarmic_read_guest_memory_checked(guestAddress, &header,
+                                           sizeof(header)) ||
        header.version != LC32MetalABIVersion ||
        header.slotCount > LC32MetalMaxSlots) {
         return false;
@@ -67,9 +101,10 @@ bool ReadCall(uint32_t guestAddress, LC32MetalCall &call) {
     call.version = header.version;
     call.slotCount = header.slotCount;
     const size_t bytes = header.slotCount * sizeof(call.slots[0]);
-    return !bytes || Dynarmic_mem_1read(
-        guestAddress + offsetof(LC32MetalCall, slots), bytes,
-        reinterpret_cast<char *>(call.slots)) == 0;
+    return !bytes || (GuestRangeValid(guestAddress, slotsOffset + bytes) &&
+        Dynarmic_read_guest_memory_checked(
+            static_cast<uint64_t>(guestAddress) + slotsOffset,
+            call.slots, bytes));
 }
 
 id HostObject(uint64_t guestObject) {
@@ -77,6 +112,13 @@ id HostObject(uint64_t guestObject) {
     const u64 address = LC32LookupHostMapping((u32)guestObject);
     if(!address || address == LC32_HOST_MAPPING_DEAD) return nil;
     return (__bridge id)(void *)address;
+}
+
+static inline void *HostObjectPtr(uint64_t guestObject) {
+    if(!guestObject) return nullptr;
+    const u64 address = LC32LookupHostMapping((u32)guestObject);
+    if(!address || address == LC32_HOST_MAPPING_DEAD) return nullptr;
+    return reinterpret_cast<void *>(address);
 }
 
 double SlotDouble(uint64_t bits) {
@@ -187,6 +229,26 @@ constexpr size_t kMaximumTransfer = 512u * 1024u * 1024u;
 
 /* Releases the guest view of a Metal buffer's storage with the buffer. */
 const void *kGuestMappingKey = &kGuestMappingKey;
+std::atomic<size_t> gActiveMetalBufferMappings{0};
+std::atomic<uint64_t> gNextMetalBufferMappingSeq{1};
+
+void RetireBufferGuestMappingInternal(id object, uint64_t expectedSeq,
+                                      bool checkSeq);
+
+void AsyncCFReleaseHostObject(void *context) {
+    if(context == nullptr) return;
+    /* If a previous generation's deferred release is now the sole remaining
+     * reference on a remapped MTLBuffer (so bridge.mm skipped retiring the
+     * replacement generation while this retain was in flight), retire the
+     * current generation into a fresh EBR epoch BEFORE dropping the last
+     * reference and freeing GPU pages. Use __unsafe_unretained so ARC does
+     * not bump the retain count before CFGetRetainCount. */
+    if(CFGetRetainCount(context) == 1) {
+        __unsafe_unretained id object = (__bridge id)context;
+        RetireBufferGuestMappingInternal(object, 0, false);
+    }
+    CFRelease(context);
+}
 
 }  // namespace
 
@@ -195,39 +257,119 @@ const void *kGuestMappingKey = &kGuestMappingKey;
     uint32_t guestBase;
     uint64_t size;
     const void *hostBase;
+    uint64_t vmInstanceId;
+    uint64_t generation;
+    uint64_t acquireSeq;
+    BOOL counted;
 }
 @end
 
 @implementation LC32MetalGuestMapping
 - (void)dealloc {
-    /* Metal may release the buffer after the guest VM is gone. */
-    if(guestBase) (void)Dynarmic_munmap_direct(guestBase, size, hostBase);
+    if(counted) {
+        gActiveMetalBufferMappings.fetch_sub(1, std::memory_order_relaxed);
+    }
+    /* Fallback when the buffer dies outside guest proxy retirement (e.g. VM
+     * teardown, native container release, or an older guest Metal framework).
+     * Do not resurrect the deallocating buffer; per-page generation checks
+     * keep remapped guest pages safe. */
+    if(guestBase) {
+        (void)Dynarmic_munmap_direct_tracked(
+            guestBase, size, hostBase, vmInstanceId, generation,
+            nullptr, nullptr);
+    }
 }
 @end
 
 namespace {
 
+void RetireBufferGuestMappingInternal(id object, uint64_t expectedSeq,
+                                      bool checkSeq) {
+    if(!object ||
+       gActiveMetalBufferMappings.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    if(!objc_getAssociatedObject(object, kGuestMappingKey)) return;
+
+    uint32_t guestBase = 0;
+    uint64_t size = 0;
+    const void *hostBase = nullptr;
+    uint64_t vmInstanceId = 0;
+    uint64_t generation = 0;
+    void *retainedBuffer = nullptr;
+    @synchronized(object) {
+        LC32MetalGuestMapping *mapping =
+            objc_getAssociatedObject(object, kGuestMappingKey);
+        if(!mapping || !mapping->guestBase) return;
+        if(checkSeq && mapping->acquireSeq != expectedSeq) return;
+        guestBase = mapping->guestBase;
+        size = mapping->size;
+        hostBase = mapping->hostBase;
+        vmInstanceId = mapping->vmInstanceId;
+        generation = mapping->generation;
+        mapping->guestBase = 0;
+        objc_setAssociatedObject(object, kGuestMappingKey, nil,
+            OBJC_ASSOCIATION_RETAIN);
+        retainedBuffer = (__bridge_retained void *)object;
+    }
+    (void)Dynarmic_munmap_direct_tracked(
+        guestBase, size, hostBase, vmInstanceId, generation,
+        AsyncCFReleaseHostObject, retainedBuffer);
+}
+
 /*
  * -[MTLBuffer contents] is a host pointer. Map the pages holding it into the
- * guest address space (Dynarmic_direct_mmap leaves host ownership alone), so
- * the game writes vertex and uniform data straight into the buffer the GPU
- * reads. The mapping is created once per buffer and removed when it dies.
+ * guest address space (Dynarmic_direct_mmap_tracked keeps direct JIT PTEs),
+ * so the game writes vertex and uniform data straight into the buffer the GPU
+ * reads. Cached mappings are revalidated against (vmInstanceId, per-page host
+ * address and generation) so guest remaps or VM restarts never return stale
+ * guest addresses.
  */
-uint32_t GuestContents(id<MTLBuffer> buffer) {
+uint32_t GuestContents(id<MTLBuffer> buffer, uint32_t guestEpochAddr) {
+    if(guestEpochAddr) {
+        Dynarmic_register_direct_mapping_epoch_addr(guestEpochAddr);
+    }
     @synchronized(buffer) {
         LC32MetalGuestMapping *mapping =
             objc_getAssociatedObject(buffer, kGuestMappingKey);
         const uint64_t host = (uint64_t)(uintptr_t)buffer.contents;
         if(!host) return 0;
         const uint64_t base = host & ~DYN_PAGE_MASK;
-        if(mapping) return mapping->guestBase + (uint32_t)(host - base);
+        if(mapping && mapping->guestBase) {
+            if(mapping->hostBase == reinterpret_cast<const void *>(base) &&
+               Dynarmic_validate_direct_mmap(
+                   mapping->guestBase, mapping->size, mapping->hostBase,
+                   mapping->vmInstanceId, mapping->generation)) {
+                mapping->acquireSeq = gNextMetalBufferMappingSeq.fetch_add(
+                    1, std::memory_order_relaxed);
+                return mapping->guestBase + (uint32_t)(host - base);
+            }
+            /* Stale or partially guest-replaced mapping: do not unmap on
+             * replace; leave any surviving pages for tracked munmap below. */
+            const uint32_t oldGuest = mapping->guestBase;
+            const uint64_t oldSize = mapping->size;
+            const void *oldHost = mapping->hostBase;
+            const uint64_t oldVmId = mapping->vmInstanceId;
+            const uint64_t oldGen = mapping->generation;
+            mapping->guestBase = 0;
+            objc_setAssociatedObject(buffer, kGuestMappingKey, nil,
+                OBJC_ASSOCIATION_RETAIN);
+            if(oldGuest) {
+                void *retainedOld = (__bridge_retained void *)buffer;
+                (void)Dynarmic_munmap_direct_tracked(
+                    oldGuest, oldSize, oldHost, oldVmId, oldGen,
+                    AsyncCFReleaseHostObject, retainedOld);
+            }
+        }
 
         const uint64_t length = std::max<NSUInteger>(buffer.length, 1);
         const uint64_t end = (host + length + DYN_PAGE_MASK) & ~DYN_PAGE_MASK;
-        const uint32_t guest = Dynarmic_direct_mmap(0, end - base,
+        uint64_t vmInstanceId = 0;
+        uint64_t generation = 0;
+        const uint32_t guest = Dynarmic_direct_mmap_tracked(0, end - base,
             PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
             reinterpret_cast<void *>(base), 0,
-            /*volatileExternal=*/true);
+            /*volatileExternal=*/true, &vmInstanceId, &generation);
         if(guest == UINT32_MAX || guest == 0) {
             fprintf(stderr, "LC32 Metal: could not map %llu-byte buffer "
                 "contents into the guest\n", (unsigned long long)length);
@@ -237,6 +379,12 @@ uint32_t GuestContents(id<MTLBuffer> buffer) {
         mapping->guestBase = guest;
         mapping->size = end - base;
         mapping->hostBase = reinterpret_cast<const void *>(base);
+        mapping->vmInstanceId = vmInstanceId;
+        mapping->generation = generation;
+        mapping->acquireSeq = gNextMetalBufferMappingSeq.fetch_add(
+            1, std::memory_order_relaxed);
+        mapping->counted = YES;
+        gActiveMetalBufferMappings.fetch_add(1, std::memory_order_relaxed);
         objc_setAssociatedObject(buffer, kGuestMappingKey, mapping,
             OBJC_ASSOCIATION_RETAIN);
         return guest + (uint32_t)(host - base);
@@ -368,10 +516,12 @@ uint32_t DispatchHalting(uint32_t opcode, const LC32MetalCall &call) {
                 (__bridge_retained CFTypeRef)texture) : 0;
         }
         case LC32MetalOpBufferContents: {
-            if(call.slotCount != 1) break;
+            if(call.slotCount != 1 && call.slotCount != 2) break;
             id<MTLBuffer> buffer = HostObject(call.slots[0]);
             if(!buffer) { LogOnce(opcode, "no host buffer"); return 0; }
-            return GuestContents(buffer);
+            const uint32_t guestEpochAddr =
+                call.slotCount == 2 ? (uint32_t)call.slots[1] : 0;
+            return GuestContents(buffer, guestEpochAddr);
         }
         case LC32MetalOpDeviceNewLibraryWithData: {
             if(call.slotCount != 4) break;
@@ -446,15 +596,16 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
     do { if(call.slotCount != (count)) { LogOnce(opcode, "bad slot count"); \
         return 0; } } while(0)
 #define S(index) call.slots[index]
-#define OBJ(index) HostObject(call.slots[index])
+#define OBJ(index) ((__bridge id)HostObjectPtr(call.slots[index]))
 #define RECEIVER(type, name) \
-    type name = OBJ(0); \
+    __unsafe_unretained type name = (__bridge type)HostObjectPtr(call.slots[0]); \
     if(!name) { LogOnce(opcode, "receiver has no host object"); return 0; }
 
     switch(opcode) {
         case LC32MetalOpEncoderEndEncoding: {
             REQUIRE(1);
             RECEIVER(id<MTLCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder endEncoding];
             return 0;
         }
@@ -597,6 +748,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpRenderDrawPrimitives: {
             REQUIRE(5);
             RECEIVER(id<MTLRenderCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder drawPrimitives:(MTLPrimitiveType)S(1) vertexStart:S(2)
                         vertexCount:S(3) instanceCount:S(4)];
             return 0;
@@ -604,11 +756,12 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpRenderDrawIndexedPrimitives: {
             REQUIRE(7);
             RECEIVER(id<MTLRenderCommandEncoder>, encoder);
-            id<MTLBuffer> indexBuffer = OBJ(4);
+            __unsafe_unretained id<MTLBuffer> indexBuffer = OBJ(4);
             if(!indexBuffer) {
                 LogOnce(opcode, "indexed draw without index buffer");
                 return 0;
             }
+            LC32GuestYieldNoteWork();
             [encoder drawIndexedPrimitives:(MTLPrimitiveType)S(1)
                                 indexCount:S(2)
                                  indexType:(MTLIndexType)S(3)
@@ -620,6 +773,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpBlitCopyTextureToTexture: {
             REQUIRE(16);
             RECEIVER(id<MTLBlitCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder copyFromTexture:OBJ(1) sourceSlice:S(2)
                          sourceLevel:S(3)
                         sourceOrigin:MTLOriginMake(S(4), S(5), S(6))
@@ -632,6 +786,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpBlitCopyBufferToBuffer: {
             REQUIRE(6);
             RECEIVER(id<MTLBlitCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder copyFromBuffer:OBJ(1) sourceOffset:S(2) toBuffer:OBJ(3)
                   destinationOffset:S(4) size:S(5)];
             return 0;
@@ -639,6 +794,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpBlitCopyBufferToTexture: {
             REQUIRE(15);
             RECEIVER(id<MTLBlitCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder copyFromBuffer:OBJ(1) sourceOffset:S(2)
                   sourceBytesPerRow:S(3) sourceBytesPerImage:S(4)
                          sourceSize:MTLSizeMake(S(5), S(6), S(7))
@@ -651,6 +807,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpBlitCopyTextureToBuffer: {
             REQUIRE(15);
             RECEIVER(id<MTLBlitCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder copyFromTexture:OBJ(1) sourceSlice:S(2)
                          sourceLevel:S(3)
                         sourceOrigin:MTLOriginMake(S(4), S(5), S(6))
@@ -693,7 +850,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpSetObject: {
             REQUIRE(3);
             RECEIVER(id, object);
-            id value = OBJ(2);
+            __unsafe_unretained id value = OBJ(2);
             if(S(2) && !value) return LC32MetalInlineFallback;
             ((void (*)(id, SEL, id))objc_msgSend)(object,
                 (SEL)(uintptr_t)S(1), value);
@@ -702,6 +859,7 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
         case LC32MetalOpBlitGenerateMipmaps: {
             REQUIRE(2);
             RECEIVER(id<MTLBlitCommandEncoder>, encoder);
+            LC32GuestYieldNoteWork();
             [encoder generateMipmapsForTexture:OBJ(1)];
             return 0;
         }
@@ -716,10 +874,28 @@ uint32_t DispatchInline(uint32_t opcode, const LC32MetalCall &call) {
 
 }  // namespace
 
+extern "C" uint64_t LC32MetalBufferMappingSeq(id object) {
+    if(!object ||
+       gActiveMetalBufferMappings.load(std::memory_order_relaxed) == 0) {
+        return 0;
+    }
+    if(!objc_getAssociatedObject(object, kGuestMappingKey)) return 0;
+    @synchronized(object) {
+        LC32MetalGuestMapping *mapping =
+            objc_getAssociatedObject(object, kGuestMappingKey);
+        return (mapping && mapping->guestBase) ? mapping->acquireSeq : 0;
+    }
+}
+
+extern "C" void LC32MetalRetireBufferGuestMappingIfSeqMatches(
+        id object, uint64_t expectedSeq) {
+    RetireBufferGuestMappingInternal(object, expectedSeq, true);
+}
+
 extern "C" uint32_t LC32_Metal_Dispatch(uint32_t opcode, uint32_t guestCall,
                                         uint32_t) {
     LC32Launch::Sample launchSample(LC32Launch::Work::Metal);
-    LC32MetalCall call = {};
+    LC32MetalCall call;
     if(!ReadCall(guestCall, call)) {
         LogOnce(opcode, "unreadable call");
         return 0;
@@ -769,7 +945,7 @@ extern "C" uint32_t LC32_Metal_DispatchInline(uint32_t opcode,
     }
     LC32Launch::Sample launchSample(LC32Launch::Work::Metal);
     const uint64_t start = LC32ProfileNow();
-    LC32MetalCall call = {};
+    LC32MetalCall call;
     if(!ReadCall(guestCall, call)) {
         LogOnce(opcode, "unreadable call");
         return 0;

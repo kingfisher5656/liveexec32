@@ -151,6 +151,9 @@ struct GuestVmEpochParticipant {
 
 struct RetiredMemoryBacking {
     t_memory_backing backing = nullptr;
+    LC32MemoryBackingReleaseFn customRelease = nullptr;
+    void *customReleaseContext = nullptr;
+    size_t externalBytes = 0;
     uint64_t retirementEpoch = 0;
 };
 
@@ -291,6 +294,9 @@ void SetPendingGuestCrashMessageIfEmpty(const char *format, ...);
 void RegisterGuestVmEpochParticipant(GuestVmEpochParticipant *participant);
 void UnregisterGuestVmEpochParticipant(GuestVmEpochParticipant *participant);
 void RetireMemoryBacking(t_memory_backing backing);
+void RetireExternalMemoryOwner(
+    LC32MemoryBackingReleaseFn customRelease,
+    void *customReleaseContext, size_t bytes);
 bool NativeGuestThreadsEnabled();
 int NormalizeGuestStopSignal(int signal);
 void CommitGuestStopSignal(int signal, bool pending);

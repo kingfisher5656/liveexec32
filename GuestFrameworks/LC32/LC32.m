@@ -505,9 +505,10 @@ uint32_t LC32ReleaseGuestNativeProxyOwnership(id object) {
     if(!object) return 0;
     const uintptr_t count = _objc_rootRetainCount(object);
     if(!count) return 0;
-    if(count == 1 || count == UINTPTR_MAX) return 1;
+    if(count == UINTPTR_MAX) return 1;
+    if(count == 1) return 2;
     if(_objc_rootReleaseWasZero(object)) abort();
-    return 1;
+    return count == 2 ? 2 : 1;
 }
 
 static BOOL LC32OperationTraceEnabled(void) {

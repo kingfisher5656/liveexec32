@@ -269,6 +269,10 @@ static id LC32RetainOwnedHostObject(id object) {
     return objc_retain(object);
 }
 
+extern "C" uint64_t LC32MetalBufferMappingSeq(id object);
+extern "C" void LC32MetalRetireBufferGuestMappingIfSeqMatches(
+    id object, uint64_t expectedSeq);
+
 static void LC32ReleaseOwnedHostObject(id object) {
     if(!object) return;
     Method releaseMethod = class_getInstanceMethod(
@@ -1567,10 +1571,19 @@ static u32 LC32FinishGuestMappingTeardown(
      * second raw-address SVC. The pending weak promotion keeps ordinary peers
      * alive through this operation; NSAutoreleasePool deliberately relies on
      * its paired ownership and has no extra promotion. */
+    const uint64_t metalMappingSeq = pending.retainedHostObject != 0
+        ? LC32MetalBufferMappingSeq(hostObject) : 0;
     {
         LC32GuestHostCallQuiescence quiescence;
         LC32ReleaseOwnedHostObject(hostObject);
         quiescence.finish();
+    }
+    /* Only retire a Metal buffer's guest mapping if releasing the guest's +1
+     * left pending.retainedHostObject as the final reference; if a native
+     * container still retains the buffer, keep its guest pages mapped. */
+    if(metalMappingSeq != 0 && CFGetRetainCount((CFTypeRef)hostObject) == 1) {
+        LC32MetalRetireBufferGuestMappingIfSeqMatches(
+            hostObject, metalMappingSeq);
     }
     /* If the paired release left only the promotion token, dropping it may run
      * native teardown and guest callbacks. FinalHostRelease remains indexed
@@ -3027,14 +3040,6 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
         method = plan.method;
         selector = plan.resolvedSelector;
         host_cmd = (u64)selector;
-        if(invokeSuper && !plan.isMetaClass) {
-            if(object_getClass(receiver) != rawDispatchClass) {
-                fprintf(stderr,
-                    "LC32: guest mirror %p changed class before %s\n",
-                    receiver, sel_getName(selector));
-                return 0;
-            }
-        }
     } else {
         invokeSuper = [(id)dispatchClass isGuestClass];
         const bool isMetaClass =
@@ -7358,6 +7363,8 @@ static u32 LC32ReleaseNativeProxyOwnership(
         (void)pinGuard.adoptRetained(LC32RetainOwnedHostObject(pin));
     }
 
+    const uint64_t metalMappingSeq = LC32MetalBufferMappingSeq(hostObject);
+    u64 guestReleaseStatus = 0;
     {
         std::lock_guard<std::mutex> lock(entry->nativeProxyReleaseMutex);
         if(!mappingIsCurrent() || pin->guestObject != guestObject ||
@@ -7367,7 +7374,8 @@ static u32 LC32ReleaseNativeProxyOwnership(
          * unrelated releases, whose callbacks could reenter this private gate.
          * No peer monitor or registry lock spans this bounded guest call. */
         u32 args[] = {guestObject};
-        if(!LC32InvokeGuestC(guestRelease, false, 1, args)) return reject();
+        guestReleaseStatus = LC32InvokeGuestC(guestRelease, false, 1, args);
+        if(!guestReleaseStatus) return reject();
     }
 
     /* A +0 native result can have owners invisible to the guest root count.
@@ -7380,6 +7388,17 @@ static u32 LC32ReleaseNativeProxyOwnership(
         LC32GuestHostCallQuiescence quiescence;
         LC32ReleaseOwnedHostObject(hostObject);
         quiescence.finish();
+    }
+
+    /* Retire a Metal buffer's guest mapping into the VM epoch queue only when
+     * nativeGuard is the sole remaining reference on the host. If a native
+     * owner (such as CFMutableArray or an in-flight command buffer) still
+     * retains the buffer, leave its guest mapping intact; the pinned proxy
+     * stays alive until native deallocation. */
+    if(guestReleaseStatus == 2 && metalMappingSeq != 0 &&
+       CFGetRetainCount((CFTypeRef)hostObject) == 1) {
+        LC32MetalRetireBufferGuestMappingIfSeqMatches(
+            hostObject, metalMappingSeq);
     }
     return LC32NativeProxyReleaseHandled;
 }

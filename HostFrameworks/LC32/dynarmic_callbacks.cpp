@@ -55,6 +55,10 @@ static bool GuestSelectorIsPolling(uint64_t hostSelector) {
     }
     return false;
 }
+extern "C" uint32_t LC32_OpenGLES_DispatchInline(uint32_t opcode, uint32_t guestCall, uint32_t stack);
+extern "C" bool LC32_OpenGLES_InlineDispatchAllowed(void);
+extern "C" uint32_t LC32_Metal_DispatchInline(uint32_t opcode, uint32_t guestCall, uint32_t stack);
+
 /*
  * Calls a loop that is only waiting for something also makes: reading the
  * clock, yielding, locking, checking a socket, an OpenAL source or a view.
@@ -75,9 +79,10 @@ static bool GuestSVCIsPolling(int number, const std::array<u32, 16> &regs) {
             return true;
         case 202: // sysctl that only reads
             return regs[4] == 0;
-        case 1002: // LC32InvokeHostCRet32; both report their own work
+        case 1002: // LC32InvokeHostCRet32; these report their own work
             return wide(0) == (u64)&LC32_OpenGLES_Dispatch ||
-                wide(0) == (u64)&LC32_OpenAL_Dispatch;
+                wide(0) == (u64)&LC32_OpenAL_Dispatch ||
+                wide(0) == (u64)&LC32_Metal_DispatchInline;
         case 1006: // LC32InvokeHostSelector
             if (!GuestSelectorIsPolling(wide(2))) return false;
             LC32GuestYieldNoteStatePoll();
@@ -86,9 +91,6 @@ static bool GuestSVCIsPolling(int number, const std::array<u32, 16> &regs) {
             return false;
     }
 }
-extern "C" uint32_t LC32_OpenGLES_DispatchInline(uint32_t opcode, uint32_t guestCall, uint32_t stack);
-extern "C" bool LC32_OpenGLES_InlineDispatchAllowed(void);
-extern "C" uint32_t LC32_Metal_DispatchInline(uint32_t opcode, uint32_t guestCall, uint32_t stack);
 namespace {
 static kern_return_t WaitForGuestSemaphore(
         semaphore_t semaphore, const mach_timespec_t *timeout = nullptr) {

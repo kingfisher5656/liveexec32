@@ -23,6 +23,7 @@
 int LC32ProfileActive = 0;
 extern "C" uint64_t LC32GuestMappedBytesForProfile(void);
 extern "C" void LC32_OpenGLES_ProfileReport(double seconds);
+extern "C" void LC32SlabStatsForProfile(void);
 extern "C" void LC32RetiredGuestMemoryForProfile(uint64_t *count, uint64_t *bytes);
 extern "C" void LC32DescribeGuestPageForProfile(uint32_t address, char *buffer, size_t size);
 std::atomic<uint64_t> slowMisaligned{0}, slowCrossPage{0}, slowTotal{0}, slowFromJIT{0}, exclusiveWrites{0};
@@ -51,8 +52,18 @@ struct ThreadStats {
     // Values at the previous report, so each report shows one window.
     uint64_t last[13] = {};
     struct HostCallStats { uint64_t ticks = 0, calls = 0; bool selector = false; };
+    static constexpr size_t kFastHostCallSlots = 256;
+    struct FastHostCallSlot {
+        std::atomic<const void *> key{nullptr};
+        std::atomic<uint8_t> selector{0};
+        std::atomic<uint64_t> ticks{0};
+        std::atomic<uint64_t> calls{0};
+        uint64_t lastTicks = 0;
+        uint64_t lastCalls = 0;
+    };
+    FastHostCallSlot fastHostCalls[kFastHostCallSlots];
     std::mutex hostCallMutex;
-    std::unordered_map<const void *, HostCallStats> hostCalls; // reset each report
+    std::unordered_map<const void *, HostCallStats> hostCalls; // overflow only; reset each report
     uint64_t lastNumberTicks[kNumberCount] = {};
     uint64_t lastNumberCalls[kNumberCount] = {};
     ThreadStats() {
@@ -244,6 +255,7 @@ void Report(double seconds) {
         }
         fprintf(stderr, "LC32PROF   code caches, peak MB used/size (blocks "
             "translated):%s\n", text.c_str());
+        LC32SlabStatsForProfile();
     }
     for(ThreadStats *t : registry) {
         uint64_t now[13] = {
@@ -264,6 +276,17 @@ void Report(double seconds) {
             for(int i = 0; i < kNumberCount; i++) {
                 t->lastNumberTicks[i] = t->numberTicks[i].load();
                 t->lastNumberCalls[i] = t->numberCalls[i].load();
+            }
+            for(size_t i = 0; i < ThreadStats::kFastHostCallSlots; i++) {
+                auto &slot = t->fastHostCalls[i];
+                if(slot.key.load(std::memory_order_acquire) != nullptr) {
+                    slot.lastTicks = slot.ticks.load(std::memory_order_relaxed);
+                    slot.lastCalls = slot.calls.load(std::memory_order_relaxed);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> callLock(t->hostCallMutex);
+                t->hostCalls.clear();
             }
             continue;
         }
@@ -295,30 +318,53 @@ void Report(double seconds) {
         {
             struct Call { const void *key; ThreadStats::HostCallStats stats; };
             std::vector<Call> calls;
+            for(size_t i = 0; i < ThreadStats::kFastHostCallSlots; i++) {
+                auto &slot = t->fastHostCalls[i];
+                const void *key = slot.key.load(std::memory_order_acquire);
+                if(key == nullptr) continue;
+                const uint64_t ticks = slot.ticks.load(std::memory_order_relaxed);
+                const uint64_t count = slot.calls.load(std::memory_order_relaxed);
+                const uint64_t dt = ticks - slot.lastTicks;
+                const uint64_t dc = count - slot.lastCalls;
+                slot.lastTicks = ticks;
+                slot.lastCalls = count;
+                if(dc) {
+                    calls.push_back({key, {dt, dc, slot.selector.load(std::memory_order_relaxed) != 0}});
+                }
+            }
             {
                 std::lock_guard<std::mutex> callLock(t->hostCallMutex);
                 for(auto &entry : t->hostCalls) calls.push_back({entry.first, entry.second});
                 t->hostCalls.clear();
             }
-            std::sort(calls.begin(), calls.end(), [](const Call &a, const Call &b) {
-                return a.stats.ticks > b.stats.ticks;
-            });
-            std::string text = "LC32PROF   top host calls:";
-            for(size_t i = 0; i < calls.size() && i < 6; i++) {
-                std::string label;
-                if(calls[i].stats.selector) {
-                    label = std::string("-") + sel_getName((SEL)calls[i].key);
-                } else {
-                    Dl_info info = {};
-                    if(dladdr(calls[i].key, &info) && info.dli_sname) label = info.dli_sname;
-                    else { char hex[32]; snprintf(hex, sizeof(hex), "%p", calls[i].key); label = hex; }
+            auto formatCalls = [&](const char *prefix) {
+                std::string text = prefix;
+                for(size_t i = 0; i < calls.size() && i < 6; i++) {
+                    std::string label;
+                    if(calls[i].stats.selector) {
+                        label = std::string("-") + sel_getName((SEL)calls[i].key);
+                    } else {
+                        Dl_info info = {};
+                        if(dladdr(calls[i].key, &info) && info.dli_sname) label = info.dli_sname;
+                        else { char hex[32]; snprintf(hex, sizeof(hex), "%p", calls[i].key); label = hex; }
+                    }
+                    char item[256];
+                    snprintf(item, sizeof(item), " %s %.0fms/%.0f", label.c_str(),
+                        Ms(calls[i].stats.ticks) / seconds, calls[i].stats.calls / seconds);
+                    text += item;
                 }
-                char item[256];
-                snprintf(item, sizeof(item), " %s %.0fms/%.0f", label.c_str(),
-                    Ms(calls[i].stats.ticks) / seconds, calls[i].stats.calls / seconds);
-                text += item;
+                fprintf(stderr, "%s\n", text.c_str());
+            };
+            if(!calls.empty()) {
+                std::sort(calls.begin(), calls.end(), [](const Call &a, const Call &b) {
+                    return a.stats.ticks > b.stats.ticks;
+                });
+                formatCalls("LC32PROF   top host calls:");
+                std::sort(calls.begin(), calls.end(), [](const Call &a, const Call &b) {
+                    return a.stats.calls > b.stats.calls;
+                });
+                formatCalls("LC32PROF   top host calls (by count):");
             }
-            if(!calls.empty()) fprintf(stderr, "%s\n", text.c_str());
         }
         char line[512];
         int used = snprintf(line, sizeof(line), "LC32PROF   top syscalls:");
@@ -459,8 +505,28 @@ extern "C" void LC32ProfileNoteCodeCache(uint64_t used, uint64_t size) {
 }
 
 extern "C" void LC32ProfileAddHostCall(const void *key, int isSelector, uint64_t ticks) {
-    if(!LC32ProfileActive) return;
+    if(!LC32ProfileActive || key == nullptr) return;
     ThreadStats *t = Current();
+    const uintptr_t h = (uintptr_t)key;
+    const size_t base = ((h >> 3) ^ (h >> 11) ^ (h >> 19)) & (ThreadStats::kFastHostCallSlots - 1);
+    // Single-writer per ThreadStats: plain load+add+store avoids mutexes and
+    // atomic RMWs while the reporter reads monotonically increasing deltas.
+    for(size_t probe = 0; probe < 8; probe++) {
+        auto &slot = t->fastHostCalls[(base + probe) & (ThreadStats::kFastHostCallSlots - 1)];
+        const void *slotKey = slot.key.load(std::memory_order_relaxed);
+        if(slotKey == key) {
+            slot.ticks.store(slot.ticks.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed);
+            slot.calls.store(slot.calls.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            return;
+        }
+        if(slotKey == nullptr) {
+            slot.selector.store(isSelector != 0 ? 1 : 0, std::memory_order_relaxed);
+            slot.ticks.store(ticks, std::memory_order_relaxed);
+            slot.calls.store(1, std::memory_order_relaxed);
+            slot.key.store(key, std::memory_order_release);
+            return;
+        }
+    }
     std::lock_guard<std::mutex> lock(t->hostCallMutex);
     auto &entry = t->hostCalls[key];
     entry.ticks += ticks;

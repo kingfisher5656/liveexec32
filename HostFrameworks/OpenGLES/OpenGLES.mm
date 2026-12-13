@@ -3693,6 +3693,12 @@ struct ProfileOpTiming {
     uint64_t nativeCalls = 0;        // calls that reached LC32_GL_TIME_NATIVE
     uint64_t nativeDriverTicks = 0;  // exact native GL ticks across nativeCalls
 };
+struct ProfileOpTimingAtomic {
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> totalTicks{0};
+    std::atomic<uint64_t> nativeCalls{0};
+    std::atomic<uint64_t> nativeDriverTicks{0};
+};
 struct ProfileStagingTotals {
     uint64_t draws = 0;
     uint64_t arrays = 0;
@@ -3703,9 +3709,18 @@ struct ProfileStagingTotals {
     uint64_t copyTicks = 0;
     uint64_t glStateTicks = 0;
 };
-std::mutex profileTimingMutex;
-ProfileOpTiming profileOpTiming[kProfileOpcodeCount];
-ProfileStagingTotals profileStagingTotals;
+struct ProfileStagingTotalsAtomic {
+    std::atomic<uint64_t> draws{0};
+    std::atomic<uint64_t> arrays{0};
+    std::atomic<uint64_t> zeroCopyArrays{0};
+    std::atomic<uint64_t> bytes{0};
+    std::atomic<uint64_t> copiedBytes{0};
+    std::atomic<uint64_t> setupTicks{0};
+    std::atomic<uint64_t> copyTicks{0};
+    std::atomic<uint64_t> glStateTicks{0};
+};
+ProfileOpTimingAtomic profileOpTiming[kProfileOpcodeCount];
+ProfileStagingTotalsAtomic profileStagingTotals;
 
 #define LC32_GL_TIME_NATIVE(stmt) do { \
     if(__builtin_expect(profileSample != nullptr, 0)) { \
@@ -4481,12 +4496,21 @@ extern "C" void LC32_OpenGLES_ProfileReport(double seconds) {
     }
 
     ProfileOpTiming curTiming[kProfileOpcodeCount];
-    ProfileStagingTotals curStaging;
-    {
-        std::lock_guard<std::mutex> lock(profileTimingMutex);
-        memcpy(curTiming, profileOpTiming, sizeof(curTiming));
-        curStaging = profileStagingTotals;
+    for(uint32_t op = 0; op < kProfileOpcodeCount; op++) {
+        curTiming[op].calls = profileOpTiming[op].calls.load(std::memory_order_relaxed);
+        curTiming[op].totalTicks = profileOpTiming[op].totalTicks.load(std::memory_order_relaxed);
+        curTiming[op].nativeCalls = profileOpTiming[op].nativeCalls.load(std::memory_order_relaxed);
+        curTiming[op].nativeDriverTicks = profileOpTiming[op].nativeDriverTicks.load(std::memory_order_relaxed);
     }
+    ProfileStagingTotals curStaging;
+    curStaging.draws = profileStagingTotals.draws.load(std::memory_order_relaxed);
+    curStaging.arrays = profileStagingTotals.arrays.load(std::memory_order_relaxed);
+    curStaging.zeroCopyArrays = profileStagingTotals.zeroCopyArrays.load(std::memory_order_relaxed);
+    curStaging.bytes = profileStagingTotals.bytes.load(std::memory_order_relaxed);
+    curStaging.copiedBytes = profileStagingTotals.copiedBytes.load(std::memory_order_relaxed);
+    curStaging.setupTicks = profileStagingTotals.setupTicks.load(std::memory_order_relaxed);
+    curStaging.copyTicks = profileStagingTotals.copyTicks.load(std::memory_order_relaxed);
+    curStaging.glStateTicks = profileStagingTotals.glStateTicks.load(std::memory_order_relaxed);
 
     struct OpWindow {
         uint64_t calls;
@@ -4703,23 +4727,22 @@ extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode,
     if(opcode < kProfileOpcodeCount) {
         const uint64_t clampedNative = sample.nativeRecorded
             ? std::min(sample.nativeTicks, totalTicks) : 0;
-        std::lock_guard<std::mutex> lock(profileTimingMutex);
-        ProfileOpTiming &slot = profileOpTiming[opcode];
-        slot.calls++;
-        slot.totalTicks += totalTicks;
+        ProfileOpTimingAtomic &slot = profileOpTiming[opcode];
+        slot.calls.fetch_add(1, std::memory_order_relaxed);
+        slot.totalTicks.fetch_add(totalTicks, std::memory_order_relaxed);
         if(sample.nativeRecorded) {
-            slot.nativeCalls++;
-            slot.nativeDriverTicks += clampedNative;
+            slot.nativeCalls.fetch_add(1, std::memory_order_relaxed);
+            slot.nativeDriverTicks.fetch_add(clampedNative, std::memory_order_relaxed);
         }
         if(sample.stagingRecorded && sample.nativeRecorded) {
-            profileStagingTotals.draws++;
-            profileStagingTotals.arrays += sample.stagingArrays;
-            profileStagingTotals.zeroCopyArrays += sample.stagingZeroCopyArrays;
-            profileStagingTotals.bytes += sample.stagingBytes;
-            profileStagingTotals.copiedBytes += sample.stagingCopiedBytes;
-            profileStagingTotals.setupTicks += sample.stagingSetupTicks;
-            profileStagingTotals.copyTicks += sample.stagingCopyTicks;
-            profileStagingTotals.glStateTicks += sample.stagingGLStateTicks;
+            profileStagingTotals.draws.fetch_add(1, std::memory_order_relaxed);
+            profileStagingTotals.arrays.fetch_add(sample.stagingArrays, std::memory_order_relaxed);
+            profileStagingTotals.zeroCopyArrays.fetch_add(sample.stagingZeroCopyArrays, std::memory_order_relaxed);
+            profileStagingTotals.bytes.fetch_add(sample.stagingBytes, std::memory_order_relaxed);
+            profileStagingTotals.copiedBytes.fetch_add(sample.stagingCopiedBytes, std::memory_order_relaxed);
+            profileStagingTotals.setupTicks.fetch_add(sample.stagingSetupTicks, std::memory_order_relaxed);
+            profileStagingTotals.copyTicks.fetch_add(sample.stagingCopyTicks, std::memory_order_relaxed);
+            profileStagingTotals.glStateTicks.fetch_add(sample.stagingGLStateTicks, std::memory_order_relaxed);
         }
     }
     return result;
