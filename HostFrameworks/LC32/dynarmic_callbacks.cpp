@@ -652,6 +652,24 @@ public:
             {0x110113f0, 0xbf004770, 0xaf01b590, 0xf646b086, 0xaf014770,
              "Modern Combat 4 trophy unlocks skip the banner that crashes"},
             /*
+             * Modern Combat 4 1.2.1 (ARM NEON, 0x45c1fc): the 3D binaural
+             * mono resampler holds Q15 linear-interpolation weights in d24
+             * ([1-f0, f0, 1-f1, f1], range 0..0x7fff) and advances them each
+             * 2-sample iteration with "vadd.i16 d24, d24, d25; vand d24, d24,
+             * d26". The caller (0x44fb8a..0x44fbd6) initializes d24/d25 for a
+             * 15-bit 0x7fff mask, but 0x45c21c loads "vmov.i16 d26, #0x7f00"
+             * (0xf2c7aa1f), clearing the low 8 bits of the running accumulator
+             * on every iteration. Whenever the 2-sample fractional step has
+             * non-zero low bits (e.g. Doppler/RPM on the Mission 11 UGV's
+             * sfx_tank_drone_loop), w0 and w1 drift apart and snap across
+             * 0x8000 wraparound, turning engine rumble into a ~1.8 kHz
+             * electrical whine. Load 0x7fff instead ("vmvn.i16 d26, #0x8000"
+             * = 0xf3c0aa30), which keeps d24 bit-exact with the Q14 sample
+             * phase.
+             */
+            {0x1145c21c, 0xf4608a4d, 0xf2c7aa1f, 0xf460b74d, 0xf3c0aa30,
+             "Modern Combat 4 3D binaural resampler uses 0x7fff phase mask"},
+            /*
              * Gangstar Rio 1.4.11: the world streamer (0xee1d4) copies
              * streamed vertex data into one big VBO. In its "mapped" mode
              * (flag at +0x2c4) it maps the VBO with glMapBufferOES, drops
