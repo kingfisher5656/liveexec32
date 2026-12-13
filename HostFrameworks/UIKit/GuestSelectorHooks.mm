@@ -2,6 +2,8 @@
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <atomic>
+#include <mutex>
+#include <mach-o/dyld.h>
 #import "../LC32/bridge.h"
 #import "../LC32/host_selector_hooks.h"
 #import "LegacyNibLoading.h"
@@ -245,51 +247,70 @@ extern "C" void LC32NoteHostTerminating(void);
 }
 @end
 
+static std::atomic<bool> LC32MediaPlayerHookInstalled{false};
+static std::atomic<bool> LC32AVFAudioHookInstalled{false};
+static std::once_flag LC32MediaPlayerHookOnce;
+static std::once_flag LC32AVFAudioHookOnce;
+
+static void LC32InstallGuestMusicPlayerHooks(const struct mach_header *, intptr_t) {
+    if(!LC32MediaPlayerHookInstalled.load(std::memory_order_acquire)) {
+        if(Class cls = objc_getClass("MPMusicPlayerController")) {
+            std::call_once(LC32MediaPlayerHookOnce, [cls] {
+                const SEL replacement = sel_registerName("lc32_guestPlaybackState");
+                class_addMethod(cls, replacement, (IMP)LC32GuestMusicPlaybackState,
+                    "q16@0:8");
+                LC32RegisterHostSelectorHook(cls, @selector(playbackState),
+                    {replacement, nullptr});
+                LC32MediaPlayerHookInstalled.store(true, std::memory_order_release);
+            });
+        }
+    }
+    if(!LC32AVFAudioHookInstalled.load(std::memory_order_acquire)) {
+        Class player = objc_getClass("AVAudioPlayer");
+        Class session = objc_getClass("AVAudioSession");
+        if(player || session) {
+            std::call_once(LC32AVFAudioHookOnce, [] {
+                if(Class p = objc_getClass("AVAudioPlayer")) {
+                    LC32RegisterHostSelectorHook(p, @selector(play), {nullptr,
+                        [](id obj, const uint64_t *) { LC32LogGuestAudio("play", obj); }});
+                    LC32RegisterHostSelectorHook(p, @selector(stop), {nullptr,
+                        [](id obj, const uint64_t *) { LC32LogGuestAudio("stop", obj); }});
+                    LC32RegisterHostSelectorHook(p, @selector(pause), {nullptr,
+                        [](id obj, const uint64_t *) { LC32LogGuestAudio("pause", obj); }});
+                }
+                if(Class s = objc_getClass("AVAudioSession")) {
+                    const struct { SEL original; const char *name; IMP imp; } flags[] = {
+                        {@selector(isOtherAudioPlaying), "lc32_guestIsOtherAudioPlaying",
+                            (IMP)LC32GuestIsOtherAudioPlaying},
+                        {@selector(secondaryAudioShouldBeSilencedHint),
+                            "lc32_guestSecondaryAudioSilenced",
+                            (IMP)LC32GuestSecondaryAudioSilenced},
+                    };
+                    for(const auto &flag : flags) {
+                        const SEL replacement = sel_registerName(flag.name);
+                        class_addMethod(s, replacement, flag.imp, "B16@0:8");
+                        LC32RegisterHostSelectorHook(s, flag.original,
+                            {replacement, nullptr});
+                    }
+                    LC32RegisterHostSelectorHook(s, @selector(setCategory:error:),
+                        {nullptr, [](id obj, const uint64_t *) {
+                            LC32LogGuestAudio("setCategory", obj); }});
+                    LC32RegisterHostSelectorHook(s, @selector(setActive:error:),
+                        {nullptr, [](id obj, const uint64_t *a) {
+                            LC32LogGuestAudio(a[0] ? "setActive YES" : "setActive NO",
+                                obj); }});
+                }
+                LC32AVFAudioHookInstalled.store(true, std::memory_order_release);
+            });
+        }
+    }
+}
+
 @interface LC32GuestMusicPlayerHooks : NSObject
 @end
 @implementation LC32GuestMusicPlayerHooks
 + (void)load {
-    dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer",
-        RTLD_LAZY);
-    Class cls = NSClassFromString(@"MPMusicPlayerController");
-    if(!cls) return;
-    const SEL replacement = sel_registerName("lc32_guestPlaybackState");
-    class_addMethod(cls, replacement, (IMP)LC32GuestMusicPlaybackState,
-        "q16@0:8");
-    LC32RegisterHostSelectorHook(cls, @selector(playbackState),
-        {replacement, nullptr});
-    dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
-        RTLD_LAZY);
-    if(Class player = NSClassFromString(@"AVAudioPlayer")) {
-        LC32RegisterHostSelectorHook(player, @selector(play), {nullptr,
-            [](id p, const uint64_t *) { LC32LogGuestAudio("play", p); }});
-        LC32RegisterHostSelectorHook(player, @selector(stop), {nullptr,
-            [](id p, const uint64_t *) { LC32LogGuestAudio("stop", p); }});
-        LC32RegisterHostSelectorHook(player, @selector(pause), {nullptr,
-            [](id p, const uint64_t *) { LC32LogGuestAudio("pause", p); }});
-    }
-    if(Class session = NSClassFromString(@"AVAudioSession")) {
-        const struct { SEL original; const char *name; IMP imp; } flags[] = {
-            {@selector(isOtherAudioPlaying), "lc32_guestIsOtherAudioPlaying",
-                (IMP)LC32GuestIsOtherAudioPlaying},
-            {@selector(secondaryAudioShouldBeSilencedHint),
-                "lc32_guestSecondaryAudioSilenced",
-                (IMP)LC32GuestSecondaryAudioSilenced},
-        };
-        for(const auto &flag : flags) {
-            const SEL replacement = sel_registerName(flag.name);
-            class_addMethod(session, replacement, flag.imp, "B16@0:8");
-            LC32RegisterHostSelectorHook(session, flag.original,
-                {replacement, nullptr});
-        }
-        LC32RegisterHostSelectorHook(session, @selector(setCategory:error:),
-            {nullptr, [](id s, const uint64_t *) {
-                LC32LogGuestAudio("setCategory", s); }});
-        LC32RegisterHostSelectorHook(session, @selector(setActive:error:),
-            {nullptr, [](id s, const uint64_t *a) {
-                LC32LogGuestAudio(a[0] ? "setActive YES" : "setActive NO",
-                    s); }});
-    }
+    _dyld_register_func_for_add_image(LC32InstallGuestMusicPlayerHooks);
 }
 @end
 

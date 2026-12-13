@@ -334,17 +334,19 @@ extern "C" void LC32UIKitNoteGuestPresent(void);
     // Drain what presenting autoreleases (drawables, command buffers): on a
     // guest pthread the host pool otherwise lives as long as the thread.
     @autoreleasepool {
-    const auto sampleStart = LC32Launch::SampleStart();
-    const uint64_t paceStart = LC32ProfileNow();
-    PaceGuestPresent(self);
-    const uint64_t presentStart = LC32ProfileNow();
-    const SEL original = @selector(presentRenderbuffer:);
-    const BOOL result = ((BOOL (*)(id, SEL, NSUInteger))LC32NativeHostMethod(
-        self, original))(self, original, target);
-    if(LC32ProfileActive)
-        LC32ProfileAddPresent(presentStart - paceStart,
-            mach_absolute_time() - presentStart);
-    if(sampleStart) LC32Launch::Record(LC32Launch::Work::Present, sampleStart);
+    BOOL result = NO;
+    {
+        LC32Launch::Sample launchSample(LC32Launch::Work::Present);
+        const uint64_t paceStart = LC32ProfileNow();
+        PaceGuestPresent(self);
+        const uint64_t presentStart = LC32ProfileNow();
+        const SEL original = @selector(presentRenderbuffer:);
+        result = ((BOOL (*)(id, SEL, NSUInteger))LC32NativeHostMethod(
+            self, original))(self, original, target);
+        if(LC32ProfileActive)
+            LC32ProfileAddPresent(presentStart - paceStart,
+                mach_absolute_time() - presentStart);
+    }
     if(result) {
         LC32Launch::Frame(false);
         LC32UIKitNoteGuestPresent();

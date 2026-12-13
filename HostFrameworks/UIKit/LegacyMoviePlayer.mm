@@ -2305,12 +2305,17 @@ id LC32PlayerItemInitWithAssetKeys(id self, SEL cmd, id asset, id keys) {
 
 void LC32InstallOddSizeMovieHooks() {
     if(LC32OriginalPlayerItemInitWithAssetKeys) return;
-    const char *enabled = getenv("LC32_ODD_MOVIE_RGB");
-    if(enabled && !strcmp(enabled, "0")) return;
-    Method init = class_getInstanceMethod(NSClassFromString(@"AVPlayerItem"),
-        NSSelectorFromString(@"initWithAsset:automaticallyLoadedAssetKeys:"));
-    Method setPlayer = class_getInstanceMethod(
-        NSClassFromString(@"AVPlayerLayer"), @selector(setPlayer:));
+    static const bool disabled = [] {
+        const char *enabled = getenv("LC32_ODD_MOVIE_RGB");
+        return enabled && !strcmp(enabled, "0");
+    }();
+    if(disabled) return;
+    Class itemClass = objc_getClass("AVPlayerItem");
+    Class layerClass = objc_getClass("AVPlayerLayer");
+    if(!itemClass || !layerClass) return;
+    Method init = class_getInstanceMethod(itemClass,
+        sel_registerName("initWithAsset:automaticallyLoadedAssetKeys:"));
+    Method setPlayer = class_getInstanceMethod(layerClass, @selector(setPlayer:));
     if(!init || !setPlayer) return;
     LC32OriginalPlayerLayerSetPlayer = method_setImplementation(
         setPlayer, (IMP)LC32PlayerLayerSetPlayer);
@@ -2322,7 +2327,7 @@ void LC32InstallLegacyMoviePlayerHook(const struct mach_header *, intptr_t) {
     // AVFoundation can arrive without MediaPlayer (guests using AVPlayer).
     LC32InstallOddSizeMovieHooks();
     if(LC32LegacyMoviePlayerHookInstalled) return;
-    Class controllerClass = NSClassFromString(@"MPMoviePlayerViewController");
+    Class controllerClass = objc_getClass("MPMoviePlayerViewController");
     if(!controllerClass) return;
     Method method = class_getInstanceMethod(
         controllerClass, @selector(initWithContentURL:));

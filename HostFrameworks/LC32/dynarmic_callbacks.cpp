@@ -1916,14 +1916,21 @@ public:
 
     void CallSVCProfiled(u32 swi) {
         if (LC32Launch::Measuring()) {
-            const auto work = LaunchWork((int)cpu->Regs()[12], cpu->IsExecuting());
+            const int number = (int)cpu->Regs()[12];
+            const bool inJit = cpu->IsExecuting();
+            const auto work = LaunchWork(number, inJit);
             if (work != LC32Launch::Work::Count) {
-                const auto start = LC32Launch::SampleStart();
+                const char* detail = nullptr;
+                if (!inJit && number == 1006) {
+                    const u64 rawSel = (u64)cpu->Regs()[2] | ((u64)cpu->Regs()[3] << 32);
+                    const SEL sel = (SEL)(rawSel & ~LC32_HOST_SELECTOR_FLAG_MASK);
+                    if (sel) detail = sel_getName(sel);
+                }
+                LC32Launch::Sample sample(work, detail);
                 CallSVCWithThreadProfile(swi);
                 const bool transfer = work == LC32Launch::Work::FileRead ||
                                       work == LC32Launch::Work::FileWrite;
-                const size_t units = transfer ? (cpsr->hasCarry() ? 0 : cpu->Regs()[0]) : 1;
-                LC32Launch::Record(work, start, units);
+                if (transfer) sample.SetUnits(cpsr->hasCarry() ? 0 : cpu->Regs()[0]);
                 return;
             }
         }

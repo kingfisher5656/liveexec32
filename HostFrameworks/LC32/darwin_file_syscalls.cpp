@@ -238,10 +238,27 @@ int LC32CopyGuestCString(u32 guest_string, char output[PATH_MAX]) {
         if (address > UINT32_MAX) {
             return EFAULT;
         }
+        const size_t remaining = static_cast<size_t>(PATH_MAX) - copied;
+        size_t direct_avail = 0;
+        if (const char *direct = Dynarmic_direct_read_page_span(
+                static_cast<u32>(address), &direct_avail);
+                direct != nullptr && direct_avail != 0) {
+            const size_t chunk_length = std::min(remaining, direct_avail);
+            const void *terminator = memchr(direct, '\0', chunk_length);
+            const size_t content_length = terminator != nullptr
+                ? static_cast<const char *>(terminator) - direct
+                : chunk_length;
+            memcpy(output + copied, direct, content_length);
+            copied += content_length;
+            if (terminator != nullptr) {
+                output[copied] = '\0';
+                return 0;
+            }
+            continue;
+        }
         const size_t page_remaining =
             DYN_PAGE_SIZE - (address & DYN_PAGE_MASK);
-        const size_t chunk_length = std::min(
-            static_cast<size_t>(PATH_MAX) - copied, page_remaining);
+        const size_t chunk_length = std::min(remaining, page_remaining);
         std::array<char, DYN_PAGE_SIZE> chunk;
         if (!read_guest_memory_with_permissions(
                 address, chunk.data(), chunk_length, PROT_READ)) {

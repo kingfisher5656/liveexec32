@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <string_view>
 
 extern "C" void ap_getparents(char *name);
 
@@ -10,8 +11,8 @@ using namespace std;
 class LC32Filesystem {
 
 private:
-    bool isSubpath(const string& target, const string& base);
-    bool pathLeftToRight(vector<string> leftVec, vector<string> rightVec, const char *input, char *output);
+    bool isSubpath(string_view target, string_view base);
+    bool pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output);
 
 public:
     void destroy() {

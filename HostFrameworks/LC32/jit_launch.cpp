@@ -8,8 +8,12 @@
 #include <fcntl.h>
 #include <iterator>
 #include <mutex>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace LC32Launch {
 std::atomic<bool> sampling{false};
@@ -22,23 +26,105 @@ static_assert(std::size(names) == static_cast<size_t>(Work::Count));
 struct Counter {
     uint64_t calls = 0, units = 0, elapsed = 0, beforeApp = 0;
 };
+struct MainFrame {
+    Work work = Work::Count;
+    const char* detail = nullptr;
+};
 std::array<Counter, std::size(names)> counters;
+std::array<uint64_t, std::size(names)> mainExclTotal{};
+std::array<uint64_t, std::size(names)> mainExclApp{};
+std::array<MainFrame, 64> mainStack{};
+size_t mainDepth = 0;
+size_t mainOverflow = 0;
+uint64_t mainLastTs = 0;
+uint64_t mainAppStartTs = 0;
+uint64_t mainUnattributedApp = 0;
+bool mainInApp = false;
+std::unordered_map<const char*, std::pair<uint64_t, uint64_t>> mainSelectorsApp;
 std::mutex sampleLock;
 unsigned profileTicks = 0;
+
+uint64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Clock::now().time_since_epoch()).count();
+}
+
+void AdvanceMainLocked(uint64_t now) {
+    if (mainLastTs != 0 && now > mainLastTs) {
+        const uint64_t dt = now - mainLastTs;
+        if (mainDepth > 0) {
+            const auto& top = mainStack[mainDepth - 1];
+            const size_t idx = static_cast<size_t>(top.work);
+            mainExclTotal[idx] += dt;
+            if (mainInApp) {
+                mainExclApp[idx] += dt;
+                if (top.detail) mainSelectorsApp[top.detail].second += dt;
+            }
+        } else if (mainInApp) {
+            mainUnattributedApp += dt;
+        }
+    }
+    if (now > mainLastTs) mainLastTs = now;
+}
 
 void FinishSamples(const char* reason) {
     if (!sampling.exchange(false, std::memory_order_relaxed)) return;
     // Exclude in-flight operations without holding the lock during logging.
-    const auto totals = [] {
+    std::array<Counter, std::size(names)> totals;
+    std::array<uint64_t, std::size(names)> exclApp{};
+    uint64_t unattrApp = 0;
+    uint64_t appSpanNs = 0;
+    bool hadApp = false;
+    std::vector<std::tuple<uint64_t, uint64_t, const char*>> topSelectors;
+    {
         std::lock_guard lock(sampleLock);
-        return counters;
-    }();
+        const uint64_t now = NowNs();
+        if (mainInApp) {
+            AdvanceMainLocked(now);
+            hadApp = true;
+            appSpanNs = now > mainAppStartTs ? now - mainAppStartTs : 0;
+        }
+        totals = counters;
+        exclApp = mainExclApp;
+        unattrApp = mainUnattributedApp;
+        topSelectors.reserve(mainSelectorsApp.size());
+        for (const auto& [name, stats] : mainSelectorsApp) {
+            if (stats.second > 0) topSelectors.emplace_back(stats.second, stats.first, name);
+        }
+    }
     fprintf(stderr, "LC32LAUNCH profile end=%s\n", reason);
     for (size_t i = 0; i < totals.size(); ++i) {
         const auto& total = totals[i];
         fprintf(stderr, "LC32LAUNCH work=%s calls=%llu units=%llu total=%.3f ms beforeApp=%.3f ms\n",
                 names[i], static_cast<unsigned long long>(total.calls),
                 static_cast<unsigned long long>(total.units), total.elapsed / 1e6, total.beforeApp / 1e6);
+    }
+    if (hadApp) {
+        fprintf(stderr,
+                "LC32LAUNCH main-excl app=%.2f ms unattributed=%.2f ms guest=%.2f ms "
+                "compile=%.2f ms replay=%.2f ms bridge=%.2f ms fileMeta=%.2f ms "
+                "fileRead=%.2f ms fileWrite=%.2f ms mmap=%.2f ms gl=%.2f ms metal=%.2f ms present=%.2f ms\n",
+                appSpanNs / 1e6, unattrApp / 1e6,
+                exclApp[static_cast<size_t>(Work::MainRun)] / 1e6,
+                exclApp[static_cast<size_t>(Work::MainCompile)] / 1e6,
+                exclApp[static_cast<size_t>(Work::MainReplay)] / 1e6,
+                exclApp[static_cast<size_t>(Work::Bridge)] / 1e6,
+                exclApp[static_cast<size_t>(Work::FileMetadata)] / 1e6,
+                exclApp[static_cast<size_t>(Work::FileRead)] / 1e6,
+                exclApp[static_cast<size_t>(Work::FileWrite)] / 1e6,
+                exclApp[static_cast<size_t>(Work::FileMap)] / 1e6,
+                exclApp[static_cast<size_t>(Work::GL)] / 1e6,
+                exclApp[static_cast<size_t>(Work::Metal)] / 1e6,
+                exclApp[static_cast<size_t>(Work::Present)] / 1e6);
+        std::sort(topSelectors.begin(), topSelectors.end(),
+                  [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+        const size_t limit = std::min<size_t>(topSelectors.size(), 10);
+        for (size_t i = 0; i < limit; ++i) {
+            fprintf(stderr, "LC32LAUNCH main-sel name=%s calls=%llu excl=%.2f ms\n",
+                    std::get<2>(topSelectors[i]),
+                    static_cast<unsigned long long>(std::get<1>(topSelectors[i])),
+                    std::get<0>(topSelectors[i]) / 1e6);
+        }
     }
 }
 
@@ -66,6 +152,41 @@ bool EligibleGame(const std::string& identifier) {
 }
 }  // namespace
 
+uint64_t EnterScope(Work work, const char* detail) {
+    if (!Measuring()) return 0;
+    const uint64_t now = NowNs();
+    if (pthread_main_np() != 0) {
+        std::lock_guard lock(sampleLock);
+        if (!Measuring()) return 0;
+        AdvanceMainLocked(now);
+        if (mainDepth < mainStack.size()) {
+            mainStack[mainDepth++] = {work, detail};
+        } else {
+            ++mainOverflow;
+        }
+        if (mainInApp && detail) {
+            ++mainSelectorsApp[detail].first;
+        }
+    }
+    return now;
+}
+
+void ExitScope(Work work, uint64_t start, size_t units) {
+    const auto end = SampleStart();
+    if (!start || !end) return;
+    std::lock_guard lock(sampleLock);
+    if (!Measuring()) return;
+    if (pthread_main_np() != 0) {
+        AdvanceMainLocked(end);
+        if (mainOverflow > 0) --mainOverflow;
+        else if (mainDepth > 0) --mainDepth;
+    }
+    auto& total = counters[static_cast<size_t>(work)];
+    ++total.calls;
+    total.units += units;
+    total.elapsed += end - start;
+}
+
 void Record(Work work, uint64_t start, size_t units) {
     const auto end = SampleStart();
     if (!start || !end) return;
@@ -79,10 +200,29 @@ void Record(Work work, uint64_t start, size_t units) {
 }
 
 void RecordTranslation(uint64_t start, size_t processor, size_t replayed) {
-    if (replayed)
-        Record(processor ? Work::WorkerReplay : Work::MainReplay, start, replayed);
-    else
-        Record(processor ? Work::WorkerCompile : Work::MainCompile, start);
+    const auto end = SampleStart();
+    if (!start || !end) return;
+    const Work work = replayed
+        ? (processor ? Work::WorkerReplay : Work::MainReplay)
+        : (processor ? Work::WorkerCompile : Work::MainCompile);
+    const size_t units = replayed ? replayed : 1;
+    std::lock_guard lock(sampleLock);
+    if (!Measuring()) return;
+    if (processor == 0 && pthread_main_np() != 0) {
+        if (start > mainLastTs) AdvanceMainLocked(start);
+        const uint64_t base = std::max(start, mainLastTs);
+        if (end > base) {
+            const uint64_t dt = end - base;
+            const size_t idx = static_cast<size_t>(work);
+            mainExclTotal[idx] += dt;
+            if (mainInApp) mainExclApp[idx] += dt;
+            mainLastTs = end;
+        }
+    }
+    auto& total = counters[static_cast<size_t>(work)];
+    ++total.calls;
+    total.units += units;
+    total.elapsed += end - start;
 }
 
 void Begin(Clock::time_point start, const std::string& home,
@@ -110,6 +250,10 @@ void EnterApplication() {
     std::lock_guard lock(sampleLock);
     if (Measuring()) {
         for (auto& counter : counters) counter.beforeApp = counter.elapsed;
+        const uint64_t now = NowNs();
+        AdvanceMainLocked(now);
+        mainInApp = true;
+        mainAppStartTs = now;
     }
 }
 

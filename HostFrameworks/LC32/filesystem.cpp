@@ -51,7 +51,7 @@ bool NormalizeGuestAbsolutePath(const char *input, char output[PATH_MAX]) {
     /* Store the output length before each retained component. Popping that
      * length for `..` clamps traversal at the guest root without ever
      * constructing a host path outside the selected mount. */
-    std::array<size_t, PATH_MAX / 2 + 1> componentRewind{};
+    size_t componentRewind[PATH_MAX / 2 + 1];
     size_t componentCount = 0;
     size_t outputLength = 1;
     output[0] = '/';
@@ -118,13 +118,13 @@ bool NormalizeGuestAbsolutePath(const char *input, char output[PATH_MAX]) {
 } // anonymous namespace
 
 // Returns true if a target path starts with base
-bool LC32Filesystem::isSubpath(const string& target, const string& base) {
-    size_t baseSize = base.size();
+bool LC32Filesystem::isSubpath(string_view target, string_view base) {
+    const size_t baseSize = base.size();
     if(target.size() < baseSize) {
         return false;
     }
-    const char *lastChar = &target[baseSize];
-    return target.rfind(base, 0) == 0 && (*lastChar == 0 || *lastChar == '/');
+    return target.compare(0, baseSize, base) == 0 &&
+        (target.size() == baseSize || target[baseSize] == '/');
 }
 
 void LC32Filesystem::addMountpoint(string guest, string host) {
@@ -142,7 +142,7 @@ void LC32Filesystem::addGuestPathAlias(string guest, string target) {
 }
 
 // Translate path between emulated mount point paths
-bool LC32Filesystem::pathLeftToRight(vector<string> leftVec, vector<string> rightVec, const char *input, char *output) {
+bool LC32Filesystem::pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output) {
     if(input == nullptr || output == nullptr) {
         errno = EFAULT;
         return false;
@@ -154,20 +154,21 @@ bool LC32Filesystem::pathLeftToRight(vector<string> leftVec, vector<string> righ
         return false;
     }
 
-    string rightRootfsPath;
-    vector<string>::iterator rmp, lmp;
-    for(rmp = rightVec.begin(), lmp = leftVec.begin(); rmp < rightVec.end(); rmp++, lmp++) {
-        if(*lmp == "/") {
-          // make sure we don't append / twice
-          rightRootfsPath = *rmp;
-        } else if(isSubpath(input, *lmp)) {
-            size_t leftmpLen = lmp->size();
-            input += leftmpLen;
+    const string_view inputView(input);
+    const string *rightRootfsPath = nullptr;
+    for(size_t i = 0, count = rightVec.size(); i < count; ++i) {
+        const string &lmp = leftVec[i];
+        const string &rmp = rightVec[i];
+        if(lmp.size() == 1 && lmp[0] == '/') {
+            // make sure we don't append / twice
+            rightRootfsPath = &rmp;
+        } else if(isSubpath(inputView, lmp)) {
+            const char *suffix = input + lmp.size();
             // make sure we don't append / twice
             const int length = snprintf(
                 output, PATH_MAX, "%s%s",
-                (*rmp == "/" && input[0] != 0) ? "" : rmp->c_str(),
-                input);
+                (rmp.size() == 1 && rmp[0] == '/' && suffix[0] != 0) ? "" : rmp.c_str(),
+                suffix);
             if(length < 0 || length >= PATH_MAX) {
                 errno = ENAMETOOLONG;
                 return false;
@@ -177,7 +178,8 @@ bool LC32Filesystem::pathLeftToRight(vector<string> leftVec, vector<string> righ
     }
 
     const int length = snprintf(
-        output, PATH_MAX, "%s%s", rightRootfsPath.c_str(), input);
+        output, PATH_MAX, "%s%s",
+        rightRootfsPath ? rightRootfsPath->c_str() : "", input);
     if(length < 0 || length >= PATH_MAX) {
         errno = ENAMETOOLONG;
         return false;

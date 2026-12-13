@@ -105,6 +105,12 @@ void Restore() noexcept {
     } catch (const std::bad_alloc&) {
         file.reset();
         fprintf(stderr, "LC32: insufficient memory for snapshot, using memory only\n");
+    } catch (const std::exception& err) {
+        file.reset();
+        fprintf(stderr, "LC32: snapshot restore failed (%s), using memory only\n", err.what());
+    } catch (...) {
+        file.reset();
+        fprintf(stderr, "LC32: snapshot restore failed, using memory only\n");
     }
     times.end = Clock::now();
     if (times.opened == Clock::time_point{}) times.opened = times.end;
@@ -186,7 +192,7 @@ void Attach(Dynarmic::A32::UserConfig& worker) {
     worker.translation_cache = bank;
 }
 
-bool Active() { return bank && (trace || file); }
+bool Active() { return bank && ticks < 12 && (file != nullptr || trace); }
 
 void MonitorTick() {
     if (!bank || ticks >= 12) return;

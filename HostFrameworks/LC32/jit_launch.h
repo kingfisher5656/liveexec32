@@ -31,18 +31,23 @@ inline uint64_t SampleStart() {
 }
 void Record(Work work, uint64_t start, size_t units = 1);
 void RecordTranslation(uint64_t start, size_t processor, size_t replayed);
+uint64_t EnterScope(Work work, const char* detail = nullptr);
+void ExitScope(Work work, uint64_t start, size_t units = 1);
 
 class Sample {
 public:
-    explicit Sample(Work work) : work(work), start(SampleStart()) {}
+    explicit Sample(Work work, const char* detail = nullptr)
+        : work(work), start(EnterScope(work, detail)) {}
     Sample(const Sample&) = delete;
     Sample& operator=(const Sample&) = delete;
+    void SetUnits(size_t value) { units = value; }
     ~Sample() {
-        if (start) Record(work, start);
+        if (start) ExitScope(work, start, units);
     }
 private:
     Work work;
     uint64_t start;
+    size_t units = 1;
 };
 
 // The first 12 pthread slots are tracked separately. A single worker

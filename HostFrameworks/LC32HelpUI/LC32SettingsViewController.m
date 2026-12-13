@@ -549,6 +549,15 @@ static NSArray<LC32SettingsSection *> *LC32MainSettingSections(void) {
     return sections;
 }
 
+static LC32Setting *LC32ExactSwitchSetting(NSString *key, NSString *title,
+        NSString *summary, BOOL defaultOn, BOOL onMain, NSString *onValue,
+        NSString *offValue) {
+    LC32Setting *setting = LC32SwitchSetting(key, title, summary, defaultOn,
+        onMain, onValue, offValue);
+    setting.exactOn = YES;
+    return setting;
+}
+
 /* The Advanced page's rows: rarely needed, or only to rule something out. */
 static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
     return @[
@@ -557,15 +566,15 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 @"Starts game threads in the float mode real 32-bit iOS used. "
                 "Much faster and cooler; turn off only if a game misbehaves.",
                 YES, NO, @"1", @"0"),
-            LC32SwitchSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
+            LC32ExactSwitchSetting(@"LC32_JIT_ADAPTIVE", @"Adaptive JIT Launch",
                 @"On supported devices, prepares smaller worker caches and learns "
                 "from play for later launches. Turn off if a game starts stuttering.",
                 YES, NO, @"1", @"0"),
             LC32ChoiceSetting(@"LC32_JIT_TRANSLATIONS", @"Reuse JIT Translations",
                 @"Share compiled blocks between game threads. Disk mode also "
-                "keeps up to 32 MB per game for later launches. Use only with trusted games.",
+                "keeps compiled blocks per game for later launches. Use only with trusted games.",
                 @[@[@"Shared memory", NSNull.null], @[@"Memory and disk", @"disk"], @[@"Off", @"0"]]),
-            LC32SwitchSetting(@"LC32_LAUNCH_PARALLEL", @"Parallel Cache Loading",
+            LC32ExactSwitchSetting(@"LC32_LAUNCH_PARALLEL", @"Parallel Cache Loading",
                 @"In Memory and disk mode, load saved translations while preparing the JIT. "
                 "Turn off to compare startup times.", YES, NO, @"1", @"0"),
             LC32SwitchSetting(@"LC32_JIT_OPT", @"JIT Fast Paths",
@@ -588,7 +597,7 @@ static NSArray<LC32SettingsSection *> *LC32AdvancedSettingSections(void) {
                 YES, NO, @"1", @"0"),
         ]),
         LC32Section(LC32SectionKindSettings, @"Diagnostics", nil, @[
-            LC32SwitchSetting(@"LC32_LAUNCH_PROFILE", @"Launch Profiler",
+            LC32ExactSwitchSetting(@"LC32_LAUNCH_PROFILE", @"Launch Profiler",
                 @"Log translation, file and rendering times until the first frame or Metal drawable request. "
                 "Turn off for timing comparisons.", NO, NO, @"1", nil),
             LC32SwitchSetting(@"LC32_PROFILE", @"Performance Profiler",
@@ -666,6 +675,10 @@ static NSString *LC32OptionTitle(LC32Setting *setting, NSString *value) {
         if(optionValue != NSNull.null && [optionValue isEqualToString:value]) {
             return option[0];
         }
+    }
+    if([setting.key isEqualToString:@"LC32_JIT_TRANSLATIONS"] &&
+            [value isEqualToString:@"shared"]) {
+        return @"Shared memory";
     }
     return value.length ? value : @"(empty)";
 }
@@ -968,6 +981,7 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
             return option[0];
         }
     }
+    if(!_game && value != nil) return LC32OptionTitle(setting, value);
     return value.length ? value : @"(empty)";
 }
 

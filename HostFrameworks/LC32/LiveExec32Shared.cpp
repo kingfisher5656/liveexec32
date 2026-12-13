@@ -1035,7 +1035,8 @@ static void AddLegacyBundleNameCandidate(std::vector<std::string> &names,
 static void ExposeLegacyBundleInHome(const std::string &backingGuestHome,
                                      const std::string &presentedGuestHome,
                                      const char *executablePath,
-                                     uint32_t sdkVersion) {
+                                     uint32_t sdkVersion,
+                                     const std::vector<std::string> &bundleNames) {
     if(backingGuestHome.empty() || backingGuestHome == "/" ||
             executablePath == nullptr || executablePath[0] != '/') {
         return;
@@ -1053,27 +1054,7 @@ static void ExposeLegacyBundleInHome(const std::string &backingGuestHome,
 
     std::vector<std::string> names;
     names.push_back(executable.substr(executableSlash + 1));
-    const std::string infoPath = bundle + "/Info.plist";
-    CFURLRef infoURL = CFURLCreateFromFileSystemRepresentation(
-        kCFAllocatorDefault, (const UInt8 *)infoPath.c_str(),
-        (CFIndex)infoPath.size(), false);
-    CFReadStreamRef stream = infoURL ?
-        CFReadStreamCreateWithFile(kCFAllocatorDefault, infoURL) : nullptr;
-    if(stream && CFReadStreamOpen(stream)) {
-        CFPropertyListRef plist = CFPropertyListCreateWithStream(
-            kCFAllocatorDefault, stream, 0, kCFPropertyListImmutable,
-            nullptr, nullptr);
-        if(plist && CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
-            CFDictionaryRef info = (CFDictionaryRef)plist;
-            AddLegacyBundleNameCandidate(names, info, CFSTR("CFBundleExecutable"));
-            AddLegacyBundleNameCandidate(names, info, CFSTR("CFBundleName"));
-            AddLegacyBundleNameCandidate(names, info, CFSTR("CFBundleDisplayName"));
-        }
-        if(plist) CFRelease(plist);
-        CFReadStreamClose(stream);
-    }
-    if(stream) CFRelease(stream);
-    if(infoURL) CFRelease(infoURL);
+    names.insert(names.end(), bundleNames.begin(), bundleNames.end());
 
     // Before iOS 8 the bundle's folder was also HOME, so games reach their
     // data through it as well: Assassin's Creed chdir()s to the bundle URL
@@ -1269,7 +1250,8 @@ std::string StringFromCFString(CFStringRef string) {
 /* Info.plist LC32Environment = {LC32_NAME = value; ...}: defaults shipped
  * inside the IPA itself (string, number or boolean values), then
  * LiveExec32's own defaults for the bundle (LC32BuiltinGameSettings.h). */
-void LoadBundleEnvironment(const char *guestExecutable, std::string &identifier) {
+void LoadBundleEnvironment(const char *guestExecutable, std::string &identifier,
+                           std::vector<std::string> &bundleNames) {
     if(guestExecutable == nullptr) return;
     std::string plistPath(guestExecutable);
     const size_t slash = plistPath.rfind('/');
@@ -1328,10 +1310,13 @@ void LoadBundleEnvironment(const char *guestExecutable, std::string &identifier)
                         SetEnvironmentDefault(name, text, "Info.plist");
                 }, nullptr);
         }
+        CFDictionaryRef info = static_cast<CFDictionaryRef>(plist);
+        AddLegacyBundleNameCandidate(bundleNames, info, CFSTR("CFBundleExecutable"));
+        AddLegacyBundleNameCandidate(bundleNames, info, CFSTR("CFBundleName"));
+        AddLegacyBundleNameCandidate(bundleNames, info, CFSTR("CFBundleDisplayName"));
         identifier = StringFromCFString(
             static_cast<CFStringRef>(CFDictionaryGetValue(
-                static_cast<CFDictionaryRef>(plist),
-                CFSTR("CFBundleIdentifier"))));
+                info, CFSTR("CFBundleIdentifier"))));
         for(const auto &setting : LC32BuiltinGameSettings) {
             if(identifier == setting.bundleIdentifier) {
                 SetEnvironmentDefault(setting.key, setting.value,
@@ -1394,7 +1379,8 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     LoadGameEnvironmentFile(argv[1], appFolder);
     LoadGameEnvironmentFile(argv[0], appFolder);
     std::string identifier;
-    LoadBundleEnvironment(argv[1], identifier);
+    std::vector<std::string> bundleNames;
+    LoadBundleEnvironment(argv[1], identifier, bundleNames);
     LoadUserEnvironmentFile(argv[1]);
     LoadUserEnvironmentFile(argv[0]);
     LC32Launch::Begin(launchStart, configuredGuestHome, identifier, argv[1]);
@@ -1503,7 +1489,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     ExposeLegacyHomeBesideBundle(backingGuestHome, execPath,
         guestExecutableSDKVersion);
     ExposeLegacyBundleInHome(backingGuestHome, guestHome, execPath,
-        guestExecutableSDKVersion);
+        guestExecutableSDKVersion, bundleNames);
     setenv("LC32_GUEST_EXECUTABLE", execPath, 1);
     LC32ConfigureLegacyAppTransportSecurity(
         guestExecutableSDKVersion);

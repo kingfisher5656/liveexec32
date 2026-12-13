@@ -29,11 +29,12 @@ static Dynarmic::HaltReason RunGuestJit(
             GuestVmEpochGuard guard(
                 CurrentGuestVmEpochParticipant());
             const uint64_t profileStart = LC32ProfileNow();
-            const auto sample = LC32Launch::SampleStart();
-            reason = jit->Run();
-            if (sample)
-                LC32Launch::Record(nativeGuestRuntime ? LC32Launch::Work::WorkerRun
-                                                      : LC32Launch::Work::MainRun, sample);
+            {
+                LC32Launch::Sample launchSample(
+                    nativeGuestRuntime ? LC32Launch::Work::WorkerRun
+                                       : LC32Launch::Work::MainRun);
+                reason = jit->Run();
+            }
             if (LC32ProfileActive)
                 LC32ProfileAddRun(mach_absolute_time() - profileStart);
         }

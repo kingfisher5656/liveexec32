@@ -456,6 +456,10 @@ static void *RunJit26TracedMonitor(void *) {
         }
         LC32Launch::MonitorTick();
         LC32Translations::MonitorTick();
+        if (!NativeGuestJitsNeedDebuggerPrepare() && !LC32Launch::Active() &&
+                !LC32Launch::Measuring() && !LC32Translations::Active()) {
+            break;
+        }
         const int traced = HostProcessTraced();
         if (traced != lastTraced) {
             fprintf(stderr,
