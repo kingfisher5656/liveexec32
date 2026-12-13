@@ -14,6 +14,7 @@ struct LC32HostSelectorHook {
 void LC32RegisterHostSelectorHook(Class cls, SEL selector,
     LC32HostSelectorHook hook);
 LC32HostSelectorHook LC32FindHostSelectorHook(Class cls, SEL selector);
+uint64_t LC32HostSelectorHookGeneration(void);
 
 // Adapters must bypass mirrored guest overrides just as the ordinary bridge
 // does. The original selector is passed to this IMP, preserving native _cmd.
