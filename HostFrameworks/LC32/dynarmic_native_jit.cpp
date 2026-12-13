@@ -4,7 +4,7 @@
 
 #include <cassert>
 #include <utility>
-#include <oaknut/dual_code_block.hpp>
+#include <oaknut/configurable_code_block.hpp>
 
 void InvalidateAllGuestJits(
         u32 address, size_t size) {
@@ -563,6 +563,31 @@ static constexpr size_t SecondaryWorkerJitCacheSize = size_t{6} << 20;
 static constexpr long DefaultSpareJitCaches = 2;
 static void *mainJitGrowthReservation = nullptr;
 static size_t mainJitGrowthSize = 0;
+static std::shared_ptr<oaknut::CodeSlab> sharedMainJitSlab;
+static std::shared_ptr<oaknut::CodeSlab> sharedWorkerJitSlab;
+
+static bool NativeGuestJitSlabEnabled() {
+    static const bool enabled = [] {
+        if (!NativeGuestThreadsEnabled() || !NativeGuestJitUsesDualMapping()) {
+            return false;
+        }
+        const char *flag = getenv("LC32_JIT_SLAB");
+        if (flag != nullptr && flag[0] != '\0') {
+            return strcmp(flag, "0") != 0;
+        }
+        // Respect explicit legacy pool/prewarm overrides for A/B diagnostics.
+        if (getenv("LC32_JIT_PTHREAD_PREWARM") || getenv("LC32_JIT_WQ_PREWARM") ||
+                getenv("LC32_JIT_SPARE_CACHES") || getenv("LC32_JIT_LOW_SLOTS")) {
+            return false;
+        }
+        const char *grow = getenv("LC32_JIT_CACHE_GROW");
+        if (grow != nullptr && (grow[0] == '0' || grow[0] == '2')) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
 
 static size_t ParseClampedSizeEnv(
         const char *name, size_t fallback, size_t minValue, size_t maxValue,
@@ -670,6 +695,50 @@ static size_t InitialWorkerCacheSizeForId(
 }
 
 void ApplyMainGuestJitCacheSize(Dynarmic::A32::UserConfig &config) {
+    if (NativeGuestJitSlabEnabled()) {
+        if (LC32Launch::Configure(NativeGuestJitsNeedDebuggerPrepare(), true, /*allowAllGames=*/true)) {
+            config.report_code_cache_usage = LC32Launch::Observe;
+        }
+        size_t mainSlabMiB = LC32Launch::SlabMainMiB();
+        size_t workerSlabMiB = LC32Launch::SlabWorkerMiB();
+        bool overrideSet = false;
+        const size_t slabOverride = ParseClampedSizeEnv("LC32_JIT_SLAB_MB", 0, 1, 128, &overrideSet);
+        if (overrideSet) {
+            mainSlabMiB = slabOverride;
+            workerSlabMiB = 0;
+        } else if (NativeGuestJitCacheSize() >= (size_t{64} << 20)) {
+            // Large-cache titles (e.g. Zen Garden) share one 128 MiB slab (1 TXM trap).
+            if (mainSlabMiB < 128) mainSlabMiB = 128;
+        }
+        try {
+            const size_t mainReserve = workerSlabMiB ? 4 : 32;
+            sharedMainJitSlab = std::make_shared<oaknut::CodeSlab>(
+                mainSlabMiB << 20, mainReserve);
+            if (workerSlabMiB > 0) {
+                sharedWorkerJitSlab = std::make_shared<oaknut::CodeSlab>(
+                    workerSlabMiB << 20, 32);
+            } else {
+                sharedWorkerJitSlab = sharedMainJitSlab;
+            }
+            config.code_slab = sharedMainJitSlab;
+            config.code_slab_max_bytes = mainSlabMiB << 20;
+            config.code_cache_size = mainSlabMiB << 20;
+            mainJitGrowthSize = 0;
+            fprintf(stderr,
+                "LC32LAUNCH slab main=%zu MiB worker=%zu MiB chunks=%zu dual=%d\n",
+                mainSlabMiB, workerSlabMiB,
+                sharedMainJitSlab->GetStats().total_chunks +
+                    (workerSlabMiB ? sharedWorkerJitSlab->GetStats().total_chunks : 0),
+                sharedMainJitSlab->is_dual_mapped() ? 1 : 0);
+            return;
+        } catch (const std::bad_alloc &) {
+            fprintf(stderr,
+                "LC32: shared code slab (%zu MiB) allocation failed, falling back to per-JIT caches\n",
+                mainSlabMiB);
+            sharedMainJitSlab.reset();
+            sharedWorkerJitSlab.reset();
+        }
+    }
     // A manual pool configuration always wins. Test hosts can exercise
     // this path by explicitly enabling dual mapping, growth and partitioning.
     const bool eligible = NativeGuestThreadsEnabled() && NativeGuestJitCachesGrow() &&
@@ -975,6 +1044,16 @@ void PrewarmNativeGuestJitsIfNeeded() {
 }
 
 void InitializeNativeGuestJitPools() {
+    if (sharedWorkerJitSlab != nullptr) {
+        // The shared chunked slab is already prepared (1-2 TXM traps total).
+        // Worker and workqueue JITs claim 256 KiB chunks on demand with zero
+        // mmap/vm_remap/brk traps, even after StikDebug detaches.
+        if (NativeGuestWorkqueuePartitionEnabled()) {
+            dedicatedWorkqueueJitsReady.store(
+                DedicatedWorkqueueJits, std::memory_order_release);
+        }
+        return;
+    }
     ReserveMainGuestJitGrowthAddressSpace();
     if (NativeGuestJitCachesGrow()) {
         // Prewarm before reserving full-size low slots: each small prewarmed
@@ -991,6 +1070,68 @@ void InitializeNativeGuestJitPools() {
 static bool BuildNativeGuestJitParts(
         size_t processorId, size_t codeCacheSize,
         PooledNativeGuestJit &parts, bool isPrewarm) {
+    if (sharedWorkerJitSlab != nullptr) {
+        parts.callbacks =
+            CreateDynarmicCallbacks32(sharedHandle.memory);
+
+        Dynarmic::A32::UserConfig config;
+        config.callbacks =
+            DynarmicCallbacks32UserCallbacks(parts.callbacks);
+        config.coprocessors[15] = DynarmicCallbacks32CP15(parts.callbacks);
+        config.processor_id = processorId;
+        LC32Translations::Attach(config);
+        if (LC32Launch::Active() && processorId < FirstDedicatedWorkqueueId)
+            config.report_code_cache_usage = LC32Launch::Observe;
+        config.global_monitor = sharedHandle.monitor;
+        config.always_little_endian = false;
+        config.wall_clock_cntpct = true;
+        config.check_halt_on_memory_access = false;
+        config.define_unpredictable_behaviour = true;
+        LC32ApplyFastFP(config);
+        LC32ApplyJitOptimizations(config);
+        config.code_slab = sharedWorkerJitSlab;
+        config.code_slab_max_bytes = codeCacheSize;
+        config.code_cache_size = codeCacheSize;
+
+        DynarmicCallbacks32SetPageTable(
+            parts.callbacks,
+            sharedHandle.num_page_table_entries,
+            sharedHandle.page_table,
+            sharedHandle.write_page_table);
+        if (sharedHandle.page_table != nullptr) {
+            config.page_table = reinterpret_cast<
+                std::array<std::uint8_t *,
+                    Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(
+                        sharedHandle.page_table);
+            if (sharedHandle.write_page_table != nullptr) {
+                config.write_page_table = reinterpret_cast<
+                    std::array<std::uint8_t *,
+                        Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES> *>(
+                            sharedHandle.write_page_table);
+            }
+            config.absolute_offset_page_table = true;
+            config.detect_misaligned_access_via_page_table =
+                16 | 32 | 64 | 128;
+            config.only_detect_misalignment_via_page_table_on_page_boundary =
+                true;
+        }
+
+        try {
+            parts.jit = new Dynarmic::A32::Jit(config);
+            parts.cpsr = new DynarmicCpsr(parts.jit);
+        } catch (const std::exception &exception) {
+            fprintf(stderr,
+                "LC32: slab worker JIT id=%zu creation failed: %s\n",
+                processorId, exception.what());
+            if (parts.jit != nullptr) {
+                delete parts.jit;
+            }
+            DestroyDynarmicCallbacks32(parts.callbacks);
+            parts = PooledNativeGuestJit{};
+            return false;
+        }
+        return true;
+    }
     const size_t initialSize =
         InitialWorkerCacheSizeForId(processorId, codeCacheSize, isPrewarm);
     const bool dualMapped = NativeGuestJitUsesDualMapping();

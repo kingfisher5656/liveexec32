@@ -56,11 +56,14 @@ class History {
 public:
     static constexpr size_t primary = 12;
     static constexpr unsigned trainingWindows = 12;
-    bool Open(const std::string& home, const std::string& identifier, const char* executable);
+    bool Open(const std::string& home, const std::string& identifier, const char* executable,
+              bool allowAllGames = false);
     void Observe(size_t id, size_t bytes);
     void Sample(bool rendered);  // single writer, once per five-second monitor tick
     size_t PthreadMiB(size_t id, size_t normal) const;
     size_t MainMiB() const;
+    size_t SlabMainMiB() const;
+    size_t SlabWorkerMiB() const;
     bool Trained() const { return trained; }
 
 private:
@@ -73,11 +76,13 @@ private:
     unsigned windows = 0;
 };
 
-bool Configure(bool debugger, bool eligible);
+bool Configure(bool debugger, bool eligible, bool allowAllGames = false);
 bool Active();
 bool CompactWorkers();
 size_t PthreadMiB(size_t id, size_t normal);
 size_t MainMiB();
+size_t SlabMainMiB();
+size_t SlabWorkerMiB();
 void Observe(size_t id, size_t bytes);
 void MonitorTick();
 

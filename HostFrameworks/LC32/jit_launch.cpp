@@ -268,8 +268,9 @@ void Frame(bool metal) {
 }
 
 bool History::Open(const std::string& home, const std::string& identifier,
-                   const char* executable) {
-    if (home.size() < 2 || home.front() != '/' || !EligibleGame(identifier)) return false;
+                   const char* executable, bool allowAllGames) {
+    if (home.size() < 2 || home.front() != '/' || identifier.empty() ||
+        (!allowAllGames && !EligibleGame(identifier))) return false;
     struct stat st{};
     if (stat(executable, &st) != 0 || !S_ISREG(st.st_mode)) return false;
     const uint64_t stamp[] = {static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
@@ -367,12 +368,31 @@ size_t History::MainMiB() const {
     return launch[0] > 62 ? 128 : 64;
 }
 
-bool Configure(bool debugger, bool eligible) {
+size_t History::SlabMainMiB() const {
+    if (!trained) return 96;
+    if (launch[0] > 64) return 128;
+    size_t total = 0;
+    for (size_t i = 0; i <= primary; ++i) total += launch[i];
+    if (launch.back()) total += size_t(launch.back()) * 2;
+    if (total > 80) return 128;
+    if (total <= 20 && !launch.back()) return 48;
+    if (total <= 36 && !launch.back()) return 64;
+    return 96;
+}
+
+size_t History::SlabWorkerMiB() const {
+    if (!trained) return 0;
+    // BioShock-class titles with >64 MiB main code get a dedicated 64 MiB
+    // worker slab alongside a 128 MiB main slab (2 TXM traps total).
+    return launch[0] > 64 ? 64 : 0;
+}
+
+bool Configure(bool debugger, bool eligible, bool allowAllGames) {
     const char* flag = getenv("LC32_JIT_ADAPTIVE");
     // Explicit opt-in on non-device test hosts also requires forced growing
     // caches, dual mapping and workqueue partitioning at the call site.
     active = eligible && (flag ? strcmp(flag, "1") == 0 : debugger) &&
-        history.Open(guestHome, bundle, binary.c_str());
+        history.Open(guestHome, bundle, binary.c_str(), allowAllGames);
     const char* workers = getenv("LC32_JIT_COMPACT");
     compact = active && (!workers || strcmp(workers, "1") == 0);
     if (active && timing)
@@ -385,6 +405,8 @@ bool Active() { return active; }
 bool CompactWorkers() { return compact; }
 size_t PthreadMiB(size_t id, size_t normal) { return history.PthreadMiB(id, normal); }
 size_t MainMiB() { return history.MainMiB(); }
+size_t SlabMainMiB() { return history.SlabMainMiB(); }
+size_t SlabWorkerMiB() { return history.SlabWorkerMiB(); }
 void Observe(size_t id, size_t bytes) { history.Observe(id, bytes); }
 void MonitorTick() {
     if (Measuring() && ++profileTicks >= 3) FinishSamples("timeout");
