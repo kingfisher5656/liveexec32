@@ -259,6 +259,7 @@ bool Dynarmic_nativeInitialize() {
         config.always_little_endian = false;
         config.wall_clock_cntpct = true;
         config.check_halt_on_memory_access = false;
+        config.skip_constant_memory_reads = true;
         //    config.page_table_pointer_mask_bits = DYN_PAGE_BITS;
 
         LC32ApplyFastFP(config);

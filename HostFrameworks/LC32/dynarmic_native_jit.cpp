@@ -1089,6 +1089,7 @@ static bool BuildNativeGuestJitParts(
         config.always_little_endian = false;
         config.wall_clock_cntpct = true;
         config.check_halt_on_memory_access = false;
+        config.skip_constant_memory_reads = true;
         config.define_unpredictable_behaviour = true;
         LC32ApplyFastFP(config);
         LC32ApplyJitOptimizations(config);
@@ -1213,6 +1214,7 @@ static bool BuildNativeGuestJitParts(
     config.always_little_endian = false;
     config.wall_clock_cntpct = true;
     config.check_halt_on_memory_access = false;
+    config.skip_constant_memory_reads = true;
     config.define_unpredictable_behaviour = true;
     LC32ApplyFastFP(config);
     LC32ApplyJitOptimizations(config);
