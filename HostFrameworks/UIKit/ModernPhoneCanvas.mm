@@ -30,6 +30,7 @@ extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
 extern "C" bool LC32UIKitGuestStatusBarHiddenByDefault(void);
 extern "C" void LC32UIKitScheduleLegacyOverlayLayout(
     id object, id addedSubview);
+extern "C" CGRect LC32UIKitNativeRectForLandscapeLaunchWindow(CGRect rect);
 
 namespace {
 /* Set once a window is known to be the game's (see IsCanvasWindow). */
@@ -375,11 +376,50 @@ extern "C" void LC32UIKitFitModernCanvasWindow(UIWindow *window) {
     }
 }
 
+static void LC32SyncModernCanvasRootView(UIWindow *window) {
+    if(!IsCanvasWindow(window) || !NSThread.isMainThread) return;
+    using RootGetter = UIViewController *(*)(id, SEL);
+    UIViewController *root = ((RootGetter)LC32NativeHostMethod(window,
+        @selector(rootViewController)))(window, @selector(rootViewController));
+    if(!root) return;
+    using BoolGetter = BOOL (*)(id, SEL);
+    if(!((BoolGetter)LC32NativeHostMethod(root,
+            @selector(isViewLoaded)))(root, @selector(isViewLoaded))) {
+        return;
+    }
+    using ViewGetter = UIView *(*)(id, SEL);
+    UIView *rootView = ((ViewGetter)LC32NativeHostMethod(root,
+        @selector(view)))(root, @selector(view));
+    if(!rootView) return;
+    const CGRect windowBounds = LC32NativeViewBounds(window);
+    const CGRect viewBounds = LC32NativeViewBounds(rootView);
+    if(NearlyEqual(viewBounds.size.width, windowBounds.size.width) &&
+            NearlyEqual(viewBounds.size.height, windowBounds.size.height)) {
+        return;
+    }
+    if(!SizeMatches(viewBounds.size, windowBounds.size)) return;
+    using FrameSetter = void (*)(id, SEL, CGRect);
+    ((FrameSetter)LC32NativeHostMethod(rootView, @selector(setFrame:)))(
+        rootView, @selector(setFrame:), windowBounds);
+}
+
+/* The game installed a root view controller (via
+ * LC32_UIKit_SetWindowRootViewController): refit the canvas window and sync
+ * an already-loaded root view whose dimensions were transposed from the
+ * landscape canvas before UIKit's deferred layout pass. */
+extern "C" void LC32UIKitModernCanvasWindowSetRootViewController(
+        UIWindow *window) {
+    if(!IsCandidateWindow(window)) return;
+    LC32UIKitFitModernCanvasWindow(window);
+    LC32SyncModernCanvasRootView(window);
+}
+
 /* The game made a window key: it is the game's. */
 extern "C" void LC32UIKitModernCanvasGuestMadeKey(UIWindow *window) {
     if(!IsCandidateWindow(window)) return;
     MarkGuestWindow(window);
     LC32UIKitFitModernCanvasWindow(window);
+    LC32SyncModernCanvasRootView(window);
 }
 
 extern "C" void LC32UIKitModernCanvasNoteStatusBarHidden(bool hidden) {
@@ -516,7 +556,8 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
     } else {
         using Setter = void (*)(id, SEL, CGRect);
         ((Setter)LC32NativeHostMethod(self, @selector(setFrame:)))(
-            self, @selector(setFrame:), frame);
+            self, @selector(setFrame:),
+            LC32UIKitNativeRectForLandscapeLaunchWindow(frame));
     }
     LC32UIKitScheduleLegacyOverlayLayout(self, nil);
 }
@@ -535,7 +576,8 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
     } else {
         using Setter = void (*)(id, SEL, CGRect);
         ((Setter)LC32NativeHostMethod(self, @selector(setBounds:)))(
-            self, @selector(setBounds:), bounds);
+            self, @selector(setBounds:),
+            LC32UIKitNativeRectForLandscapeLaunchWindow(bounds));
     }
     LC32UIKitScheduleLegacyOverlayLayout(self, nil);
 }
@@ -609,6 +651,7 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
 @end
 #else
 extern "C" void LC32UIKitFitModernCanvasWindow(UIWindow *) {}
+extern "C" void LC32UIKitModernCanvasWindowSetRootViewController(UIWindow *) {}
 extern "C" void LC32UIKitModernCanvasGuestMadeKey(UIWindow *) {}
 extern "C" void LC32UIKitModernCanvasNoteStatusBarHidden(bool) {}
 extern "C" bool LC32UIKitModernPhoneScreen(CGRect *, CGRect *) {

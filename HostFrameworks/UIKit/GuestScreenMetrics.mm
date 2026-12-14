@@ -412,6 +412,45 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
     return true;
 }
 
+static CGRect LC32LandscapeLaunchWindowRect(CGRect rect) {
+    if(rect.size.width >= rect.size.height ||
+            !LC32UIKitGuestScreenIsLandscapeOnly()) {
+        return rect;
+    }
+    UIScreen *screen = UIScreen.mainScreen;
+    using RectGetter = CGRect (*)(id, SEL);
+    const CGRect screenBounds = ((RectGetter)LC32NativeHostMethod(screen,
+        @selector(bounds)))(screen, @selector(bounds));
+    if(screenBounds.size.width >= screenBounds.size.height ||
+            fabs(rect.size.width - screenBounds.size.width) >= 0.5 ||
+            fabs(rect.size.height - screenBounds.size.height) >= 0.5) {
+        return rect;
+    }
+    return CGRectMake(rect.origin.x, rect.origin.y,
+        screenBounds.size.height, screenBounds.size.width);
+}
+
+/* Inverse of LC32LandscapeLaunchWindowRect for non-canvas window setters so
+ * writing window.frame = window.frame / UIScreen.mainScreen.bounds during
+ * portrait launch does not undo LC32FitLandscapeLaunchWindow. */
+extern "C" CGRect LC32UIKitNativeRectForLandscapeLaunchWindow(CGRect rect) {
+    if(rect.size.width <= rect.size.height ||
+            !LC32UIKitGuestScreenIsLandscapeOnly()) {
+        return rect;
+    }
+    UIScreen *screen = UIScreen.mainScreen;
+    using RectGetter = CGRect (*)(id, SEL);
+    const CGRect screenBounds = ((RectGetter)LC32NativeHostMethod(screen,
+        @selector(bounds)))(screen, @selector(bounds));
+    if(screenBounds.size.width >= screenBounds.size.height ||
+            fabs(rect.size.width - screenBounds.size.height) >= 0.5 ||
+            fabs(rect.size.height - screenBounds.size.width) >= 0.5) {
+        return rect;
+    }
+    return CGRectMake(rect.origin.x, rect.origin.y,
+        screenBounds.size.width, screenBounds.size.height);
+}
+
 @implementation UIWindow (LC32GuestScreenMetrics)
 - (CGRect)lc32_guestWindowFrame {
     CGRect modern;
@@ -420,7 +459,8 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
     const CGRect frame = ((RectGetter)LC32NativeHostMethod(self,
         @selector(frame)))(self, @selector(frame));
     CGRect guest;
-    return LC32GuestFullScreenWindowRect(self, frame, &guest) ? guest : frame;
+    if(LC32GuestFullScreenWindowRect(self, frame, &guest)) return guest;
+    return LC32LandscapeLaunchWindowRect(frame);
 }
 
 - (CGRect)lc32_guestWindowBounds {
@@ -428,7 +468,8 @@ static bool LC32GuestFullScreenWindowRect(UIWindow *window, CGRect native,
     const CGRect bounds = ((RectGetter)LC32NativeHostMethod(self,
         @selector(bounds)))(self, @selector(bounds));
     CGRect guest;
-    return LC32GuestFullScreenWindowRect(self, bounds, &guest) ? guest : bounds;
+    if(LC32GuestFullScreenWindowRect(self, bounds, &guest)) return guest;
+    return LC32LandscapeLaunchWindowRect(bounds);
 }
 
 /* On the classic iPad screen a full-screen window's content is the 768x1024

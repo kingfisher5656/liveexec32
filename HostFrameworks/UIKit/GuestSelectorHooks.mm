@@ -834,7 +834,70 @@ extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void);
 @end
 
 #if LC32_UIKIT_COMPATIBILITY
+#include <cmath>
 #import "LC32LegacyRotation.h"
+
+extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void);
+
+@interface UIView (LC32LandscapeLaunchBounds)
+- (CGRect)lc32_guestViewBounds;
+@end
+
+@implementation UIView (LC32LandscapeLaunchBounds)
+/* On full-screen SDK 8+ landscape-only launch (LC32FitLandscapeLaunchWindow),
+ * the window starts at the temporary portrait scene size until UIKit turns
+ * the scene, while UIScreen.bounds already reports landscape. Keep a root
+ * controller's view bounds consistent with UIScreen.bounds during that
+ * pre-turn launch window so full-screen views sized from rootView.bounds in
+ * didFinishLaunching (e.g. UE3 FMoviePlayerView) get landscape geometry. */
+- (CGRect)lc32_guestViewBounds {
+    using RectGetter = CGRect (*)(id, SEL);
+    const CGRect bounds = ((RectGetter)LC32NativeHostMethod(self,
+        @selector(bounds)))(self, @selector(bounds));
+    static std::atomic<bool> sceneEnteredLandscape{false};
+    if(sceneEnteredLandscape.load(std::memory_order_relaxed) ||
+            bounds.size.width >= bounds.size.height ||
+            !LC32UIKitGuestScreenIsLandscapeOnly()) {
+        return bounds;
+    }
+    UIScreen *screen = UIScreen.mainScreen;
+    const CGRect screenBounds = ((RectGetter)LC32NativeHostMethod(screen,
+        @selector(bounds)))(screen, @selector(bounds));
+    if(screenBounds.size.width >= screenBounds.size.height) {
+        sceneEnteredLandscape.store(true, std::memory_order_relaxed);
+        return bounds;
+    }
+    if(fabs(bounds.size.width - screenBounds.size.width) >= 0.5 ||
+            fabs(bounds.size.height - screenBounds.size.height) >= 0.5) {
+        return bounds;
+    }
+    using WindowGetter = UIWindow *(*)(id, SEL);
+    UIWindow *window = ((WindowGetter)LC32NativeHostMethod(self,
+        @selector(window)))(self, @selector(window));
+    if(!window) {
+        id keyWindow = LC32LoadGuestKeyWindow();
+        if([keyWindow isKindOfClass:UIWindow.class]) {
+            window = (UIWindow *)keyWindow;
+        }
+    }
+    if(!window) return bounds;
+    using RootGetter = UIViewController *(*)(id, SEL);
+    UIViewController *root = ((RootGetter)LC32NativeHostMethod(window,
+        @selector(rootViewController)))(window, @selector(rootViewController));
+    if(!root) return bounds;
+    using BoolGetter = BOOL (*)(id, SEL);
+    if(!((BoolGetter)LC32NativeHostMethod(root,
+            @selector(isViewLoaded)))(root, @selector(isViewLoaded))) {
+        return bounds;
+    }
+    using ViewGetter = UIView *(*)(id, SEL);
+    UIView *rootView = ((ViewGetter)LC32NativeHostMethod(root,
+        @selector(view)))(root, @selector(view));
+    if(self != rootView) return bounds;
+    return CGRectMake(bounds.origin.x, bounds.origin.y,
+        screenBounds.size.height, screenBounds.size.width);
+}
+@end
 
 @implementation CADisplayLink (LC32GuestInitialPresentation)
 + (void)load {
@@ -853,6 +916,8 @@ extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void);
 @end
 @implementation LC32GuestViewMutationHooks
 + (void)load {
+    LC32RegisterHostSelectorHook(UIView.class, @selector(bounds),
+        {@selector(lc32_guestViewBounds), nullptr});
     // Run after the complete guest setter (including native subclass overrides),
     // never for setters issued by UIKit's own layout or compatibility code.
     auto geometryChanged = [](id view, const uint64_t *) {

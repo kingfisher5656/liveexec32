@@ -9944,6 +9944,8 @@ u32 LC32_UIKit_GetWindowRootViewController(
     return guestController;
 }
 
+void LC32UIKitModernCanvasWindowSetRootViewController(UIWindow *window);
+
 void LC32_UIKit_SetWindowRootViewController(
         u32 windowLow, u32 windowHigh, u32 sp) {
     UIWindow *window = reinterpret_cast<UIWindow *>(static_cast<uintptr_t>(
@@ -9958,6 +9960,7 @@ void LC32_UIKit_SetWindowRootViewController(
             !LC32UIKitLegacyIPadCanvasEnabled() &&
             !LC32UIKitNativeFixedPhoneCanvasEnabled()) {
         LC32NativeSetWindowRootViewController(window, controller);
+        LC32UIKitModernCanvasWindowSetRootViewController(window);
         return;
     }
 
@@ -10024,6 +10027,7 @@ void LC32_UIKit_SetWindowRootViewController(
             window, controller, geometryMode);
         LC32ApplyLegacyWindowPolicy(window);
         LC32ScaleLegacyIPadWindow(window);
+        LC32UIKitModernCanvasWindowSetRootViewController(window);
         LC32SuppressGuestOrientationQuery = previous;
     };
     if(pthread_main_np()) {
