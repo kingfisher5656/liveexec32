@@ -1037,6 +1037,32 @@ public:
             {0x116edbf0, 0x0283eb02, 0x940000b3, 0xee84f01c, 0x00b30283,
              "Snoopy's Street Fair guards NULL buffer in BeelineAnalyticsString UTF-8 conversion",
              SnoopysFairBeelineToCStringCodeIntact},
+            /*
+             * N.O.V.A. 2 HD 1.4.9 (ARM, not slid): the render thread locks the
+             * global lifecycle mutex (0x4b8fdc, at 0x11a46c around GameInit and
+             * 0x11a4e0 around every frame), while -[AppController
+             * applicationDidBecomeActive:] (0xb9384) and the other lifecycle
+             * callbacks lock 0x4b8fdc on the main thread (via 0x11ae2c).
+             * On the first movie in PlayMovie (0xbb6e0), while still holding
+             * 0x4b8fdc, the render thread sees *(uint8_t*)0x476af0 == 1 and
+             * calls performSelectorOnMainThread:@selector(handleDisplayConnect:)
+             * withObject:nil waitUntilDone:YES (0xbb754) right before queuing
+             * startMovie: with waitUntilDone:NO (0xbb804). When modern UIScene
+             * delivers applicationDidBecomeActive: asynchronously while GameInit
+             * holds 0x4b8fdc (exposed once shared JIT translations let the
+             * render thread beat scene activation), main blocks on 0x4b8fdc and
+             * render blocks in -[_NSThreadPerformInfo wait]: permanent AB/BA
+             * deadlock on a black screen. Pass waitUntilDone:NO (mov r3, #0) so
+             * handleDisplayConnect: still runs on main FIFO before startMovie:
+             * (and returns early when no external display is attached) without
+             * blocking under 0x4b8fdc. Apply the same waitUntilDone:NO fix to
+             * the orientationFix helper (0xba83c, called under 0x4b8fdc at
+             * 0x2fe84).
+             */
+            {0x000bb734, 0xe30412f0, 0xe3a03001, 0xe3401047, 0xe3a03000,
+             "N.O.V.A. 2 HD queues first-movie handleDisplayConnect: asynchronously"},
+            {0x000ba868, 0xe30413dc, 0xe3a03001, 0xe3401047, 0xe3a03000,
+             "N.O.V.A. 2 HD queues orientationFix asynchronously"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
