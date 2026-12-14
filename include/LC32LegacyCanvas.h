@@ -22,12 +22,20 @@ static inline LC32SupportedDeviceFamilies LC32BundleSupportedDeviceFamilies(
         NSBundle *bundle) {
     LC32SupportedDeviceFamilies result = {NO, NO};
     NSDictionary *info = [bundle infoDictionary];
+    /* No application plist at all (a bare executable run from the command
+     * line): no device family. */
+    if(![info objectForKey:@"CFBundleExecutable"] &&
+            ![info objectForKey:@"CFBundleIdentifier"]) {
+        return result;
+    }
     NSArray *families = [info objectForKey:@"UIDeviceFamily"];
     if(![families isKindOfClass:NSArray.class] || ![families count]) {
         /* UIDeviceFamily predates the iPad. Its absence in an early iOS
-         * application therefore means the original phone family. */
-        result.supportsPhone = [[info objectForKey:
-            @"LSRequiresIPhoneOS"] boolValue];
+         * application therefore means the original phone family, as on
+         * iOS itself. iPhone OS 2.x templates did not write
+         * LSRequiresIPhoneOS either (Asphalt 4: SDK 2.1, neither key), so
+         * do not require it: every guest here is an iOS application. */
+        result.supportsPhone = YES;
         return result;
     }
     for(id family in families) {

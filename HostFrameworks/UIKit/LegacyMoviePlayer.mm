@@ -16,6 +16,10 @@ extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
 extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
+/* UIKit.mm: the guest's fixed 320x480 (or 320x568) phone screen, when the
+ * game is letterboxed into one. */
+extern "C" bool LC32UIKitFixedLandscapePhoneScreen(
+    CGRect *bounds, CGRect *applicationFrame);
 /* UIKit.mm: Pending while the canvas or the game cannot tell the side yet. */
 enum LC32CanvasControllerTurn {
     LC32CanvasControllerTurnNone,
@@ -600,6 +604,25 @@ void LC32ShowStandaloneMovie(id player) {
             side == UIInterfaceOrientationLandscapeLeft ? -M_PI_2 : M_PI_2);
         size = CGSizeMake(bounds.size.height, bounds.size.width);
     }
+    /* On a fixed phone canvas the old movie window was the game's 480x320
+     * screen, which is now the canvas aspect-fitted and centred in the scene
+     * (UIKit.mm). Give the movie that box, not the whole scene: Asphalt 4
+     * (iPhone OS 2.1) asks for a Fill scaling mode, which stretched its
+     * 480x320 intro over 852x393. */
+    CGRect canvasScreen = CGRectZero;
+    bool inCanvas = false;
+    if(LC32UIKitFixedLandscapePhoneScreen(&canvasScreen, nullptr)) {
+        const CGFloat longEdge = MAX(canvasScreen.size.width,
+                                     canvasScreen.size.height);
+        const CGFloat shortEdge = MIN(canvasScreen.size.width,
+                                      canvasScreen.size.height);
+        const CGFloat scale = shortEdge > 0
+            ? MIN(size.width / longEdge, size.height / shortEdge) : 0;
+        if(scale > 0 && std::isfinite(scale)) {
+            size = CGSizeMake(longEdge * scale, shortEdge * scale);
+            inCanvas = true;
+        }
+    }
     if([player respondsToSelector:@selector(setControlStyle:)]) {
         // Taps skip; old VolumeOnly/Hidden modes had no transport controls.
         ((void (*)(id, SEL, NSInteger))objc_msgSend)(
@@ -619,7 +642,8 @@ void LC32ShowStandaloneMovie(id player) {
     overlay.hidden = NO;
     objc_setAssociatedObject(player, LC32MoviePlayerOverlayKey, overlay,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    fprintf(stderr, "LC32: legacy movie shown full screen (%.0fx%.0f, %s)\n",
+    fprintf(stderr, "LC32: legacy movie shown %s (%.0fx%.0f, %s)\n",
+        inCanvas ? "in the phone canvas" : "full screen",
         size.width, size.height,
         CGAffineTransformIsIdentity(turn) ? "unturned" : "turned");
 

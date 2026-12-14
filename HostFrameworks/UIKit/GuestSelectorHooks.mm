@@ -471,7 +471,31 @@ static void LC32GuestStatusBarVisibilityChanged(void) {
     LC32RefitPortraitPhoneCanvasWindowLater(window);
 }
 
+/* iPhone OS games may change the status bar from their own game thread:
+ * Asphalt 4 shows it as its pause menu opens and sets its side, both from the
+ * render loop. UIKit's update then animates and walks the scene's windows off
+ * the main thread, and afterwards the scene dropped every touch (the pause
+ * menu never answered). Run guest calls made on other threads on the main
+ * queue, in the order made, as the UIAlertView -show hook does. */
+/* Every guest request bumps its property's generation (any thread); a
+ * queued one is dropped once a newer request for the same property was made,
+ * so a call the game makes on the main thread meanwhile is not undone. */
+static std::atomic<uint64_t> LC32GuestStatusBarHiddenGeneration{0};
+static std::atomic<uint64_t> LC32GuestStatusBarOrientationGeneration{0};
+static bool LC32GuestStatusBarCallOnMainQueue(
+        std::atomic<uint64_t> &generation, void (^call)(void)) {
+    const uint64_t mine = generation.fetch_add(1) + 1;
+    if(pthread_main_np()) return false;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(generation.load() == mine) call();
+    });
+    return true;
+}
+
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden animated:(BOOL)animated {
+    if(LC32GuestStatusBarCallOnMainQueue(LC32GuestStatusBarHiddenGeneration, ^{
+            [self lc32_guestSetStatusBarHidden:hidden animated:animated];
+        })) return;
     LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
     if(LC32GuestStatusBarStaysHidden()) hidden = YES;
     const SEL original = @selector(setStatusBarHidden:animated:);
@@ -482,6 +506,9 @@ static void LC32GuestStatusBarVisibilityChanged(void) {
 }
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden {
+    if(LC32GuestStatusBarCallOnMainQueue(LC32GuestStatusBarHiddenGeneration, ^{
+            [self lc32_guestSetStatusBarHidden:hidden];
+        })) return;
     LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
     if(LC32GuestStatusBarStaysHidden()) hidden = YES;
     const SEL original = @selector(setStatusBarHidden:);
@@ -492,6 +519,9 @@ static void LC32GuestStatusBarVisibilityChanged(void) {
 
 - (void)lc32_guestSetStatusBarHidden:(BOOL)hidden
                        withAnimation:(UIStatusBarAnimation)animation {
+    if(LC32GuestStatusBarCallOnMainQueue(LC32GuestStatusBarHiddenGeneration, ^{
+            [self lc32_guestSetStatusBarHidden:hidden withAnimation:animation];
+        })) return;
     LC32UIKitModernCanvasNoteStatusBarHidden(hidden);
     if(LC32GuestStatusBarStaysHidden()) hidden = YES;
     const SEL original = @selector(setStatusBarHidden:withAnimation:);
@@ -571,20 +601,30 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
 - (void)lc32_guestSetStatusBarOrientation:(UIInterfaceOrientation)orientation {
     if(LC32GuestKeepStatusBarOrientationCosmetic(orientation)) return;
     LC32GuestNoteRootlessStatusBarOrientation(orientation);
-    const SEL original = @selector(setStatusBarOrientation:);
-    using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation);
-    ((SetOrientation)LC32NativeHostMethod(self, original))(
-        self, original, orientation);
+    // The side the game reads back is recorded above; only UIKit's own
+    // setter moves to the main queue.
+    void (^set)(void) = ^{
+        const SEL original = @selector(setStatusBarOrientation:);
+        using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation);
+        ((SetOrientation)LC32NativeHostMethod(self, original))(
+            self, original, orientation);
+    };
+    if(!LC32GuestStatusBarCallOnMainQueue(
+            LC32GuestStatusBarOrientationGeneration, set)) set();
 }
 
 - (void)lc32_guestSetStatusBarOrientation:(UIInterfaceOrientation)orientation
                                  animated:(BOOL)animated {
     if(LC32GuestKeepStatusBarOrientationCosmetic(orientation)) return;
     LC32GuestNoteRootlessStatusBarOrientation(orientation);
-    const SEL original = @selector(setStatusBarOrientation:animated:);
-    using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation, BOOL);
-    ((SetOrientation)LC32NativeHostMethod(self, original))(
-        self, original, orientation, animated);
+    void (^set)(void) = ^{
+        const SEL original = @selector(setStatusBarOrientation:animated:);
+        using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation, BOOL);
+        ((SetOrientation)LC32NativeHostMethod(self, original))(
+            self, original, orientation, animated);
+    };
+    if(!LC32GuestStatusBarCallOnMainQueue(
+            LC32GuestStatusBarOrientationGeneration, set)) set();
 }
 
 - (UIInterfaceOrientation)lc32_guestStatusBarOrientation {
