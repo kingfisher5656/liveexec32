@@ -9148,8 +9148,29 @@ static bool LC32NibGLRootNeedsGuestInitialFrame(UIViewController *controller) {
         [LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass];
 }
 
+/* Under the SDK 8+ letterboxed screen (ModernPhoneCanvas.mm) the game's
+ * windows and everything in them are in the guest's coordinates, and iOS 8
+ * gave a top-level controller's archived view the app's screen. Tank Hero's
+ * controller loads its EAGLView from its nib in -awakeFromNib and sets up its
+ * renderer and touch space once from that first drawable: the native screen
+ * (2556x1179 on an iPhone 14 Pro) instead of the 2001x1125 canvas left the
+ * picture squeezed and every touch up and to the left of what was shown. */
+extern "C" bool LC32UIKitModernPhoneScreen(CGRect *bounds,
+                                           CGRect *applicationFrame);
+
 static CGRect LC32DefaultInitialViewFrame(id self, SEL _cmd) {
     CGRect bounds, applicationFrame;
+    if(LC32UIKitModernPhoneScreen(&bounds, nullptr) &&
+            LC32ObjectUsesGuestClass(self)) {
+        // UIKit's own getter: no guest override runs during view loading.
+        using ParentGetter = UIViewController *(*)(id, SEL);
+        static ParentGetter nativeParent = reinterpret_cast<ParentGetter>(
+            class_getMethodImplementation(
+                UIViewController.class, @selector(parentViewController)));
+        if(!nativeParent(self, @selector(parentViewController))) {
+            return bounds;
+        }
+    }
     if((LC32GuestUsesFixedPortraitPhoneCanvas() ||
                 LC32NibGLRootNeedsGuestInitialFrame(
                     (UIViewController *)self)) &&

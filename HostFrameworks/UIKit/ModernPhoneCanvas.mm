@@ -501,6 +501,73 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
 }
 @end
 
+/* A window the game's nib archives as "resizes to full screen" (its
+ * MainWindow). -[UIWindow awakeFromNib] sizes it to the native screen, and
+ * its autoresizing views follow, before the other objects of the nib wake;
+ * iOS 8 sized it to the app's own screen. Tank Hero's controller reads its
+ * EAGLView's first drawable in its -awakeFromNib and sets up its renderer
+ * and touch space once from it: 2556x1179 on an iPhone 14 Pro instead of the
+ * 2001x1125 canvas, so the picture came out squeezed and every touch landed
+ * up and to the left of what was shown. Give such a window the guest's
+ * screen when it is decoded (for an object that wakes before it) and again
+ * once it has woken; the game making it key fits it into the scene as
+ * usual. */
+static const void *NibFullScreenKey = &NibFullScreenKey;
+
+static void LC32GiveNibWindowGuestScreen(UIWindow *window, const char *when) {
+    const CGRect before = LC32NativeViewBounds(window);
+    const CGPoint center = LC32NativeViewCenter(window);
+    const CGSize canvas = OrientedCanvas(CanvasLandscape());
+    if(NearlyEqual(before.size.width, canvas.width) &&
+            NearlyEqual(before.size.height, canvas.height) &&
+            NearlyEqual(center.x, canvas.width * 0.5) &&
+            NearlyEqual(center.y, canvas.height * 0.5)) {
+        return;
+    }
+    LC32NativeSetViewBounds(window, CGRectMake(before.origin.x,
+        before.origin.y, canvas.width, canvas.height));
+    LC32NativeSetViewCenter(window,
+        CGPointMake(canvas.width * 0.5, canvas.height * 0.5));
+    fprintf(stderr, "LC32: SDK 8+ canvas: nib window %p %s %.0fx%.0f, given "
+        "the guest screen %.0fx%.0f\n", (__bridge void *)window, when,
+        before.size.width, before.size.height, canvas.width, canvas.height);
+}
+
+typedef id (*LC32WindowCoderInitializer)(id __attribute__((ns_consumed)),
+    SEL, NSCoder *) __attribute__((ns_returns_retained));
+static LC32WindowCoderInitializer LC32OriginalWindowInitWithCoder;
+
+static id LC32ModernCanvasWindowInitWithCoder(
+        id self __attribute__((ns_consumed)), SEL _cmd, NSCoder *coder)
+    __attribute__((ns_returns_retained));
+static id LC32ModernCanvasWindowInitWithCoder(
+        id self __attribute__((ns_consumed)), SEL _cmd, NSCoder *coder) {
+    const bool fullScreen = CanvasActive() && coder.allowsKeyedCoding &&
+        [coder decodeBoolForKey:@"UIResizesToFullScreen"];
+    UIWindow *window = LC32OriginalWindowInitWithCoder(self, _cmd, coder);
+    if(!fullScreen || !window) return window;
+    Class cls = object_getClass(window);
+    if(cls != UIWindow.class && ![(id)cls isGuestClass]) return window;
+    objc_setAssociatedObject(window, NibFullScreenKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LC32GiveNibWindowGuestScreen(window, "decoded");
+    return window;
+}
+
+static void (*LC32OriginalWindowAwakeFromNib)(id, SEL);
+
+static void LC32ModernCanvasWindowAwakeFromNib(id self, SEL _cmd) {
+    LC32OriginalWindowAwakeFromNib(self, _cmd);
+    UIWindow *window = self;
+    if(!objc_getAssociatedObject(window, NibFullScreenKey)) return;
+    objc_setAssociatedObject(window, NibFullScreenKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Still the guest's window and canvas: the game has not seen it yet.
+    if(!CanvasActive() || objc_getAssociatedObject(window, GuestWindowKey))
+        return;
+    LC32GiveNibWindowGuestScreen(window, "woke at");
+}
+
 @interface UIWindow (LC32ModernPhoneCanvas)
 - (void)lc32_modernCanvasSetFrame:(CGRect)frame;
 - (void)lc32_modernCanvasSetBounds:(CGRect)bounds;
@@ -524,6 +591,35 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
         {@selector(lc32_modernCanvasCenter), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(transform),
         {@selector(lc32_modernCanvasTransform), nullptr});
+
+    // The game's nib windows are decoded natively (UIApplication loads
+    // NSMainNibFile), so this is a native hook, not a guest selector hook.
+    const SEL decode = @selector(initWithCoder:);
+    Method decodeMethod = class_getInstanceMethod(self, decode);
+    if(decodeMethod) {
+        IMP replacement = (IMP)LC32ModernCanvasWindowInitWithCoder;
+        if(class_addMethod(self, decode, replacement,
+                method_getTypeEncoding(decodeMethod))) {
+            LC32OriginalWindowInitWithCoder = (LC32WindowCoderInitializer)
+                method_getImplementation(decodeMethod);
+        } else {
+            LC32OriginalWindowInitWithCoder = (LC32WindowCoderInitializer)
+                method_setImplementation(decodeMethod, replacement);
+        }
+    }
+    const SEL awake = @selector(awakeFromNib);
+    Method awakeMethod = class_getInstanceMethod(self, awake);
+    if(awakeMethod) {
+        IMP replacement = (IMP)LC32ModernCanvasWindowAwakeFromNib;
+        if(class_addMethod(self, awake, replacement,
+                method_getTypeEncoding(awakeMethod))) {
+            LC32OriginalWindowAwakeFromNib = (void (*)(id, SEL))
+                method_getImplementation(awakeMethod);
+        } else {
+            LC32OriginalWindowAwakeFromNib = (void (*)(id, SEL))
+                method_setImplementation(awakeMethod, replacement);
+        }
+    }
 
     // UIKit's own geometry changes (scene attach, rotation) end in a window
     // layout pass; put a game window back into the canvas after it.
