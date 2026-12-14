@@ -72,7 +72,8 @@ static OSStatus render_notify_callback(
             ((const Float32 *)buffers->mBuffers[0].mData)[0];
         const Float32 right =
             ((const Float32 *)buffers->mBuffers[1].mData)[0];
-        if(left < 0.124f || left > 0.126f ||
+        /* Azimuth +90 pans the mono bus hard right (equal-power). */
+        if(left < -0.001f || left > 0.001f ||
            right < 0.124f || right > 0.126f) {
             atomic_store_explicit(
                 &state->scaledOutputValid, 0, memory_order_release);

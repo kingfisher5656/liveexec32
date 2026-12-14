@@ -428,6 +428,9 @@ $(eval $(call lc32_guest_test,lc32-audio-session,audio_session.c,AudioToolbox Co
 $(eval $(call lc32_guest_test,lc32-audio-services,audio_services.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-unit-output,audio_unit_output.c,AudioToolbox CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-audio-unit-spatial-mixer,audio_unit_spatial_mixer.c,AudioToolbox CoreFoundation LC32))
+$(eval $(call lc32_guest_test,lc32-audio-unit-mixer-formats,audio_unit_mixer_formats.c,AudioToolbox CoreFoundation LC32))
+$(eval $(call lc32_guest_test,lc32-audio-unit-mixer-large-quantum,audio_unit_mixer_formats.c,AudioToolbox CoreFoundation LC32))
+lc32-audio-unit-mixer-large-quantum_CFLAGS += -DLC32_MIXER_TEST_LARGE_QUANTUM=1
 
 # Foundation, CoreFoundation, and bridge behavior.
 $(eval $(call lc32_guest_test,lc32-foundation-search-paths,foundation_search_paths.m,Foundation))

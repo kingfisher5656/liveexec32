@@ -304,8 +304,21 @@ typedef enum {
 } LC32SilentAudioUnitKind;
 
 enum {
-    LC32SilentAudioMaximumMixerBuses = 32,
-    LC32SilentAudioMixerParameterCount = 6,
+    /* Unreal Engine 3 (Infinity Blade III) asks for two mono buses per voice,
+     * 64 in all; keep headroom above that. */
+    LC32SilentAudioMaximumMixerBuses = 128,
+    LC32SilentAudioDefaultMixerBuses = 32,
+    /* Per-bus 3D mixer parameters 0..11: Azimuth, Elevation, Distance, Gain,
+     * PlaybackRate, Enable, MinGain, MaxGain, ReverbBlend, GlobalReverbGain,
+     * OcclusionAttenuation, ObstructionAttenuation. */
+    LC32SilentAudioMixerParameterCount = 12,
+    LC32SilentAudioMixerMaximumInputChannels = 2,
+};
+
+/* kLinearPCMFormatFlagsSampleFraction{Shift,Mask}, spelled out for old SDKs. */
+enum {
+    LC32LinearPCMSampleFractionShift = 7,
+    LC32LinearPCMSampleFractionMask = 0x3F << 7,
 };
 
 typedef struct LC32SilentAudioUnit {
@@ -322,6 +335,9 @@ typedef struct LC32SilentAudioUnit {
         [LC32SilentAudioMixerParameterCount];
     AudioUnitParameterValue mixerLinearGains[
         LC32SilentAudioMaximumMixerBuses];
+    /* Bumped whenever a bus gets a new input format or render callback, so
+     * the render thread restarts that bus's resampler. */
+    uint32_t mixerInputGenerations[LC32SilentAudioMaximumMixerBuses];
     UInt32 mixerInputBusCount;
     struct LC32SilentAudioUnit *connectedMixer;
     AudioUnitParameterValue outputVolume;
@@ -351,6 +367,33 @@ typedef struct LC32SilentAudioUnit {
     BOOL disposed;
 } LC32SilentAudioUnit;
 
+/* One enabled mixer input, copied under the mixer lock for a render cycle. */
+typedef struct {
+    UInt32 bus;
+    AURenderCallbackStruct callback;
+    AudioStreamBasicDescription format;
+    uint32_t generation;
+    AudioUnitParameterValue linearGain;
+    AudioUnitParameterValue playbackRate;
+    AudioUnitParameterValue azimuth;
+} LC32SilentAudioMixerBusSnapshot;
+
+/* Render-thread-only resampler state of one mixer input bus. position is
+ * 32.32 fixed point in input frames, relative to the first frame of the next
+ * pull; history holds the last two pulled frames (positions -2 and -1). */
+typedef struct {
+    int64_t position;
+    Float64 sampleTime;
+    Float32 history[LC32SilentAudioMixerMaximumInputChannels][2];
+    uint32_t generation;
+    uint32_t lastCycle;
+} LC32SilentAudioMixerBusState;
+
+typedef struct {
+    UInt32 mNumberBuffers;
+    AudioBuffer mBuffers[LC32SilentAudioMixerMaximumInputChannels];
+} LC32SilentAudioMixerInputBufferList;
+
 typedef struct {
     LC32SilentAudioUnit *unit;
     AudioStreamBasicDescription format;
@@ -361,16 +404,22 @@ typedef struct {
     UInt32 numberFrames;
     LC32SilentAudioRenderNotify *renderNotifySnapshot;
     size_t renderNotifySnapshotCapacity;
-    AURenderCallbackStruct mixerCallbackSnapshot[
+    LC32SilentAudioMixerBusSnapshot mixerBusSnapshot[
         LC32SilentAudioMaximumMixerBuses];
-    AudioUnitParameterValue mixerLinearGainSnapshot[
+    LC32SilentAudioMixerBusState mixerBusState[
         LC32SilentAudioMaximumMixerBuses];
-    AudioUnitParameterValue mixerEnableSnapshot[
-        LC32SilentAudioMaximumMixerBuses];
-    UInt32 mixerInputBusCount;
-    AudioBufferList mixerInputBufferList;
+    uint32_t mixerCycle;
+    LC32SilentAudioMixerInputBufferList mixerInputBufferList;
+    /* Raw frames of one input pull (at most LC32SilentAudioMaximumFrames
+     * frames of up to two 32-bit channels, one 16-byte-aligned plane per
+     * channel) and the Float32 conversion of a whole render cycle's input,
+     * one plane of mixerInputCapacityFrames + 2 per channel with the two
+     * history frames in front. */
     uint8_t *mixerInputData;
     size_t mixerInputDataBytes;
+    Float32 *mixerWork;
+    UInt32 mixerInputCapacityFrames;
+    int64_t mixerMaximumStep;
     struct timespec interval;
 } LC32SilentAudioPump;
 
@@ -510,6 +559,7 @@ static void LC32SilentAudioDestroyPump(LC32SilentAudioPump *pump) {
     if(!pump) return;
     free(pump->renderNotifySnapshot);
     free(pump->mixerInputData);
+    free(pump->mixerWork);
     free(pump->audioData);
     free(pump->bufferList);
     free(pump);
@@ -577,11 +627,284 @@ static void LC32SilentAudioInvokeRenderNotifies(
     }
 }
 
-/* Pull each active input bus of the lightweight spatial mixer. The legacy
- * mixer format is planar Float32: one mono buffer per input bus and two mono
- * buffers at its output. This is deliberately a basic gain-only mix; the
- * important compatibility behavior is that every guest render callback is
- * driven with the native bus number and buffer layout. */
+/* Mixer input formats the render loop converts: linear PCM, native endian,
+ * one or two channels, interleaved or not, Float32, SInt16, or SInt32 with
+ * optional fixed-point fraction bits (the 8.24 AudioUnit canonical format).
+ * Unreal Engine 3 feeds packed SInt16 mono at each sound's own sample rate. */
+static BOOL LC32SilentAudioMixerInputFormatIsSupported(
+        const AudioStreamBasicDescription *format) {
+    if(!format || format->mFormatID != kAudioFormatLinearPCM ||
+       !(format->mSampleRate >= 1.0 && format->mSampleRate <= 384000.0) ||
+       format->mFramesPerPacket != 1 ||
+       format->mChannelsPerFrame < 1 ||
+       format->mChannelsPerFrame >
+           LC32SilentAudioMixerMaximumInputChannels ||
+       (format->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) {
+        return NO;
+    }
+    const UInt32 flags = format->mFormatFlags;
+    const UInt32 bits = format->mBitsPerChannel;
+    const UInt32 fractionBits = (flags & LC32LinearPCMSampleFractionMask) >>
+        LC32LinearPCMSampleFractionShift;
+    if(flags & kAudioFormatFlagIsFloat) {
+        if(bits != 32 || fractionBits) return NO;
+    } else if(flags & kAudioFormatFlagIsSignedInteger) {
+        if(bits == 16) {
+            if(fractionBits) return NO;
+        } else if(bits != 32 || fractionBits > 31) {
+            return NO;
+        }
+    } else {
+        return NO;
+    }
+    const UInt32 sampleBytes = bits / 8;
+    const UInt32 frameBytes = (flags & kAudioFormatFlagIsNonInterleaved)
+        ? sampleBytes : sampleBytes * format->mChannelsPerFrame;
+    return format->mBytesPerFrame == frameBytes &&
+        format->mBytesPerPacket == frameBytes;
+}
+
+/* Floor/ceil of a 32.32 fixed-point value, without relying on the
+ * implementation-defined right shift of negative numbers. */
+static int64_t LC32SilentAudioFixedFloor(int64_t value) {
+    if(value >= 0) return value >> 32;
+    return -(int64_t)(((uint64_t)(-value) + 0xffffffffull) >> 32);
+}
+
+static int64_t LC32SilentAudioFixedCeil(int64_t value) {
+    return -LC32SilentAudioFixedFloor(-value);
+}
+
+static void LC32SilentAudioMixerConvert(
+        Float32 *destination, const uint8_t *source, UInt32 frames,
+        UInt32 strideSamples, const AudioStreamBasicDescription *format) {
+    const UInt32 flags = format->mFormatFlags;
+    if(flags & kAudioFormatFlagIsFloat) {
+        const Float32 *samples = (const Float32 *)(const void *)source;
+        for(UInt32 frame = 0; frame < frames; ++frame) {
+            const Float32 value = samples[(size_t)frame * strideSamples];
+            destination[frame] = isfinite(value) ? value : 0.0f;
+        }
+    } else if(format->mBitsPerChannel == 16) {
+        const SInt16 *samples = (const SInt16 *)(const void *)source;
+        for(UInt32 frame = 0; frame < frames; ++frame) {
+            destination[frame] =
+                (Float32)samples[(size_t)frame * strideSamples] *
+                    (1.0f / 32768.0f);
+        }
+    } else {
+        const UInt32 fractionBits =
+            (flags & LC32LinearPCMSampleFractionMask) >>
+                LC32LinearPCMSampleFractionShift;
+        const Float32 scale = ldexpf(1.0f,
+            -(int)(fractionBits ? fractionBits : 31));
+        const SInt32 *samples = (const SInt32 *)(const void *)source;
+        for(UInt32 frame = 0; frame < frames; ++frame) {
+            destination[frame] =
+                (Float32)samples[(size_t)frame * strideSamples] * scale;
+        }
+    }
+}
+
+/* Equal-power panning, the embedded 3D mixer's rendering: azimuth -90 is
+ * hard left, 0 centre (-3 dB each side), +90 hard right; rear azimuths fold
+ * onto the front arc. Distance and elevation are not modelled. */
+static void LC32SilentAudioMixerPan(AudioUnitParameterValue azimuth,
+        Float32 *outLeft, Float32 *outRight) {
+    if(!isfinite(azimuth)) azimuth = 0.0f;
+    if(azimuth > 90.0f) azimuth = 180.0f - azimuth;
+    else if(azimuth < -90.0f) azimuth = -180.0f - azimuth;
+    const Float32 angle = (azimuth + 90.0f) * (Float32)(M_PI / 360.0);
+    *outLeft = cosf(angle);
+    *outRight = sinf(angle);
+}
+
+/* Pull one enabled input bus for this render cycle and add it to the output.
+ * The bus is pulled in its own format and sample rate, as many frames as the
+ * output quantum needs at (input rate x playback rate / output rate), then
+ * linearly resampled. A failed or silent pull only silences this bus: UE3
+ * returns -1 from the callback of a voice that has just finished. Returns
+ * whether the bus may have contributed sound. */
+static BOOL LC32SilentAudioMixerRenderBus(
+        LC32SilentAudioPump *pump,
+        LC32SilentAudioUnit *mixer,
+        const LC32SilentAudioMixerBusSnapshot *bus,
+        LC32SilentAudioMixerBusState *state,
+        const AudioTimeStamp *timeStamp,
+        Float32 *left, Float32 *right) {
+    const AudioStreamBasicDescription *format = &bus->format;
+    const UInt32 channels = format->mChannelsPerFrame;
+    const BOOL nonInterleaved =
+        (format->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    const UInt32 frames = pump->numberFrames;
+    const UInt32 capacity = pump->mixerInputCapacityFrames;
+
+    const double step = format->mSampleRate *
+        (double)bus->playbackRate / pump->format.mSampleRate;
+    int64_t stepFixed = isfinite(step) && step > 0.0
+        ? (int64_t)llround(step * 4294967296.0) : (int64_t)1 << 32;
+    if(stepFixed < 1) stepFixed = 1;
+    if(stepFixed > pump->mixerMaximumStep)
+        stepFixed = pump->mixerMaximumStep;
+
+    const int64_t first = state->position;
+    const int64_t last = first + (int64_t)(frames - 1) * stepFixed;
+    int64_t needed = LC32SilentAudioFixedCeil(last) + 1;
+    if(needed < 0) needed = 0;
+    if(needed > (int64_t)capacity) needed = capacity;
+    const UInt32 pulled = (UInt32)needed;
+
+    Float32 *work[LC32SilentAudioMixerMaximumInputChannels];
+    for(UInt32 channel = 0; channel < channels; ++channel) {
+        work[channel] = pump->mixerWork + (size_t)channel * (capacity + 2);
+        work[channel][0] = state->history[channel][0];
+        work[channel][1] = state->history[channel][1];
+    }
+
+    /* Frames pulled earlier and not yet played sit in the history; they
+     * are output even if this cycle's pull fails. */
+    BOOL audible = NO;
+    for(UInt32 channel = 0; channel < channels; ++channel) {
+        if(state->history[channel][0] != 0.0f ||
+           state->history[channel][1] != 0.0f) {
+            audible = YES;
+        }
+    }
+
+    /* Pull in slices of at most MaximumFramesPerSlice frames, each starting
+     * on 16-byte-aligned planes like real AudioUnit render buffers, with an
+     * input-rate sample time that runs on from the previous pull. */
+    const UInt32 sampleBytes = format->mBitsPerChannel / 8;
+    const UInt32 unitBytes = nonInterleaved
+        ? sampleBytes : format->mBytesPerFrame;
+    const UInt32 bufferCount = nonInterleaved ? channels : 1;
+    const size_t planeStride =
+        (size_t)LC32SilentAudioMaximumFrames * sizeof(Float32);
+    LC32SilentAudioMixerInputBufferList *list = &pump->mixerInputBufferList;
+    for(UInt32 done = 0; done < pulled;) {
+        const UInt32 chunk = pulled - done < LC32SilentAudioMaximumFrames
+            ? pulled - done : LC32SilentAudioMaximumFrames;
+        /* Before a further slice, make sure the bus still has the callback
+         * of the snapshot and is enabled: the previous slice's callback may
+         * have removed itself and released its refCon. */
+        if(done) {
+            pthread_mutex_lock(&mixer->mutex);
+            const BOOL current = !mixer->disposed &&
+                bus->bus < mixer->mixerInputBusCount &&
+                mixer->mixerInputGenerations[bus->bus] == bus->generation &&
+                mixer->mixerParameters[bus->bus][k3DMixerParam_Enable] !=
+                    0.0f;
+            pthread_mutex_unlock(&mixer->mutex);
+            if(!current) {
+                for(UInt32 channel = 0; channel < channels; ++channel) {
+                    memset(work[channel] + 2 + done, 0,
+                        (size_t)(pulled - done) * sizeof(Float32));
+                }
+                break;
+            }
+        }
+        const UInt32 bufferBytes = chunk * unitBytes;
+        list->mNumberBuffers = bufferCount;
+        for(UInt32 index = 0; index < bufferCount; ++index) {
+            uint8_t *data = pump->mixerInputData + index * planeStride;
+            memset(data, 0, bufferBytes);
+            list->mBuffers[index] = (AudioBuffer){
+                .mNumberChannels = nonInterleaved ? 1 : channels,
+                .mDataByteSize = bufferBytes,
+                .mData = data,
+            };
+        }
+        AudioTimeStamp busTime = *timeStamp;
+        busTime.mSampleTime = state->sampleTime + done;
+        busTime.mFlags |= kAudioTimeStampSampleTimeValid;
+        AudioUnitRenderActionFlags busFlags = 0;
+        const OSStatus status = bus->callback.inputProc(
+            bus->callback.inputProcRefCon, &busFlags, &busTime, bus->bus,
+            chunk, (AudioBufferList *)list);
+
+        BOOL valid = status == noErr &&
+            (busFlags & kAudioUnitRenderAction_OutputIsSilence) == 0 &&
+            list->mNumberBuffers == bufferCount;
+        UInt32 available = chunk;
+        for(UInt32 index = 0; valid && index < bufferCount; ++index) {
+            const AudioBuffer *buffer = &list->mBuffers[index];
+            if(!buffer->mData || buffer->mNumberChannels !=
+                    (nonInterleaved ? 1 : channels)) {
+                valid = NO;
+                break;
+            }
+            const UInt32 bufferFrames = buffer->mDataByteSize / unitBytes;
+            if(bufferFrames < available) available = bufferFrames;
+        }
+        if(!valid) available = 0;
+        for(UInt32 channel = 0; channel < channels; ++channel) {
+            Float32 *destination = work[channel] + 2 + done;
+            if(available) {
+                const uint8_t *source = nonInterleaved
+                    ? (const uint8_t *)list->mBuffers[channel].mData
+                    : (const uint8_t *)list->mBuffers[0].mData +
+                        (size_t)channel * sampleBytes;
+                LC32SilentAudioMixerConvert(destination, source, available,
+                    nonInterleaved ? 1 : channels, format);
+            }
+            if(available < chunk) {
+                memset(destination + available, 0,
+                    (size_t)(chunk - available) * sizeof(Float32));
+            }
+        }
+        if(available) audible = YES;
+        done += chunk;
+    }
+    state->sampleTime += pulled;
+
+    Float32 leftGain = bus->linearGain;
+    Float32 rightGain = bus->linearGain;
+    if(channels == 1) {
+        Float32 leftPan = 0, rightPan = 0;
+        LC32SilentAudioMixerPan(bus->azimuth, &leftPan, &rightPan);
+        leftGain *= leftPan;
+        rightGain *= rightPan;
+    }
+    const int64_t lastIndex = (int64_t)pulled + 1;
+    int64_t position = first;
+    for(UInt32 frame = 0; frame < frames;
+            ++frame, position += stepFixed) {
+        const int64_t whole = LC32SilentAudioFixedFloor(position);
+        /* Low 32 bits = position - floor(position), two's complement. */
+        const uint32_t fraction = (uint32_t)(uint64_t)position;
+        int64_t index = whole + 2;
+        if(index < 0) index = 0;
+        if(index > lastIndex) index = lastIndex;
+        const int64_t nextIndex = index < lastIndex ? index + 1 : index;
+        const Float32 t = (Float32)fraction * (1.0f / 4294967296.0f);
+        Float32 sample[LC32SilentAudioMixerMaximumInputChannels];
+        for(UInt32 channel = 0; channel < channels; ++channel) {
+            const Float32 a = work[channel][index];
+            sample[channel] = fraction
+                ? a + (work[channel][nextIndex] - a) * t : a;
+        }
+        if(channels == 1) {
+            left[frame] += sample[0] * leftGain;
+            right[frame] += sample[0] * rightGain;
+        } else {
+            left[frame] += sample[0] * leftGain;
+            right[frame] += sample[1] * rightGain;
+        }
+    }
+
+    for(UInt32 channel = 0; channel < channels; ++channel) {
+        state->history[channel][0] = work[channel][pulled];
+        state->history[channel][1] = work[channel][pulled + 1];
+    }
+    state->position = first + (int64_t)frames * stepFixed -
+        ((int64_t)pulled << 32);
+    return audible;
+}
+
+/* Pull each active input bus of the lightweight spatial mixer. Inputs keep
+ * their own format and sample rate (see LC32SilentAudioMixerRenderBus); the
+ * output is planar Float32 stereo. Every guest render callback is driven with
+ * the native bus number and buffer layout. */
 static OSStatus LC32SilentAudioRenderMixer(
         LC32SilentAudioPump *pump,
         LC32SilentAudioUnit *mixer,
@@ -589,7 +912,8 @@ static OSStatus LC32SilentAudioRenderMixer(
         const AudioTimeStamp *timeStamp) {
     if(!pump || !mixer || !actionFlags || !timeStamp)
         return kAudio_ParamError;
-    if(!pump->mixerInputData || !pump->mixerInputDataBytes)
+    if(!pump->mixerInputData || !pump->mixerInputDataBytes ||
+       !pump->mixerWork)
         return kAudioUnitErr_Uninitialized;
 
     pthread_mutex_lock(&mixer->mutex);
@@ -600,14 +924,27 @@ static OSStatus LC32SilentAudioRenderMixer(
         pthread_mutex_unlock(&mixer->mutex);
         return kAudioUnitErr_Uninitialized;
     }
-    pump->mixerInputBusCount = mixer->mixerInputBusCount;
-    for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
-        pump->mixerCallbackSnapshot[bus] =
+    UInt32 activeCount = 0;
+    for(UInt32 bus = 0; bus < mixer->mixerInputBusCount; ++bus) {
+        const AURenderCallbackStruct callback =
             mixer->mixerRenderCallbacks[bus];
-        pump->mixerLinearGainSnapshot[bus] =
-            mixer->mixerLinearGains[bus];
-        pump->mixerEnableSnapshot[bus] =
-            mixer->mixerParameters[bus][k3DMixerParam_Enable];
+        if(!callback.inputProc ||
+           mixer->mixerParameters[bus][k3DMixerParam_Enable] == 0.0f ||
+           !LC32SilentAudioMixerInputFormatIsSupported(
+               &mixer->mixerInputFormats[bus])) {
+            continue;
+        }
+        LC32SilentAudioMixerBusSnapshot *snapshot =
+            &pump->mixerBusSnapshot[activeCount++];
+        snapshot->bus = bus;
+        snapshot->callback = callback;
+        snapshot->format = mixer->mixerInputFormats[bus];
+        snapshot->generation = mixer->mixerInputGenerations[bus];
+        snapshot->linearGain = mixer->mixerLinearGains[bus];
+        snapshot->playbackRate =
+            mixer->mixerParameters[bus][k3DMixerParam_PlaybackRate];
+        snapshot->azimuth =
+            mixer->mixerParameters[bus][k3DMixerParam_Azimuth];
     }
     pthread_mutex_unlock(&mixer->mutex);
 
@@ -623,52 +960,26 @@ static OSStatus LC32SilentAudioRenderMixer(
     Float32 *right = pump->bufferList->mBuffers[1].mData;
     if(!left || !right) return kAudio_ParamError;
 
+    /* A bus that was not rendered in the previous cycle, or whose format or
+     * callback changed, restarts from a clean resampler state. */
+    if(++pump->mixerCycle == 0) pump->mixerCycle = 1;
+    const uint32_t cycle = pump->mixerCycle;
     BOOL producedAudio = NO;
-    OSStatus result = noErr;
-    for(UInt32 bus = 0; bus < pump->mixerInputBusCount; ++bus) {
-        const AURenderCallbackStruct callback =
-            pump->mixerCallbackSnapshot[bus];
-        if(!callback.inputProc || pump->mixerEnableSnapshot[bus] == 0.0f)
-            continue;
-
-        memset(pump->mixerInputData, 0, pump->mixerInputDataBytes);
-        pump->mixerInputBufferList.mNumberBuffers = 1;
-        pump->mixerInputBufferList.mBuffers[0] = (AudioBuffer){
-            .mNumberChannels = 1,
-            .mDataByteSize = (UInt32)pump->mixerInputDataBytes,
-            .mData = pump->mixerInputData,
-        };
-        AudioUnitRenderActionFlags busFlags = 0;
-        const OSStatus status = callback.inputProc(
-            callback.inputProcRefCon, &busFlags, timeStamp, bus,
-            pump->numberFrames, &pump->mixerInputBufferList);
-        if(status != noErr) {
-            if(result == noErr) result = status;
-            continue;
+    for(UInt32 index = 0; index < activeCount; ++index) {
+        const LC32SilentAudioMixerBusSnapshot *snapshot =
+            &pump->mixerBusSnapshot[index];
+        LC32SilentAudioMixerBusState *state =
+            &pump->mixerBusState[snapshot->bus];
+        if(state->generation != snapshot->generation ||
+           state->lastCycle + 1 != cycle) {
+            memset(state, 0, sizeof(*state));
+            state->generation = snapshot->generation;
         }
-        if((busFlags & kAudioUnitRenderAction_OutputIsSilence) != 0)
-            continue;
-        if(pump->mixerInputBufferList.mNumberBuffers != 1 ||
-           pump->mixerInputBufferList.mBuffers[0].mNumberChannels != 1 ||
-           !pump->mixerInputBufferList.mBuffers[0].mData) {
-            if(result == noErr) result = kAudio_ParamError;
-            continue;
+        state->lastCycle = cycle;
+        if(LC32SilentAudioMixerRenderBus(pump, mixer, snapshot, state,
+                timeStamp, left, right)) {
+            producedAudio = YES;
         }
-
-        const UInt32 availableFrames =
-            pump->mixerInputBufferList.mBuffers[0].mDataByteSize /
-                sizeof(Float32);
-        const UInt32 frames = availableFrames < pump->numberFrames
-            ? availableFrames : pump->numberFrames;
-        const Float32 *input =
-            pump->mixerInputBufferList.mBuffers[0].mData;
-        const Float32 gain = pump->mixerLinearGainSnapshot[bus];
-        for(UInt32 frame = 0; frame < frames; ++frame) {
-            const Float32 sample = input[frame] * gain;
-            left[frame] += sample;
-            right[frame] += sample;
-        }
-        producedAudio = producedAudio || frames != 0;
     }
 
     if(!producedAudio) {
@@ -681,7 +992,7 @@ static OSStatus LC32SilentAudioRenderMixer(
             else if(right[frame] < -1.0f) right[frame] = -1.0f;
         }
     }
-    return result;
+    return noErr;
 }
 
 static void LC32SilentAudioApplyOutputVolume(
@@ -760,14 +1071,20 @@ static LC32SilentAudioPump *LC32SilentAudioCreatePump(
     }
 
     if(sourceMixer) {
-        if(pump->numberFrames > SIZE_MAX / sizeof(Float32)) {
-            LC32SilentAudioDestroyPump(pump);
-            return NULL;
-        }
-        pump->mixerInputDataBytes =
-            (size_t)pump->numberFrames * sizeof(Float32);
+        /* Resample at up to 4 input frames per output frame (48 kHz sources
+         * at twice their pitch into 44.1 kHz); a render cycle then needs at
+         * most 4 x numberFrames + 1 input frames besides the two history
+         * frames. Pulls are sliced to MaximumFramesPerSlice frames. */
+        const UInt32 capacity = 4u * pump->numberFrames + 4u;
+        pump->mixerInputCapacityFrames = capacity;
+        pump->mixerMaximumStep = (int64_t)4 << 32;
+        pump->mixerInputDataBytes = (size_t)LC32SilentAudioMaximumFrames *
+            LC32SilentAudioMixerMaximumInputChannels * sizeof(Float32);
         pump->mixerInputData = calloc(1, pump->mixerInputDataBytes);
-        if(!pump->mixerInputData) {
+        pump->mixerWork = calloc(
+            (size_t)LC32SilentAudioMixerMaximumInputChannels *
+                (capacity + 2), sizeof(Float32));
+        if(!pump->mixerInputData || !pump->mixerWork) {
             LC32SilentAudioDestroyPump(pump);
             return NULL;
         }
@@ -883,6 +1200,15 @@ static void *LC32SilentAudioPumpMain(void *context) {
  * The new thread remains idle until AudioOutputUnitStart publishes started. */
 static OSStatus LC32SilentAudioPrepareThreadLocked(
         LC32SilentAudioUnit *unit) {
+    /* A connected mixer's output format (its sample rate may have been set
+     * after the connection was made) is what the pump renders. Lock order
+     * output unit -> mixer, as in kAudioUnitProperty_MakeConnection. */
+    LC32SilentAudioUnit *mixer = unit->connectedMixer;
+    if(mixer) {
+        pthread_mutex_lock(&mixer->mutex);
+        if(!mixer->disposed) unit->format = mixer->format;
+        pthread_mutex_unlock(&mixer->mutex);
+    }
     LC32SilentAudioPump *pump = LC32SilentAudioCreatePump(unit);
     if(!pump) return kAudio_MemFullError;
     __atomic_store_n(&unit->stopRequested, 0, __ATOMIC_RELEASE);
@@ -1011,13 +1337,13 @@ OSStatus AudioComponentInstanceNew(AudioComponent inComponent,
     silent->outputVolume = 1.0f;
     if(silent->kind == LC32SilentAudioUnitKindSpatialMixer) {
         silent->format = LC32SilentAudioCanonicalFormat(2);
-        silent->mixerInputBusCount =
-            LC32SilentAudioMaximumMixerBuses;
+        silent->mixerInputBusCount = LC32SilentAudioDefaultMixerBuses;
         for(UInt32 bus = 0;
                 bus < LC32SilentAudioMaximumMixerBuses; ++bus) {
             silent->mixerInputFormats[bus] =
                 LC32SilentAudioCanonicalFormat(1);
             silent->mixerLinearGains[bus] = 1.0f;
+            silent->mixerInputGenerations[bus] = 1;
             silent->mixerParameters[bus][k3DMixerParam_PlaybackRate] =
                 1.0f;
             silent->mixerParameters[bus][k3DMixerParam_Enable] = 1.0f;
@@ -1238,8 +1564,55 @@ static OSStatus LC32AudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID i
            inDataSize == sizeof(AURenderCallbackStruct)) {
             memcpy(&silent->mixerRenderCallbacks[inElement], inData,
                 sizeof(AURenderCallbackStruct));
+            ++silent->mixerInputGenerations[inElement];
             pthread_mutex_unlock(&silent->mutex);
             return noErr;
+        }
+        /* Mixer inputs accept a new format while initialized and running:
+         * Unreal Engine 3 sets each voice's bus to its sound's own format
+         * (SInt16 mono at the sound's sample rate) every time it plays. */
+        if(inID == kAudioUnitProperty_StreamFormat &&
+           inScope == kAudioUnitScope_Input &&
+           inElement < silent->mixerInputBusCount &&
+           inDataSize == sizeof(AudioStreamBasicDescription)) {
+            if(!LC32SilentAudioMixerInputFormatIsSupported(inData)) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_FormatNotSupported;
+            }
+            memcpy(&silent->mixerInputFormats[inElement], inData,
+                sizeof(AudioStreamBasicDescription));
+            ++silent->mixerInputGenerations[inElement];
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+        if(inID == kAudioUnitProperty_SampleRate &&
+           inDataSize == sizeof(Float64)) {
+            const Float64 rate = *(const Float64 *)inData;
+            if(!(rate >= 1.0 && rate <= 384000.0)) {
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudioUnitErr_InvalidPropertyValue;
+            }
+            if(inScope == kAudioUnitScope_Input &&
+               inElement < silent->mixerInputBusCount) {
+                silent->mixerInputFormats[inElement].mSampleRate = rate;
+                ++silent->mixerInputGenerations[inElement];
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
+            /* UE3 sets the output rate to the session's hardware rate
+             * before it connects the mixer to RemoteIO, which then adopts
+             * the mixer's output format. */
+            if((inScope == kAudioUnitScope_Output ||
+                inScope == kAudioUnitScope_Global) && inElement == 0) {
+                if(silent->initialized &&
+                   silent->format.mSampleRate != rate) {
+                    pthread_mutex_unlock(&silent->mutex);
+                    return kAudioUnitErr_Initialized;
+                }
+                silent->format.mSampleRate = rate;
+                pthread_mutex_unlock(&silent->mutex);
+                return noErr;
+            }
         }
     }
     pthread_mutex_unlock(&silent->mutex);
@@ -1446,28 +1819,62 @@ OSStatus AudioUnitGetProperty(AudioUnit inUnit, AudioUnitPropertyID inID,
             return noErr;
         }
     }
+
+    if(silent->kind == LC32SilentAudioUnitKindSpatialMixer &&
+       inID == kAudioUnitProperty_SampleRate) {
+        const AudioStreamBasicDescription *format = NULL;
+        if(inScope == kAudioUnitScope_Input &&
+                inElement < silent->mixerInputBusCount) {
+            format = &silent->mixerInputFormats[inElement];
+        } else if((inScope == kAudioUnitScope_Output ||
+                   inScope == kAudioUnitScope_Global) && inElement == 0) {
+            format = &silent->format;
+        }
+        if(format) {
+            const UInt32 required = sizeof(Float64);
+            if(*ioDataSize < required) {
+                *ioDataSize = required;
+                pthread_mutex_unlock(&silent->mutex);
+                return kAudio_ParamError;
+            }
+            memcpy(outData, &format->mSampleRate, required);
+            *ioDataSize = required;
+            pthread_mutex_unlock(&silent->mutex);
+            return noErr;
+        }
+    }
     pthread_mutex_unlock(&silent->mutex);
     return kAudioUnitErr_InvalidProperty;
 }
 
-static BOOL LC32SilentAudioMixerParameterIsValid(
-        AudioUnitParameterID parameter, AudioUnitParameterValue value) {
-    if(!isfinite(value)) return NO;
+/* Like AudioUnit parameters in general, out-of-range 3D mixer values are
+ * accepted and pinned to the parameter's range rather than refused. UE3 can
+ * ask for a pitch below the mixer's 0.5x minimum. */
+static BOOL LC32SilentAudioMixerClampParameter(
+        AudioUnitParameterID parameter, AudioUnitParameterValue *value) {
+    if(!isfinite(*value)) return NO;
+    AudioUnitParameterValue minimum = -INFINITY, maximum = INFINITY;
     switch(parameter) {
         case k3DMixerParam_Azimuth:
-            return value >= -180.0f && value <= 180.0f;
+            minimum = -180.0f; maximum = 180.0f; break;
         case k3DMixerParam_Elevation:
-            return value >= -90.0f && value <= 90.0f;
+            minimum = -90.0f; maximum = 90.0f; break;
         case k3DMixerParam_Distance:
-            return value >= 0.0f && value <= 10000.0f;
+            minimum = 0.0f; maximum = 10000.0f; break;
         case k3DMixerParam_Gain:
-            return value >= -120.0f && value <= 20.0f;
+            minimum = -120.0f; maximum = 20.0f; break;
         case k3DMixerParam_PlaybackRate:
-            return value >= 0.5f && value <= 2.0f;
+            minimum = 0.5f; maximum = 2.0f; break;
         case k3DMixerParam_Enable:
-            return value >= 0.0f && value <= 1.0f;
+            minimum = 0.0f; maximum = 1.0f; break;
+        default:
+            /* MinGain, MaxGain, ReverbBlend, GlobalReverbGain, Occlusion-
+             * and ObstructionAttenuation: stored, not rendered. */
+            break;
     }
-    return NO;
+    if(*value < minimum) *value = minimum;
+    else if(*value > maximum) *value = maximum;
+    return YES;
 }
 
 OSStatus AudioUnitSetParameter(AudioUnit inUnit,
@@ -1493,7 +1900,7 @@ OSStatus AudioUnitSetParameter(AudioUnit inUnit,
        inScope == kAudioUnitScope_Input &&
        inElement < silent->mixerInputBusCount &&
        inID < LC32SilentAudioMixerParameterCount &&
-       LC32SilentAudioMixerParameterIsValid(inID, inValue)) {
+       LC32SilentAudioMixerClampParameter(inID, &inValue)) {
         silent->mixerParameters[inElement][inID] = inValue;
         if(inID == k3DMixerParam_Gain) {
             silent->mixerLinearGains[inElement] =
