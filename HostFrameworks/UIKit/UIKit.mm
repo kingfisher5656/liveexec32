@@ -1504,6 +1504,86 @@ void LC32RestoreLegacyDirectWindowSublayerTransform(
  * scene-sized window on an iPad. */
 const void *LC32ClassicIPadContentScaleKey = &LC32ClassicIPadContentScaleKey;
 
+/* The canvas view of a fixed landscape phone canvas in the compatibility
+ * container, when it shows the game's unturned landscape root turned a
+ * quarter in a portrait native window: by the container's wrapper while the
+ * scene is held portrait (portrait-hosted), or inside the container view
+ * UIKit's legacy rotation turned. Either way the displayed turn is the one
+ * iPhone OS gave that root in its portrait window. Gives the canvas centre
+ * in window coordinates and its scale, and the side that turn shows:
+ * +pi/2 is interface LandscapeRight (3), -pi/2 LandscapeLeft (4). */
+static bool LC32TurnedPhoneCanvasPlacement(UIWindow *window, CGPoint &center,
+        CGFloat &scale, UIInterfaceOrientation &side) {
+    if(!window || !pthread_main_np() ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas()) return false;
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForWindow(window);
+    if(!container || container.geometryMode !=
+            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas) {
+        return false;
+    }
+    UIView *canvas = container.guestCanvasView;
+    if(!canvas || LC32NativeViewWindow(canvas) != window) return false;
+    CALayer *windowLayer = LC32NativeViewLayer(window);
+    CALayer *canvasLayer = LC32NativeViewLayer(canvas);
+    const CGRect windowBounds = windowLayer.bounds;
+    const CGRect bounds = canvasLayer.bounds;
+    if(!(windowBounds.size.height > windowBounds.size.width) ||
+            !(bounds.size.width > bounds.size.height)) return false;
+    const CGPoint mid = CGPointMake(CGRectGetMidX(bounds),
+                                    CGRectGetMidY(bounds));
+    center = [canvasLayer convertPoint:mid toLayer:windowLayer];
+    const CGPoint step = [canvasLayer
+        convertPoint:CGPointMake(mid.x + 1, mid.y) toLayer:windowLayer];
+    const CGFloat dx = step.x - center.x;
+    const CGFloat dy = step.y - center.y;
+    scale = hypot(dx, dy);
+    if(!(scale > 0) || !isfinite(scale) || !isfinite(center.x) ||
+            !isfinite(center.y)) return false;
+    // Only a quarter turn shows the landscape canvas in a portrait window,
+    // and only a turn and a uniform scale can be undone this way: the y axis
+    // must be the x axis turned a further quarter (no mirror or shear).
+    const CGPoint stepY = [canvasLayer
+        convertPoint:CGPointMake(mid.x, mid.y + 1) toLayer:windowLayer];
+    const CGFloat ydx = stepY.x - center.x;
+    const CGFloat ydy = stepY.y - center.y;
+    if(fabs(dx) > 0.01 * scale || fabs(ydx + dy) > 0.01 * scale ||
+            fabs(ydy - dx) > 0.01 * scale) return false;
+    side = dy > 0 ? UIInterfaceOrientationLandscapeRight
+                  : UIInterfaceOrientationLandscapeLeft;
+    return true;
+}
+
+/* Hit testing goes through the canvas transforms above, but a window point
+ * is in the scene-sized native window (393x852), not the 320x568 portrait
+ * window the game knows. Death Rally reads locationInView:nil and turns it
+ * into game space for its UIDevice side, so under LC32_ASPECT=original its
+ * touches missed, more so towards either end of the picture. Undo the
+ * canvas scale and centring and keep the displayed turn. */
+static bool LC32TurnedPhoneCanvasWindowPoint(UIWindow *window,
+                                             CGPoint *point) {
+    CGPoint center;
+    CGFloat scale;
+    UIInterfaceOrientation side;
+    if(!LC32TurnedPhoneCanvasPlacement(window, center, scale, side)) {
+        return false;
+    }
+    *point = CGPointMake(
+        LC32GuestPhoneCanvasShortEdge() * 0.5 + (point->x - center.x) / scale,
+        LC32GuestPhoneCanvasLongEdge() * 0.5 + (point->y - center.y) / scale);
+    return true;
+}
+
+/* GuestSelectorHooks.mm: the landscape side this window's turned phone
+ * canvas shows (0 if it holds none). */
+extern "C" NSInteger LC32UIKitTurnedPhoneCanvasSide(UIWindow *window) {
+    CGPoint center;
+    CGFloat scale;
+    UIInterfaceOrientation side;
+    return LC32TurnedPhoneCanvasPlacement(window, center, scale, side)
+        ? side : 0;
+}
+
 extern "C" bool LC32UIKitGuestWindowPointFromHost(
         UIWindow *window, CGPoint *point) {
     if(!window || !point) return false;
@@ -1513,7 +1593,7 @@ extern "C" bool LC32UIKitGuestWindowPointFromHost(
         appliedValue = objc_getAssociatedObject(
             window, LC32ClassicIPadContentScaleKey);
     }
-    if(!appliedValue) return false;
+    if(!appliedValue) return LC32TurnedPhoneCanvasWindowPoint(window, point);
     CATransform3D applied;
     [appliedValue getValue:&applied size:sizeof(applied)];
     CALayer *windowLayer = window.layer;

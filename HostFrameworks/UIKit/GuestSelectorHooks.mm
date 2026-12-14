@@ -657,6 +657,8 @@ static CGAffineTransform LC32GuestNativeViewTransform(UIView *view) {
                 : CGAffineTransformIdentity;
 }
 
+extern "C" NSInteger LC32UIKitTurnedPhoneCanvasSide(UIWindow *window);
+
 /*
  * iPhone OS autorotated a landscape game to the side the device was held in,
  * so games converted touches from UIDevice.orientation (Death Rally's
@@ -671,6 +673,9 @@ static UIDeviceOrientation LC32GuestDisplayedLandscapeDevice(void) {
     UIWindow *window = [UIApplication.sharedApplication
         lc32_guestKeyWindow];
     if(!window) return UIDeviceOrientationUnknown;
+    // Interface LandscapeRight (3) is device LandscapeLeft (3), and 4 is 4.
+    const NSInteger canvasSide = LC32UIKitTurnedPhoneCanvasSide(window);
+    if(canvasSide) return (UIDeviceOrientation)canvasSide;
     UIView *root = window.rootViewController.view;
     if(!root || root.superview == nil) root = window.subviews.firstObject;
     if(root) {
@@ -693,12 +698,25 @@ static std::atomic<bool> LC32GuestDeviceRecheckScheduled{false};
 
 static void LC32ScheduleGuestDeviceOrientationRecheck(void);
 
+/* The launch-side pin is for a rootless window iOS 6/7 never turned (Modern
+ * Combat 4 flips its own picture). A root controller in the phone canvas
+ * container was turned with the device, and the canvas follows the phone to
+ * either landscape side: Death Rally picks its touch mapping from
+ * UIDevice.orientation, so pinning it mirrored every touch once the phone
+ * was turned to the other side. */
+static bool LC32GuestKeyWindowShowsTurnedPhoneCanvas(void) {
+    if(!NSThread.isMainThread) return false;
+    UIWindow *window = [UIApplication.sharedApplication lc32_guestKeyWindow];
+    return window && LC32UIKitTurnedPhoneCanvasSide(window) != 0;
+}
+
 static UIDeviceOrientation LC32GuestDeviceOrientation(id device, SEL) {
     const SEL original = @selector(orientation);
     const UIDeviceOrientation native = ((UIDeviceOrientation (*)(id, SEL))
         LC32NativeHostMethod(device, original))(device, original);
     UIDeviceOrientation pinned;
-    if(LC32UIKitGuestFixedCanvasDeviceOrientation(&pinned)) {
+    if(LC32UIKitGuestFixedCanvasDeviceOrientation(&pinned) &&
+            !LC32GuestKeyWindowShowsTurnedPhoneCanvas()) {
         if(LC32GuestReportedDeviceOrientation.exchange(pinned) != pinned) {
             fprintf(stderr, "LC32: guest UIDevice orientation %ld -> %ld "
                 "(fixed canvas launch side)\n", (long)native, (long)pinned);
