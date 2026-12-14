@@ -202,6 +202,31 @@ void RestoreDelayedPresentation(void) {
         method_getTypeEncoding(present));
 }
 
+// Under a pre-iOS-8 SDK UIKit presents through its old window-controller path.
+// On an iPad (iPadOS 18) that path still builds a page or form sheet's dimming
+// view and UIDropShadowView in the window but never adds the presented view to
+// them (no superview, zero frame, no presentation controller). The app was left
+// under an empty dimming view that took every touch: Collapse 'Em All's mail
+// button left the menu dead (MFMailComposeViewController asks for a page sheet
+// on iPad). Present these sheets full screen, as iPhone OS did on an iPhone.
+// The controller keeps reporting full screen afterwards. On the classic iPad
+// screen UIKit takes a root controller's view off the window meanwhile, which
+// suspends the canvas scale (rootless windows keep it and fit the presented
+// view to the canvas, LC32FitClassicIPadSceneWindow).
+void PresentSheetFullScreen(UIViewController *presented) {
+    const UIModalPresentationStyle style = presented.modalPresentationStyle;
+    if(style != UIModalPresentationPageSheet && style != UIModalPresentationFormSheet)
+        return;
+    presented.modalPresentationStyle = UIModalPresentationFullScreen;
+    static int remaining = 10;
+    if(remaining > 0) {
+        remaining--;
+        fprintf(stderr, "LC32: %s presented full screen instead of a %s sheet\n",
+            class_getName(object_getClass(presented)),
+            style == UIModalPresentationPageSheet ? "page" : "form");
+    }
+}
+
 void Present(id self, SEL selector, UIViewController *presented, BOOL animated,
              void (^completion)(void)) {
     // Suppress an enclosing alert scope if user completion code starts a new
@@ -209,6 +234,7 @@ void Present(id self, SEL selector, UIViewController *presented, BOOL animated,
     PolicyScope scope(NO, publicPresent);
     if(!IsAlert(presented)) {
         UIViewController *presenter = (UIViewController *)self;
+        if(presented) PresentSheetFullScreen(presented);
         UIViewController *existing = presenter.presentedViewController;
         UIView *presenterView = presenter.viewIfLoaded;
         if(existing || !presenterView.window || presenter.transitionCoordinator) {
