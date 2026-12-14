@@ -47,6 +47,11 @@ static_assert(kRemoteIOOutputPrimeBufferCount <=
     kRemoteIOOutputMinimumBufferCount);
 constexpr u32 kRemoteIOOutputMaximumFrames = 4096;
 constexpr u32 kRemoteIOOutputMaximumChannels = 32;
+/* Quanta remembered to spot a guest replaying an old one, see
+ * RemoteIOOutputEntry::recentQuanta, and how many 10-second windows per
+ * output may be logged only because of such repeats. */
+constexpr u32 kRemoteIOOutputRepeatHistory = 32;
+constexpr u32 kRemoteIOOutputRepeatReports = 30;
 constexpr size_t kRemoteIOOutputMaximumBufferBytes =
     16u * 1024u * 1024u;
 
@@ -229,6 +234,19 @@ struct RemoteIOOutputEntry {
     double windowEnqueueMaxMs = 0;
     double windowCallbackGapMaxMs = 0;
     uint64_t totalDry = 0;
+    /* Hashes of the last quanta submitted (0 for flat ones: silence, or
+     * every frame alike). A guest whose render callback copies from a ring
+     * that its own mixer thread fills (FMOD) replays an old quantum bit for
+     * bit when that thread falls a whole ring behind (FMOD: 4 quanta back);
+     * real audio does not repeat exactly, so `repeats` counts quanta equal
+     * to one 2-32 submissions earlier. The previous quantum is not
+     * compared: a steady tone whose period divides the quantum repeats
+     * there legitimately. */
+    uint64_t recentQuanta[kRemoteIOOutputRepeatHistory] = {};
+    u32 recentQuantaNext = 0;
+    u32 windowRepeats = 0;
+    uint64_t totalRepeats = 0;
+    u32 repeatReports = 0;
     bool cadenceLogged = false;
     std::mutex mutex;
     std::condition_variable condition;
@@ -1918,31 +1936,43 @@ OSStatus DispatchRemoteIOOutputStart(
 /* Called with entry.mutex held once a submit has finished. Fills `line` and
  * returns true when a 10-second window closes that is worth a log line: the
  * first one (it shows the native queue's cadence on this device) and any in
- * which the queue ran dry or a quantum was dropped. */
+ * which the queue ran dry, a quantum was dropped or the guest repeated an
+ * earlier quantum. */
 bool CloseRemoteIOOutputWindowLocked(RemoteIOOutputEntry &entry,
         std::chrono::steady_clock::time_point now, char *line,
         size_t lineSize) {
     if(now - entry.windowStart < std::chrono::seconds(10)) return false;
-    const bool report = !entry.cadenceLogged || entry.windowDry ||
+    bool report = !entry.cadenceLogged || entry.windowDry ||
         entry.windowDropped;
+    /* Repeats alone are reported a limited number of times, so a game that
+     * repeats PCM legitimately cannot use up the shared log budget. */
+    if(!report && entry.windowRepeats &&
+       entry.repeatReports < kRemoteIOOutputRepeatReports) {
+        ++entry.repeatReports;
+        report = true;
+    }
     if(report) {
         snprintf(line, lineSize, "LC32 audio: RemoteIO output %u/%u x %u "
             "frames (%.0f ms), last 10 s: submits=%u dry=%u dropped=%u "
-            "renderMax=%.1f ms enqueueMax=%.1f ms callbackGapMax=%.1f ms "
-            "(total dry %llu)\n", entry.queueLimit, entry.bufferCount,
+            "repeats=%u renderMax=%.1f ms enqueueMax=%.1f ms "
+            "callbackGapMax=%.1f ms (total dry %llu, repeats %llu)\n",
+            entry.queueLimit, entry.bufferCount,
             entry.framesPerQuantum,
             1000.0 * entry.queueLimit * entry.framesPerQuantum /
                 entry.guestFormat.mSampleRate,
             entry.windowSubmits, entry.windowDry, entry.windowDropped,
+            entry.windowRepeats,
             entry.windowRenderMaxMs, entry.windowEnqueueMaxMs,
             entry.windowCallbackGapMaxMs,
-            static_cast<unsigned long long>(entry.totalDry));
+            static_cast<unsigned long long>(entry.totalDry),
+            static_cast<unsigned long long>(entry.totalRepeats));
     }
     entry.cadenceLogged = true;
     entry.windowStart = now;
     entry.windowSubmits = 0;
     entry.windowDry = 0;
     entry.windowDropped = 0;
+    entry.windowRepeats = 0;
     entry.windowRenderMaxMs = 0;
     entry.windowEnqueueMaxMs = 0;
     entry.windowCallbackGapMaxMs = 0;
@@ -2153,6 +2183,28 @@ OSStatus DispatchRemoteIOOutputSubmit(
         return kAudio_ParamError;
     }
 
+    /* Hash of the quantum for the repeat count; 0 for flat ones (silence,
+     * or every frame alike: the buffer equals itself shifted by a frame). */
+    uint64_t quantumHash = 0;
+    const u32 frameBytes = entry->nativeBytesPerFrame;
+    const u32 quantumBytes = entry->nativeBufferBytes;
+    if(!silence && frameBytes && quantumBytes > frameBytes &&
+       memcmp(nativeBytes, nativeBytes + frameBytes,
+            quantumBytes - frameBytes) != 0) {
+        uint64_t hash = 0xcbf29ce484222325ull;
+        u32 index = 0;
+        for(; index + sizeof(uint64_t) <= quantumBytes;
+                index += sizeof(uint64_t)) {
+            uint64_t word;
+            memcpy(&word, nativeBytes + index, sizeof(word));
+            hash = (hash ^ word) * 0x100000001b3ull;
+            hash ^= hash >> 29;
+        }
+        for(; index < quantumBytes; ++index)
+            hash = (hash ^ nativeBytes[index]) * 0x100000001b3ull;
+        quantumHash = hash ? hash : 1;
+    }
+
     selected->buffer->mAudioDataByteSize = entry->nativeBufferBytes;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
@@ -2190,6 +2242,24 @@ OSStatus DispatchRemoteIOOutputSubmit(
                 checkTime, growthLine, sizeof(growthLine));
         }
         ++entry->windowSubmits;
+        if(quantumHash) {
+            const u32 previous = (entry->recentQuantaNext +
+                kRemoteIOOutputRepeatHistory - 1) %
+                kRemoteIOOutputRepeatHistory;
+            for(u32 index = 0; index < kRemoteIOOutputRepeatHistory;
+                    ++index) {
+                if(index != previous &&
+                   entry->recentQuanta[index] == quantumHash) {
+                    ++entry->windowRepeats;
+                    ++entry->totalRepeats;
+                    break;
+                }
+            }
+        }
+        /* Every submission advances the history, flat ones as 0. */
+        entry->recentQuanta[entry->recentQuantaNext] = quantumHash;
+        entry->recentQuantaNext =
+            (entry->recentQuantaNext + 1) % kRemoteIOOutputRepeatHistory;
         selected->state = RemoteIOOutputBufferState::Enqueued;
     }
     OSStatus status;

@@ -324,7 +324,61 @@ static void NativeDebuggerWorkerStopped(
 struct NativeGuestThreadStart {
     gdb_thread_id_t debuggerId;
     NativeGuestJit *runtime;
+    /* bsdthread_create flags of a guest pthread (0 for workqueue threads). */
+    u32 startFlags = 0;
 };
+
+/*
+ * pthread_attr_setschedparam reaches bsdthread_create as
+ * PTHREAD_START_SETSCHED with the policy in bits 16-23 and the priority in
+ * the low 16 bits; XNU applies that priority to the new thread relative to
+ * BASEPRI_DEFAULT (31). Audio engines depend on it: FMOD (Unity 3/4) starts
+ * its mixer thread SCHED_FIFO at 90-99, and its RemoteIO render callback
+ * copies from the mixer's ring without checking that the mixer kept up, so
+ * a mixer that runs late replays stale ring blocks (choppy, out-of-order
+ * music, Honkai Gakuen). A native guest pthread has its own host thread, so
+ * give such a request the QoS that host audio threads use. Requests at or
+ * below the default are left alone: FMOD asks for priority 0 for its
+ * ordinary threads, which XNU would run at the lowest user priority.
+ * LC32_GUEST_THREAD_PRIORITY=0 turns this off.
+ */
+constexpr u32 kGuestStartPolicyShift = 16;
+constexpr u32 kGuestStartPolicyMask = 0xff;
+constexpr u32 kGuestStartImportanceMask = 0xffff;
+constexpr u32 kGuestBasePriorityDefault = 31;
+
+static bool GuestThreadPriorityEnabled() {
+    static const bool enabled = [] {
+        const char *value = getenv("LC32_GUEST_THREAD_PRIORITY");
+        return !(value && (strcmp(value, "0") == 0 ||
+            strcasecmp(value, "off") == 0 ||
+            strcasecmp(value, "false") == 0 ||
+            strcasecmp(value, "no") == 0));
+    }();
+    return enabled;
+}
+
+static void ApplyGuestStartPriority(
+        gdb_thread_id_t debuggerId, u32 startFlags) {
+    if ((startFlags & PTHREAD_START_SETSCHED) == 0) return;
+    const u32 priority = startFlags & kGuestStartImportanceMask;
+    if (priority <= kGuestBasePriorityDefault ||
+            !GuestThreadPriorityEnabled()) {
+        return;
+    }
+    const u32 policy =
+        (startFlags >> kGuestStartPolicyShift) & kGuestStartPolicyMask;
+    const int result = pthread_set_qos_class_self_np(
+        QOS_CLASS_USER_INTERACTIVE, 0);
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 16) {
+        fprintf(stderr,
+            "LC32: guest thread %llu asked for scheduling policy %u "
+            "priority %u; host thread raised to user-interactive%s\n",
+            static_cast<unsigned long long>(debuggerId), policy, priority,
+            result == 0 ? "" : " (failed)");
+    }
+}
 
 class NativeGuestAutoreleasePool {
 public:
@@ -1555,6 +1609,7 @@ static void *RunNativeGuestThread(void *opaque) {
     nativeGuestRuntime = runtime;
     runtime->hostMachThread =
         pthread_mach_thread_np(pthread_self());
+    ApplyGuestStartPriority(start->debuggerId, start->startFlags);
 
     LC32_DEBUG_FPRINTF(stderr,
         "LC32: native guest-thread=%llu running on "
@@ -2308,6 +2363,7 @@ u32 GuestBsdthreadCreate(
         auto *start = new NativeGuestThreadStart{
             .debuggerId = debuggerId,
             .runtime = runtime,
+            .startFlags = flags,
         };
         pthread_t hostThread;
         const int createResult = pthread_create(
