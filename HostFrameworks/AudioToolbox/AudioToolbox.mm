@@ -1551,6 +1551,71 @@ OSStatus DispatchObservedAudioSessionProperty(
     return kAudioSessionUnsupportedPropertyError;
 }
 
+OSStatus DispatchObservedAudioSessionPropertySize(
+        const LC32AudioToolboxCall &call, bool &handled) {
+    handled = true;
+    id session = SharedAVAudioSession();
+    if(!session) {
+        handled = false;
+        return kAudioSessionNotInitialized;
+    }
+
+    switch(SlotU32(call, 0)) {
+        case kAudioSessionProperty_OtherAudioIsPlaying: {
+            if(![session respondsToSelector:
+                    sel_registerName("isOtherAudioPlaying")]) {
+                break;
+            }
+            return WriteGuestU32(SlotU32(call, 1), sizeof(u32))
+                ? noErr : kAudio_ParamError;
+        }
+        case kAudioSessionProperty_CurrentHardwareOutputVolume: {
+            if(![session respondsToSelector:
+                    sel_registerName("outputVolume")]) {
+                break;
+            }
+            return WriteGuestU32(SlotU32(call, 1), sizeof(float))
+                ? noErr : kAudio_ParamError;
+        }
+        case kAudioSessionProperty_AudioRoute: {
+            if(!LegacyAudioRouteFromAVAudioSession(session)) break;
+            return WriteGuestU32(SlotU32(call, 1), sizeof(u32))
+                ? noErr : kAudio_ParamError;
+        }
+        default:
+            break;
+    }
+
+    handled = false;
+    return kAudioSessionUnsupportedPropertyError;
+}
+
+OSStatus DispatchAudioSessionGetPropertySize(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 2) || !SlotU32(call, 1))
+        return kAudio_ParamError;
+
+    bool handled = false;
+    const OSStatus observedStatus =
+        DispatchObservedAudioSessionPropertySize(call, handled);
+    if(handled) return observedStatus;
+
+    const OSStatus initializationStatus =
+        EnsureNativeAudioSessionInitialized();
+    if(initializationStatus != noErr) return initializationStatus;
+
+    const AudioSessionPropertyID property = SlotU32(call, 0);
+    UInt32 hostSize = 0;
+    const OSStatus status = AudioSessionGetPropertySize(property, &hostSize);
+    if(status != noErr) return status;
+
+    const u32 guestSize = IsAudioSessionObjectProperty(property)
+        ? static_cast<u32>(sizeof(u32)) : static_cast<u32>(hostSize);
+    if(!WriteGuestU32(SlotU32(call, 1), guestSize))
+        return kAudio_ParamError;
+    return noErr;
+}
+
 OSStatus DispatchAudioSessionGetProperty(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 3) || !SlotU32(call, 1))
@@ -4820,6 +4885,9 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioSessionGetProperty:
             return static_cast<u32>(
                 DispatchAudioSessionGetProperty(call));
+        case LC32AudioToolboxOpAudioSessionGetPropertySize:
+            return static_cast<u32>(
+                DispatchAudioSessionGetPropertySize(call));
         case LC32AudioToolboxOpAudioSessionSetActive:
             return static_cast<u32>(
                 DispatchAudioSessionSetActive(call));

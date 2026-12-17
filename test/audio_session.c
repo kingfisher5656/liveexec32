@@ -39,7 +39,55 @@ int main(void) {
                "(status=%d size=%u value=0x%08x)\n",
             roundTrip ? "PASS" : "FAIL", (int)getStatus,
             (unsigned)returnedSize, (unsigned)returnedCategory);
+
+        UInt32 catSize = 0;
+        OSStatus catSizeStatus = AudioSessionGetPropertySize(
+            kAudioSessionProperty_AudioCategory, &catSize);
+        const int catSizeOk = catSizeStatus == noErr &&
+            catSize == sizeof(UInt32);
+        passed &= catSizeOk;
+        printf("audio-session-get-property-size-category: %s "
+               "(status=%d size=%u)\n",
+            catSizeOk ? "PASS" : "FAIL", (int)catSizeStatus,
+            (unsigned)catSize);
     }
+
+    UInt32 propSize = 0;
+    OSStatus sizeStatus = AudioSessionGetPropertySize(
+        kAudioSessionProperty_OtherAudioIsPlaying, &propSize);
+    const int otherSizeOk = sizeStatus == noErr && propSize == sizeof(UInt32);
+    passed &= otherSizeOk;
+    printf("audio-session-get-property-size-other-audio: %s "
+           "(status=%d size=%u)\n",
+        otherSizeOk ? "PASS" : "FAIL", (int)sizeStatus, (unsigned)propSize);
+    if(otherSizeOk) {
+        UInt32 otherAudio = 0xdeadbeefu;
+        OSStatus otherStatus = AudioSessionGetProperty(
+            kAudioSessionProperty_OtherAudioIsPlaying, &propSize, &otherAudio);
+        const int otherGetOk = otherStatus == noErr &&
+            propSize == sizeof(UInt32) &&
+            (otherAudio == 0 || otherAudio == 1);
+        passed &= otherGetOk;
+        printf("audio-session-get-other-audio: %s "
+               "(status=%d size=%u value=%u)\n",
+            otherGetOk ? "PASS" : "FAIL", (int)otherStatus,
+            (unsigned)propSize, (unsigned)otherAudio);
+    }
+
+    UInt32 routeSize = 0;
+    OSStatus routeSizeStatus = AudioSessionGetPropertySize(
+        kAudioSessionProperty_AudioRoute, &routeSize);
+    if(routeSizeStatus == noErr) {
+        const int routeSizeOk = routeSize == sizeof(CFStringRef);
+        passed &= routeSizeOk;
+        printf("audio-session-get-property-size-route: %s (size=%u)\n",
+            routeSizeOk ? "PASS" : "FAIL", (unsigned)routeSize);
+    }
+
+    passed &= check_status("audio-session-get-property-size-null",
+        AudioSessionGetPropertySize(
+            kAudioSessionProperty_OtherAudioIsPlaying, NULL),
+        kAudio_ParamError);
 
     OSStatus invalidSizeStatus = AudioSessionSetProperty(
         kAudioSessionProperty_AudioCategory,

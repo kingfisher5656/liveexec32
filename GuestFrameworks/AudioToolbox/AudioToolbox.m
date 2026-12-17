@@ -2824,6 +2824,15 @@ OSStatus AudioSessionGetProperty(AudioSessionPropertyID property,
         LC32_AUDIO_U32((uintptr_t)outData));
 }
 
+OSStatus AudioSessionGetPropertySize(AudioSessionPropertyID property,
+                                     UInt32 *outDataSize) {
+    if(!outDataSize) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioSessionGetPropertySize,
+        LC32_AUDIO_U32(property),
+        LC32_AUDIO_U32((uintptr_t)outDataSize));
+}
+
 #pragma mark Audio File Services
 
 OSStatus AudioFileCreateWithURL(

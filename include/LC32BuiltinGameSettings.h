@@ -35,6 +35,11 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * follow the screen edges, and levels draw in the top-left corner.
      * On an iPad this is 320x480 (LC32BundleUsesShortPhoneCanvasOnPad). */
     {"com.chillingo.cuttherope", "LC32_ASPECT", "original"},
+    /* Doodle Fit 1.1.1 (SDK 6.1, 568h) lays out its background and buttons
+     * for a 320x568 phone screen (or classic 768x1024 iPad screen). On a
+     * modern full-screen phone canvas its background draws in the top-left
+     * corner over black and stretched bands. */
+    {"com.gamelion.doodlefit", "LC32_ASPECT", "original"},
     /* Monster Hunter Freedom Unite 1.00.11 draws its UI at a fixed 2 pixels
      * per unit. At 3x on a full-screen iPhone the text is tiny and so much of
      * the Terms of Use fits on a page that its glyphs overflow the game's
