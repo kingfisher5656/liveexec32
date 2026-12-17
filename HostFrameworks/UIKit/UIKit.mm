@@ -995,7 +995,9 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
          * hard-codes a 1024-point-wide iPad movie view. RoomBreak 4 enters
          * iPad mode only when CCDirector.winSize is 1024x768 at launch.
          * Ancient War 2 hard-codes a 1024x768 iPad view, video ad frame, and
-         * touch coordinate scaling. */
+         * touch coordinate scaling. Monsters, Inc. Run lays out its cocos2d
+         * iPad UI for a fixed 1024x768 screen and draws into a corner on
+         * larger iPads without the classic screen. */
         const bool knownClassic =
             [identifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [identifier isEqualToString:@"com.gameloft.9mm"] ||
@@ -1003,6 +1005,7 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
             [identifier isEqualToString:@"com.popcap.ios.ZumaHD"] ||
             [identifier isEqualToString:@"kr.gameday.RoomBreaknewGlobal"] ||
             [identifier isEqualToString:@"com.trinitigame.ancientwar2"] ||
+            [identifier isEqualToString:@"com.disney.MonstersRun"] ||
             ([identifier isEqualToString:@"com.epicgames.ZenGarden"] &&
              !LC32UIKitIPadScreenIsClassicHeight());
         bool classicAllowed;

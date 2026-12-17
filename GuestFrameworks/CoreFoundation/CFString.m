@@ -136,6 +136,30 @@ CFStringRef CFStringCreateWithCharactersNoCopy(
                                         numCharacters);
 }
 
+CFMutableStringRef CFStringCreateMutableWithExternalCharactersNoCopy(
+        CFAllocatorRef allocator, UniChar *chars, CFIndex numChars,
+        CFIndex capacity, CFAllocatorRef externalCharactersAllocator) {
+    /* Guest memory cannot be retained or deallocated by native CF. */
+    (void)externalCharactersAllocator;
+    if(!LC32CFStringValidLength(numChars) ||
+       !LC32CFStringValidLength(capacity) || numChars > capacity ||
+       (numChars && !chars)) return NULL;
+    CFMutableStringRef result = CFStringCreateMutable(allocator, 0);
+    if(result && numChars)
+        CFStringAppendCharacters(result, chars, numChars);
+    return result;
+}
+
+void CFStringSetExternalCharactersNoCopy(
+        CFMutableStringRef theString, UniChar *chars,
+        CFIndex length, CFIndex capacity) {
+    if(!theString || !LC32CFStringValidLength(length) ||
+       !LC32CFStringValidLength(capacity) || length > capacity ||
+       (length && !chars)) return;
+    [(NSMutableString *)theString setString:@""];
+    if(length) CFStringAppendCharacters(theString, chars, length);
+}
+
 CFStringRef CFStringCreateWithSubstring(CFAllocatorRef allocator,
                                         CFStringRef string,
                                         CFRange range) {

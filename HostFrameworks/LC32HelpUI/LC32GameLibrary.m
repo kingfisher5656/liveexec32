@@ -255,6 +255,8 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
                 isEqualToString:@"kr.gameday.RoomBreaknewGlobal"] ||
             [self.bundleIdentifier
                 isEqualToString:@"com.trinitigame.ancientwar2"] ||
+            [self.bundleIdentifier
+                isEqualToString:@"com.disney.MonstersRun"] ||
             ([self.bundleIdentifier isEqualToString:@"com.epicgames.ZenGarden"]
                 && !tallIPad);
         return classic

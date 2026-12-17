@@ -421,6 +421,35 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
             return graphicsFont ? LC32GuestObjectForOwnedHostObject(graphicsFont) : 0;
         }
 
+        case LC32CoreTextOpFontManagerRegisterGraphicsFont:
+        case LC32CoreTextOpFontManagerUnregisterGraphicsFont: {
+            if(!RequireCoreTextSlots(call, 2)) return 0;
+            CGFontRef font = SlotHostObject<CGFontRef>(call, 0);
+            const u32 guestError = SlotU32(call, 1);
+            if(!font || (guestError &&
+                    !WriteGuestValue(guestError, static_cast<u32>(0)))) {
+                return 0;
+            }
+            CFErrorRef error = nullptr;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            const bool result = opcode == LC32CoreTextOpFontManagerRegisterGraphicsFont
+                ? CTFontManagerRegisterGraphicsFont(
+                    font, guestError ? &error : nullptr)
+                : CTFontManagerUnregisterGraphicsFont(
+                    font, guestError ? &error : nullptr);
+#pragma clang diagnostic pop
+            if(guestError && error) {
+                const u32 guestErrorObject =
+                    LC32GuestObjectForOwnedHostObject(error);
+                if(!guestErrorObject ||
+                   !WriteGuestValue(guestError, guestErrorObject)) {
+                    return 0;
+                }
+            }
+            return result;
+        }
+
         case LC32CoreTextOpFontGetAscent:
         case LC32CoreTextOpFontGetDescent:
         case LC32CoreTextOpFontGetLeading:

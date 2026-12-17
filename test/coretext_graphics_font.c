@@ -210,6 +210,30 @@ int main(int argc, char **argv) {
     if(provider) CGDataProviderRelease(provider);
     if(!graphicsFont) return 3;
 
+    CFErrorRef regError = (CFErrorRef)(uintptr_t)0x1;
+    bool registered = CTFontManagerRegisterGraphicsFont(graphicsFont, &regError);
+    CFStringRef postScriptName = CGFontCopyPostScriptName(graphicsFont);
+    CTFontRef byName = postScriptName
+        ? CTFontCreateWithName(postScriptName, 18.25f, NULL) : NULL;
+    CFErrorRef unregError = (CFErrorRef)(uintptr_t)0x1;
+    bool unregistered = CTFontManagerUnregisterGraphicsFont(graphicsFont, &unregError);
+    CFErrorRef unregAgainError = NULL;
+    bool unregisteredAgain = CTFontManagerUnregisterGraphicsFont(
+        graphicsFont, &unregAgainError);
+    CFErrorRef nullError = (CFErrorRef)(uintptr_t)0x1;
+    bool nullRegistered = CTFontManagerRegisterGraphicsFont(NULL, &nullError);
+    int fontManagerPassed = registered && !regError && byName != NULL &&
+        unregistered && !unregError && !unregisteredAgain &&
+        unregAgainError != NULL && !nullRegistered && !nullError;
+    if(postScriptName) CFRelease(postScriptName);
+    if(byName) CFRelease(byName);
+    if(regError) CFRelease(regError);
+    if(unregError) CFRelease(unregError);
+    if(unregAgainError) CFRelease(unregAgainError);
+    if(nullError) CFRelease(nullError);
+    printf("coretext-font-manager-graphics-font: %s\n",
+        fontManagerPassed ? "PASS" : "FAIL");
+
     CFDictionaryRef attributes = CFDictionaryCreate(NULL, NULL, NULL, 0,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateWithAttributes(attributes);
@@ -250,5 +274,5 @@ int main(int argc, char **argv) {
     if(roundTrip) CFRelease(roundTrip);
     if(doubled) CFRelease(doubled);
     if(transformed) CFRelease(transformed);
-    return !passed || !copyPassed || layoutFailures;
+    return !fontManagerPassed || !passed || !copyPassed || layoutFailures;
 }

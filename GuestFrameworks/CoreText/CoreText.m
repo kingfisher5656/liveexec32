@@ -178,6 +178,20 @@ CGFontRef CTFontCopyGraphicsFont(CTFontRef font, CTFontDescriptorRef *attributes
     return result;
 }
 
+bool CTFontManagerRegisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!font) return false;
+    return LC32_CT_CALL(LC32CoreTextOpFontManagerRegisterGraphicsFont,
+        LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)error)) != 0;
+}
+
+bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error) {
+    if(error) *error = NULL;
+    if(!font) return false;
+    return LC32_CT_CALL(LC32CoreTextOpFontManagerUnregisterGraphicsFont,
+        LC32_CT_HOST(font), LC32_CT_U32((uintptr_t)error)) != 0;
+}
+
 CFStringRef CTFontCopyFamilyName(CTFontRef font) {
     return font ? (CFStringRef)LC32_CT_CALL(
         LC32CoreTextOpFontCopyFamilyName, LC32_CT_HOST(font)) : NULL;

@@ -96,6 +96,28 @@ int main(int argc, const char **argv) {
             [string characterAtIndex:0] == 'A' &&
             [string characterAtIndex:largeCount - 1] == 'A' + (largeCount - 1) % 26);
         [string release];
+
+        UniChar extA[] = {'H', 'e', 'l', 'l', 'o'};
+        UniChar extB[] = {'B', 'y', 'e'};
+        CFMutableStringRef ext = CFStringCreateMutableWithExternalCharactersNoCopy(
+            NULL, NULL, 0, 0, kCFAllocatorNull);
+        Check("cfstring-external-empty",
+            ext && CFStringGetLength(ext) == 0);
+        if(ext) {
+            CFStringSetExternalCharactersNoCopy(ext, extA, 5, 5);
+            Check("cfstring-external-set-first",
+                HasCharacters((NSString *)ext, extA, 5));
+            CFStringSetExternalCharactersNoCopy(ext, extB, 3, 3);
+            Check("cfstring-external-set-second",
+                HasCharacters((NSString *)ext, extB, 3));
+            CFRelease(ext);
+        }
+        CFMutableStringRef extInit = CFStringCreateMutableWithExternalCharactersNoCopy(
+            NULL, extA, 5, 5, kCFAllocatorNull);
+        Check("cfstring-external-init",
+            extInit && HasCharacters((NSString *)extInit, extA, 5));
+        if(extInit) CFRelease(extInit);
+
         printf("characters: %u checks, %u failures\n", checks, failures);
         return failures != 0;
     }
