@@ -32,6 +32,9 @@ void LC32NativeLegacyRotationAnnounceLandscapeSide(UIViewController *root,
     UIInterfaceOrientation to, UIInterfaceOrientation from);
 /* Re-run the device-orientation rotation after the allowed sides changed. */
 void LC32NativeLegacyRotationFollowDevice(void);
+/* Classic iPad screen, iPad held upright: give a landscape-only game's window
+ * (root or rootless) the launch turn the legacy startup did not give it. */
+void LC32NativeLegacyRotationFinishClassicIPadLaunchTurn(UIWindow *window);
 
 #ifdef __cplusplus
 }

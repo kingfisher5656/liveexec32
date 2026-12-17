@@ -3191,6 +3191,10 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         };
         if(rootView) holdCanvas(rootView, rootQuarter);
+        /* A landscape game's root still upright: its launch turn may be
+         * missing (LegacyRotation.mm decides). */
+        if(rootView && !rootQuarter)
+            LC32NativeLegacyRotationFinishClassicIPadLaunchTurn(window);
         /* A controller presented full screen: UIKit sizes its view to the
          * scene-sized window and places it through the content scale, so
          * RAGE HD's intro movie showed cropped in the top right corner. It
@@ -3263,6 +3267,9 @@ static bool LC32FitClassicIPadSceneWindow(UIWindow *window) {
                 holdCanvas(child, LC32TransformIsQuarterTurn(
                     LC32NativeViewTransform(child)));
             }
+            /* iPhone OS turned a rootless window's rotation client (Alien
+             * Space Retro's MainViewController) to the declared side. */
+            LC32NativeLegacyRotationFinishClassicIPadLaunchTurn(window);
         }
         CGAffineTransform affine = CGAffineTransformScale(
             CGAffineTransformMakeRotation(extra), scale, scale);
@@ -3348,6 +3355,40 @@ extern "C" void LC32UIKitRelayoutLegacyRootView(UIWindow *window) {
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window) {
     if(!window || !window.guest_selfOrNull ||
             !LC32GuestUsesClassicIPadScreen()) return;
+    LC32FitRootlessIPadWindow(window);
+}
+
+/* LegacyRotation.mm keeps a classic window on its landscape side when UIKit
+ * re-syncs it to the portrait scene (KeepsClassicIPadLandscapeSide), with a
+ * forced update for that side instead. For a root window that update also
+ * sizes the window to the scene; a rootless one (RAGE HD, Dungeon Defenders
+ * 2) kept the size the app switcher's snapshot gave it (639x1366 on a
+ * 12.9-inch iPad), so the game came back unscaled and cut off. Give it the
+ * scene's size, as the update UIKit asked for would have. */
+extern "C" void LC32UIKitRestoreClassicIPadWindowSize(UIWindow *window) {
+    if(!window || !window.guest_selfOrNull ||
+            !LC32GuestUsesClassicIPadScreen() || LC32IsKeyboardWindow(window))
+        return;
+    const CGRect scene = LC32WindowSceneBounds(window);
+    const CGRect bounds = LC32NativeViewBounds(window);
+    if(CGRectIsEmpty(scene) || CGSizeEqualToSize(bounds.size, scene.size))
+        return;
+    /* The snapshot changes only the width of the portrait scene. A window
+     * the game sized itself is sized in the guest's 768x1024 points and so
+     * has the scene's full height on no iPad bigger than that: left alone. */
+    if(fabs(bounds.size.height - scene.size.height) > 0.5 ||
+            scene.size.height <= scene.size.width) return;
+    LC32NativeSetViewBounds(window, CGRectMake(bounds.origin.x,
+        bounds.origin.y, scene.size.width, scene.size.height));
+    LC32NativeSetViewCenter(window, CGPointMake(CGRectGetMidX(scene),
+                                                CGRectGetMidY(scene)));
+    static int remaining = 10;
+    if(remaining > 0) {
+        remaining--;
+        fprintf(stderr, "LC32: classic iPad window %.0fx%.0f back to the "
+            "scene's %.0fx%.0f\n", bounds.size.width, bounds.size.height,
+            scene.size.width, scene.size.height);
+    }
     LC32FitRootlessIPadWindow(window);
 }
 
@@ -8980,6 +9021,124 @@ extern "C" bool LC32UIKitHostedStatusBarOrientationFollowsGuest(
         LC32RootlessGuestSetsStatusBarSide(guestKeyWindow);
 }
 
+/* Read by the guest -[UIApplication statusBarOrientation] hook. The classic
+ * iPad screen on an iPad held upright: a multitasking iPad keeps the scene
+ * portrait for a landscape-only game, while iPhone OS 3.2-7 always showed
+ * such a game on a landscape side and said so in statusBarOrientation.
+ * Gameloft's EAGLView maps touches by it (9mm, N.O.V.A. 3): told portrait,
+ * they dropped every tap on their sideways picture. Report the landscape
+ * side the game is shown on: the side it set itself (`guestSide`; 9mm flips
+ * its own picture and sets it), the side its window is turned to
+ * (LegacyRotation.mm keeps that side while the scene is portrait), the last
+ * landscape side the scene had, else its launch side. 0 while the scene is
+ * landscape (UIKit's answer is right then) and for every other game. Game
+ * threads get the last main-thread answer (LegacyRotation.mm refreshes it
+ * when the scene turns), or the side the game set since. The launch turn
+ * (LC32NativeLegacyRotationFinishClassicIPadLaunchTurn) takes its side from
+ * here too, so LC32_CLASSIC_IPAD_UPRIGHT_SIDE=0 turns off both. */
+#if LC32_UIKIT_COMPATIBILITY
+static std::atomic<long> LC32ClassicIPadUprightAnswer{0};
+static std::atomic<long> LC32ClassicIPadUprightLastSceneSide{0};
+#endif
+extern "C" long LC32UIKitClassicIPadUprightSide(UIWindow *guestKeyWindow,
+                                                long guestSide) {
+#if LC32_UIKIT_COMPATIBILITY
+    auto &answer = LC32ClassicIPadUprightAnswer;
+    auto &lastSceneSide = LC32ClassicIPadUprightLastSceneSide;
+    if(!pthread_main_np()) {
+        const long cached = answer.load();
+        return cached && UIInterfaceOrientationIsLandscape(
+                (UIInterfaceOrientation)guestSide) ? guestSide : cached;
+    }
+    static const bool disabled = [] {
+        const char *value = getenv("LC32_CLASSIC_IPAD_UPRIGHT_SIDE");
+        return value && value[0] == '0';
+    }();
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    if(disabled || !LC32GuestUsesClassicIPadScreen() ||
+            LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            !LC32NativeLegacyRotationEnabled() ||
+            !(declared & UIInterfaceOrientationMaskLandscape) ||
+            (declared & (UIInterfaceOrientationMaskPortrait |
+                         UIInterfaceOrientationMaskPortraitUpsideDown))) {
+        answer.store(0);
+        return 0;
+    }
+    UIWindowScene *scene = guestKeyWindow.windowScene;
+    if(!scene) {
+        for(UIScene *candidate in
+                UIApplication.sharedApplication.connectedScenes) {
+            if([candidate isKindOfClass:UIWindowScene.class]) {
+                scene = (UIWindowScene *)candidate;
+                break;
+            }
+        }
+    }
+    if(!scene) return answer.load();
+    const UIInterfaceOrientation sceneSide = scene.interfaceOrientation;
+    if(UIInterfaceOrientationIsLandscape(sceneSide)) {
+        lastSceneSide.store(sceneSide);
+        answer.store(0);
+        return 0;
+    }
+    /* Either landscape side: a lone UIInterfaceOrientation key named only
+     * the launch side, and the game may have turned to the other one with
+     * the iPad since (LegacyRotation.mm keeps it). */
+    auto shown = [](long side) {
+        return UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)side);
+    };
+    static const SEL windowSideGetter =
+        sel_registerName("_windowInterfaceOrientation");
+    const long windowSide = guestKeyWindow &&
+            [guestKeyWindow respondsToSelector:windowSideGetter]
+        ? ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(
+              guestKeyWindow, windowSideGetter)
+        : 0;
+    long side = 0;
+    if(shown(guestSide)) {
+        side = guestSide;
+    } else if(shown(windowSide)) {
+        side = windowSide;
+    } else if(shown(lastSceneSide.load())) {
+        side = lastSceneSide.load();
+    } else if(shown(LC32GuestInterfacePolicy().preferredOrientation)) {
+        side = LC32GuestInterfacePolicy().preferredOrientation;
+    } else {
+        /* The first landscape side the plist lists, as iOS launched it. */
+        id names = NSBundle.mainBundle.infoDictionary[
+            @"UISupportedInterfaceOrientations~ipad"];
+        if(![names isKindOfClass:NSArray.class])
+            names = NSBundle.mainBundle.infoDictionary[
+                @"UISupportedInterfaceOrientations"];
+        if([names isKindOfClass:NSArray.class]) {
+            for(id name in (NSArray *)names) {
+                if(![name isKindOfClass:NSString.class]) continue;
+                const long named = LC32InterfaceOrientationFromName(name);
+                if(shown(named)) {
+                    side = named;
+                    break;
+                }
+            }
+        }
+        if(!side) {
+            side = (declared & UIInterfaceOrientationMaskLandscapeRight)
+                ? UIInterfaceOrientationLandscapeRight
+                : UIInterfaceOrientationLandscapeLeft;
+        }
+    }
+    if(answer.exchange(side) != side) {
+        fprintf(stderr, "LC32: guest status bar orientation %ld on the "
+            "upright classic iPad screen\n", side);
+    }
+    return side;
+#else
+    (void)guestKeyWindow;
+    (void)guestSide;
+    return 0;
+#endif
+}
+
 /* Read by the guest -[UIDevice orientation] hook. Modern Combat 4 flips its
  * GL picture and movies by UIDevice.orientation inside a window that iOS 6/7
  * never rotated. On the fixed 568-point canvas the window itself is turned
@@ -9184,6 +9343,34 @@ static CGRect LC32DefaultInitialViewFrame(id self, SEL _cmd) {
         return wantsFullScreen ? bounds : applicationFrame;
     }
     return LC32OriginalDefaultInitialViewFrame(self, _cmd);
+}
+
+/* Leaving the app, iPadOS shrinks the scene for the app switcher's snapshot
+ * (639x1366 on a 12.9-inch iPad held upright) and gives the size back on
+ * return. A rootless classic-iPad window that UIKit leaves at its full size
+ * (N.O.V.A. 2 HD) no longer matched the shrunk scene, so its content scale
+ * was dropped, and nothing fitted it again on return because the window
+ * itself never changed size: the game came back as an unscaled 768x1024
+ * corner of the screen. Fit the game's windows again once it is active.
+ * LC32_CLASSIC_IPAD_KEEP_SIDE=0 turns this off with the rest of the
+ * leave-and-return handling (LegacyRotation.mm). */
+static void LC32RefitClassicIPadWindowsAfterReturn(void) {
+    static const bool disabled = [] {
+        const char *value = getenv("LC32_CLASSIC_IPAD_KEEP_SIDE");
+        return value && value[0] == '0';
+    }();
+    if(disabled || !LC32GuestUsesClassicIPadScreen()) return;
+    for(int64_t delay : {(int64_t)0, (int64_t)500}) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            for(UIScene *scene in
+                    UIApplication.sharedApplication.connectedScenes) {
+                if(![scene isKindOfClass:UIWindowScene.class]) continue;
+                for(UIWindow *window in ((UIWindowScene *)scene).windows)
+                    LC32UIKitFitClassicIPadWindow(window);
+            }
+        });
+    }
 }
 
 @interface UIWindow (LC32LegacyRootViewController)
@@ -9503,6 +9690,7 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 }
 
 + (void)lc32_applicationDidBecomeActive:(NSNotification *)notification {
+    LC32RefitClassicIPadWindowsAfterReturn();
     if(!LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32UIKitNativeFixedPhoneCanvasEnabled()) return;
     UIApplication *application =

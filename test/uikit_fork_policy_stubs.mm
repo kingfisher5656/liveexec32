@@ -32,6 +32,10 @@ extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *) {
     return false;
 }
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *) {}
+extern "C" void LC32UIKitRestoreClassicIPadWindowSize(UIWindow *) {}
+extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void) { return false; }
+extern "C" long LC32UIKitClassicIPadUprightSide(UIWindow *, long) { return 0; }
+extern "C" long LC32UIKitGuestRootlessStatusBarSide(void) { return 0; }
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void) {
     return 0;
 }

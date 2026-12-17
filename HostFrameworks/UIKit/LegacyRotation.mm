@@ -17,6 +17,8 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 @property(nonatomic) InitialBacking initialBacking;
 @property(nonatomic) CFTimeInterval initialPresentationDeadline;
 @property(nonatomic) BOOL sideResyncPending;
+@property(nonatomic) BOOL classicLaunchTurnPending;
+@property(nonatomic, weak) UIViewController *classicLaunchTurnController;
 @end
 @implementation LC32LegacyRotationState
 @end
@@ -40,7 +42,9 @@ extern "C" bool LC32FullScreenRootlessHostingActive(void);
 extern "C" bool LC32UIKitKeepsLegacyScenePortrait(void);
 extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(UIViewController *controller);
 extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window);
+extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
+extern "C" void LC32UIKitRestoreClassicIPadWindowSize(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
 extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     UIWindow *window, UIViewController *client, void (^rotate)(void));
@@ -525,6 +529,43 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
     } @finally {
         activeRequest = request.previous;
     }
+}
+
+// The classic iPad screen on an iPad held upright: a multitasking iPad keeps
+// the scene portrait for a landscape-only game, so the legacy startup turned
+// the window to the game's side inside that scene (UpdateWindow). Whenever
+// UIKit recomputes the scene's metrics (leaving the app, for the app
+// switcher's snapshots) it brings each window back to the scene's
+// orientation: the root view stood upright, the game was told it was
+// portrait and laid its picture out for that, and nothing turned it back on
+// return. iPhone OS never showed a landscape-only app portrait; the window
+// keeps its landscape side. Only a portrait side UIKit asks for is refused:
+// a turn to a landscape side (the iPad turned sideways) and a turn
+// LegacyRotation asks for itself, after the game accepted it, go through.
+// LC32_CLASSIC_IPAD_KEEP_SIDE=0 turns this off.
+bool KeepsClassicIPadLandscapeSide(UIWindow *window,
+        UIInterfaceOrientation orientation) {
+    static const bool disabled = [] {
+        const char *value = getenv("LC32_CLASSIC_IPAD_KEEP_SIDE");
+        return value && value[0] == '0';
+    }();
+    if(disabled || !startupFinished || !pthread_main_np() ||
+            !UIInterfaceOrientationIsPortrait(orientation) ||
+            !LC32UIKitGuestGetsClassicIPadScreen()) return false;
+    if(activeRequest && activeRequest->window == window) return false;
+    // UIKit.mm's reading of the plist: a lone UIInterfaceOrientation key
+    // (Prince of Persia Classic HD) is that side only, where
+    // DeclaredOrientations() allows every side but upside down. That key
+    // named only the launch side; the game may have turned to the other
+    // landscape side with the iPad since, and keeps that one.
+    const UIInterfaceOrientationMask declared =
+        LC32UIKitGuestDeclaredOrientations();
+    if(!(declared & UIInterfaceOrientationMaskLandscape) ||
+            (declared & (UIInterfaceOrientationMaskPortrait |
+                         UIInterfaceOrientationMaskPortraitUpsideDown)) ||
+            !UIInterfaceOrientationIsLandscape(WindowOrientation(window)))
+        return false;
+    return ControllerForWindow(window, true) != nil;
 }
 
 bool WindowIsRotating(UIWindow *window) {
@@ -1122,6 +1163,71 @@ extern "C" void LC32FinishNativeLegacyRotationStartup(void) {
     }
 }
 
+// The classic iPad screen on an iPad held upright. The legacy startup gives
+// a landscape-only game's window its launch side inside the portrait scene
+// (UpdateWindow), but not while the game is presenting (Time Tangle's Unity
+// logo movies), and not on the side the plist names when it lists no
+// supported sides (Prince of Persia Classic HD and Alien Space Retro have
+// only UIInterfaceOrientation; PreferredOrientation() then picked the
+// portrait status bar, which a root controller refused and a rootless
+// window's rotation client never got). No scene turn follows on an upright
+// iPad, so the window stayed portrait and the game laid out its landscape
+// screen on an upright 768x1024 view, cut off at the sides. UIKit.mm calls
+// this whenever it fits such a window with its root view upright, or a
+// rootless one; once nothing is presented, the window is turned to the side
+// the game is shown on (LC32UIKitClassicIPadUprightSide), once per controller.
+// LC32_CLASSIC_IPAD_KEEP_SIDE=0 turns this off too.
+extern "C" long LC32UIKitClassicIPadUprightSide(UIWindow *guestKeyWindow,
+                                                long guestSide);
+extern "C" long LC32UIKitGuestRootlessStatusBarSide(void);
+extern "C" void LC32NativeLegacyRotationFinishClassicIPadLaunchTurn(
+        UIWindow *window) {
+    static const bool disabled = [] {
+        const char *value = getenv("LC32_CLASSIC_IPAD_KEEP_SIDE");
+        return value && value[0] == '0';
+    }();
+    if(disabled || !window || !startupFinished || !pthread_main_np() ||
+            !LC32NativeLegacyRotationEnabled() ||
+            !LC32UIKitGuestGetsClassicIPadScreen())
+        return;
+    UIViewController *controller = ControllerForWindow(window, true);
+    if(!controller || NativePresented(controller)) return;
+    LC32LegacyRotationState *state = WindowState(window);
+    if(state.classicLaunchTurnController == controller ||
+            state.classicLaunchTurnPending) return;
+    const UIInterfaceOrientationMask declared =
+        LC32UIKitGuestDeclaredOrientations();
+    if(!(declared & UIInterfaceOrientationMaskLandscape) ||
+            (declared & (UIInterfaceOrientationMaskPortrait |
+                         UIInterfaceOrientationMaskPortraitUpsideDown)) ||
+            !UIInterfaceOrientationIsPortrait(
+                window.windowScene.interfaceOrientation) ||
+            UIInterfaceOrientationIsLandscape(WindowOrientation(window)))
+        return;
+    state.classicLaunchTurnPending = YES;
+    __weak UIWindow *weakWindow = window;
+    __weak UIViewController *weakController = controller;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *target = weakWindow;
+        if(!target) return;
+        LC32LegacyRotationState *targetState = WindowState(target);
+        targetState.classicLaunchTurnPending = NO;
+        UIViewController *owner = weakController;
+        if(!owner || ControllerForWindow(target, true) != owner ||
+                NativePresented(owner) ||
+                UIInterfaceOrientationIsLandscape(WindowOrientation(target)))
+            return;
+        const UIInterfaceOrientation side = (UIInterfaceOrientation)
+            LC32UIKitClassicIPadUprightSide(target,
+                LC32UIKitGuestRootlessStatusBarSide());
+        if(!UIInterfaceOrientationIsLandscape(side)) return;
+        targetState.classicLaunchTurnController = owner;
+        fprintf(stderr, "LC32: classic iPad window turned to the game's "
+            "side %ld held upright\n", (long)side);
+        UpdateWindow(target, side, false);
+    });
+}
+
 @interface UIViewController (LC32NativeLegacyRotation)
 - (void)lc32_rotationViewDidMoveToWindow:(UIWindow *)window shouldAppearOrDisappear:(BOOL)appear;
 - (void)lc32_rotationWindow:(UIWindow *)window willRotateToInterfaceOrientation:(UIInterfaceOrientation)orientation
@@ -1319,6 +1425,22 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
 }
 - (void)lc32_updateToInterfaceOrientation:(UIInterfaceOrientation)orientation
         duration:(NSTimeInterval)duration force:(BOOL)force {
+    const bool keptSide = KeepsClassicIPadLandscapeSide(self, orientation);
+    if(keptSide) {
+        static int remaining = 10;
+        if(remaining > 0) {
+            remaining--;
+            fprintf(stderr, "LC32: classic iPad window keeps landscape side %ld "
+                "(asked for %ld, scene %ld)\n", (long)WindowOrientation(self),
+                (long)orientation, (long)self.windowScene.interfaceOrientation);
+        }
+        // Still the scene's update, which also sizes the window to the
+        // scene (the app switcher shrinks it and gives the size back): lay
+        // the window out again for the side it keeps. A forced update for
+        // the current side sends the game no rotation callbacks.
+        orientation = WindowOrientation(self);
+        force = YES;
+    }
     // Scene-owned windows do not run the old backing update as part of their
     // view rotation. Sync its extent before resizing the client and its root
     // transform afterwards, including a same-orientation scene-size change.
@@ -1337,6 +1459,17 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         : UIInterfaceOrientationUnknown;
     [self lc32_updateToInterfaceOrientation:orientation duration:duration force:force];
     if(legacy) ((void (*)(id, SEL))objc_msgSend)(self, refresh);
+    // The forced update for the kept side does not size a rootless window to
+    // the scene again after the app switcher shrank it (UIKit.mm).
+    if(keptSide) LC32UIKitRestoreClassicIPadWindowSize(self);
+    // Game threads read the guest status bar side from the last main-thread
+    // answer (UIKit.mm): bring it up to date for the side the window keeps,
+    // and to none once the scene is landscape.
+    if(pthread_main_np() && LC32UIKitGuestGetsClassicIPadScreen() &&
+            (keptSide || UIInterfaceOrientationIsLandscape(
+                self.windowScene.interfaceOrientation)))
+        LC32UIKitClassicIPadUprightSide(self,
+            LC32UIKitGuestRootlessStatusBarSide());
     // Without a rotation client UIKit turned nothing, not even the window.
     LC32UIKitSyncLegacyPortraitWindow(self, backingController != nil);
     if(rotating && WindowOrientation(self) != orientation)
@@ -1358,6 +1491,21 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
 - (void)lc32_setRotatableClient:(UIViewController *)client
         toOrientation:(UIInterfaceOrientation)orientation updateStatusBar:(BOOL)updateStatusBar
         duration:(NSTimeInterval)duration force:(BOOL)force isRotating:(BOOL)rotating {
+    // The same scene re-sync also comes without a metrics update: when a
+    // window above the game goes away (Prince of Persia Classic HD's Game
+    // Center alert), the game window becomes key again and UIKit turns its
+    // root to the scene's side. Keep the landscape side here too.
+    if(client && client == ControllerForWindow(self, true) &&
+            KeepsClassicIPadLandscapeSide(self, orientation)) {
+        static int remaining = 10;
+        if(remaining > 0) {
+            remaining--;
+            fprintf(stderr, "LC32: classic iPad root keeps landscape side %ld "
+                "(asked for %ld)\n", (long)WindowOrientation(self),
+                (long)orientation);
+        }
+        orientation = WindowOrientation(self);
+    }
     LC32UIKitKeepPresentedPhoneCanvasTurn(self, client, ^{
         [self lc32_setRotatableClient:client toOrientation:orientation
             updateStatusBar:updateStatusBar duration:duration force:force isRotating:rotating];
@@ -1535,4 +1683,5 @@ extern "C" void LC32NativeLegacyRotationDidRotate(UIViewController *,
 extern "C" void LC32NativeLegacyRotationAnnounceLandscapeSide(UIViewController *,
     UIInterfaceOrientation, UIInterfaceOrientation) {}
 extern "C" void LC32NativeLegacyRotationFollowDevice(void) {}
+extern "C" void LC32NativeLegacyRotationFinishClassicIPadLaunchTurn(UIWindow *) {}
 #endif // LC32_UIKIT_COMPATIBILITY

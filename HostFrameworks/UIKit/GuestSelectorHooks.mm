@@ -387,6 +387,8 @@ static std::atomic<long> LC32GuestRootlessStatusBarOrientation{0};
 @end
 
 extern "C" long LC32UIKitLandscapeLaunchStatusBarOrientation(void);
+extern "C" long LC32UIKitClassicIPadUprightSide(UIWindow *guestKeyWindow,
+                                                long guestSide);
 // UIKit.mm: turn the game's window to a new side it set (see
 // LC32UIKitRootlessStatusBarOrientationFollowsGuest).
 extern "C" void LC32UIKitGuestStatusBarSideChanged(UIWindow *keyWindow);
@@ -639,6 +641,9 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
     const long rootlessSide = LC32GuestRootlessStatusBarOrientation.load();
     if(rootlessSide && LC32GuestRootlessStatusBarGate())
         return (UIInterfaceOrientation)rootlessSide;
+    if(const long upright = LC32UIKitClassicIPadUprightSide(
+            (UIWindow *)LC32LoadGuestKeyWindow(), rootlessSide))
+        return (UIInterfaceOrientation)upright;
     if(const long launchSide = LC32UIKitLandscapeLaunchStatusBarOrientation())
         return (UIInterfaceOrientation)launchSide;
     const SEL original = @selector(statusBarOrientation);
