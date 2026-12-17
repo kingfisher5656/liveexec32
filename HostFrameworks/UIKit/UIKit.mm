@@ -1694,8 +1694,10 @@ bool LC32WindowUsesRootlessPhoneCanvas(UIWindow *window) {
     return window && window.guest_selfOrNull &&
         LC32GetGuestExecutableSDKVersion() < 0x80000 &&
         LC32GuestUsesFixedLandscapePhoneCanvas() &&
-        [LC32NativeWindowRootViewController(window)
-            isKindOfClass:LC32LegacyWindowRootController.class];
+        ([LC32NativeWindowRootViewController(window)
+            isKindOfClass:LC32LegacyWindowRootController.class] ||
+         [objc_getAssociatedObject(
+             window, LC32HideLegacyDirectGuestWindowRootKey) boolValue]);
 }
 
 void LC32RestoreRootlessRendererAutoresizing(UIWindow *window) {
@@ -1725,7 +1727,11 @@ void LC32PreserveRootlessRendererAutoresizing(
             !LC32GuestUsesFixedLandscapePhoneCanvas()) return;
     UIViewController *root = LC32NativeWindowRootViewController(window);
     if(installingSyntheticRoot ? root != nil
-            : ![root isKindOfClass:LC32LegacyWindowRootController.class]) return;
+            : (![root isKindOfClass:LC32LegacyWindowRootController.class] &&
+               ![objc_getAssociatedObject(
+                   window, LC32HideLegacyDirectGuestWindowRootKey) boolValue])) {
+        return;
+    }
 
     NSMapTable<UIView *, LC32LegacyRendererAutoresizingState *> *saved =
         objc_getAssociatedObject(
@@ -4657,7 +4663,8 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     const UIInterfaceOrientation orientation =
         UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)gameSide)
             ? (UIInterfaceOrientation)gameSide
-        : rootlessPhoneCanvas ? LC32LegacyTargetOrientation(nativeRoot)
+        : (rootlessPhoneCanvas && !directRootState.boolValue)
+            ? LC32LegacyTargetOrientation(nativeRoot)
         : LC32GuestInterfacePolicy().preferredOrientation;
     CGFloat angle;
     if(portraitRootlessWindow) {
@@ -4727,6 +4734,9 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     objc_setAssociatedObject(
         window, LC32LegacyDirectWindowAppliedSublayerTransformKey,
         desiredValue, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    /* Bars beside the scaled 320x480/568 GL canvas show the guest window's
+     * own background (white in MainWindow.nib archives such as Real Racing). */
+    LC32BlackenWindowBackground(window);
     /* A scene-sized window stands in for the turned portrait panel of iOS 7:
      * it follows the scene's side, and the game flips its own picture for
      * the other side (9mm). So does a window at the fixed canvas size when
@@ -9607,6 +9617,11 @@ static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
         window.guest_selfOrNull && LC32GuestUsesFixedLandscapePhoneCanvas()
             ? LC32LegacyContainerForWindow(window) : nil;
     if([container restoreGuestContentView:subview]) return;
+    if(!LC32PostponedNibAdoptionDone &&
+            objc_getAssociatedObject(window, &LC32PostponedNibAdoptionKey) &&
+            !LC32NativeWindowRootViewController(window)) {
+        LC32PreserveRootlessRendererAutoresizing(window, true);
+    }
     const bool nibGLRoot = LC32IsPostponedNibGLRoot(window, subview);
     LC32OriginalWindowAddSubview(self, _cmd, subview);
     if(nibGLRoot) LC32FitPostponedNibGLRoot(window, subview);
@@ -10214,6 +10229,8 @@ u32 LC32_UIKit_GetWindowRootViewController(
     UIViewController *controller;
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32UIKitLegacyCompatibilityEnabled() ||
+            LC32UIKitLegacyIPadCanvasEnabled() ||
+            LC32UIKitNativeFixedPhoneCanvasEnabled() ||
             LC32LegacyContainerForWindow(window)) {
         NSNumber *legacyDirectRootState = objc_getAssociatedObject(
             window, LC32HideLegacyDirectGuestWindowRootKey);
@@ -10262,6 +10279,10 @@ void LC32_UIKit_SetWindowRootViewController(
             window, LC32HideLegacyDirectGuestWindowRootKey,
             legacyDirectRootState,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if(legacyDirectRootState.boolValue) {
+            LC32PreserveRootlessRendererAutoresizing(
+                window, LC32NativeWindowRootViewController(window) == nil);
+        }
         const bool needsImmediatePhoneCanvas =
             LC32WindowNeedsImmediateLegacyPhoneCanvas(
                 window, controller);
