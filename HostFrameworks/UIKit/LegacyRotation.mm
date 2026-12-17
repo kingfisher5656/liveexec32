@@ -413,10 +413,22 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
             LC32NativeLegacyRotationCanCallGuest() &&
             LC32UIKitPortraitCanvasTurnsController(window, controller))
         return;
+    // On a fixed portrait phone canvas, once the window and its scene are
+    // already settled in the requested orientation, UpdateWindow performs no
+    // rotation. Skip the pre/post _updateTransformLayer backing refreshes so
+    // FaceUp/landscape -> portrait sensor returns (e.g. Fly2theMoon) do not
+    // stretch the scaled 320x480/320x568 window to the full scene height and
+    // snap it back, while still delivering legacy shouldAutorotate queries.
+    const bool settledPortraitCanvasSameOrientation =
+        !initialOnly && !initializing &&
+        WindowOrientation(window) == orientation &&
+        window.windowScene.interfaceOrientation == orientation &&
+        LC32UIKitFixedPortraitPhoneCanvasSize(nullptr);
     // Synchronize the portrait window extent before a guest rotation callback
     // sizes its renderer from UIScreen. Resizing afterwards applies the same
     // scene-size delta a second time through the view's autoresizing mask.
-    ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
+    if(!settledPortraitCanvasSameOrientation)
+        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
     if(!LC32NativeLegacyRotationCanCallGuest()) return;
     if(NativePresented(controller)) return;
     if(initialOnly && !initializing) return;
@@ -472,13 +484,19 @@ void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
                 activeRequest = request.previous;
             }
         }
-        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
+        if(!(settledPortraitCanvasSameOrientation &&
+                WindowOrientation(window) == orientation &&
+                window.windowScene.interfaceOrientation == orientation))
+            ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
         return;
     }
     // A NO may still have queued a renderer-owned turn. Do not rotate the
     // controller before giving the game that choice.
     if(!accepted) {
-        ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
+        if(!(settledPortraitCanvasSameOrientation &&
+                WindowOrientation(window) == orientation &&
+                window.windowScene.interfaceOrientation == orientation))
+            ((void (*)(id, SEL))objc_msgSend)(window, sel_registerName("_updateTransformLayer"));
         return;
     }
     RotationRequest request{window, controller, orientation, accepted, activeRequest};
@@ -1525,13 +1543,22 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         UIWindow *previous = configuringLegacyWindow;
         if(LC32UIKitClassicIPadWindowOwnsOrientation(self))
             configuringLegacyWindow = self;
-        @try {
-            [self lc32_configureRootLayer:root sceneTransformLayer:scene
-                transformLayer:transform];
-        } @finally {
-            configuringLegacyWindow = previous;
+        const bool portraitCanvas = LC32UIKitFixedPortraitPhoneCanvasSize(nullptr);
+        if(portraitCanvas) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
         }
-        LC32RefitPortraitPhoneCanvasWindowNow(self);
+        @try {
+            @try {
+                [self lc32_configureRootLayer:root sceneTransformLayer:scene
+                    transformLayer:transform];
+            } @finally {
+                configuringLegacyWindow = previous;
+            }
+            LC32RefitPortraitPhoneCanvasWindowNow(self);
+        } @finally {
+            if(portraitCanvas) [CATransaction commit];
+        }
         LC32UIKitWindowLayersRebuilt(self);
         return;
     }
@@ -1540,49 +1567,53 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
     // landscape backing bounds, leaving that client sideways and clipped.
     // Select UIKit's original backing-layer setup only inside this operation;
     // the scene must still own orientation requests and events everywhere else.
-    UIWindow *previous = configuringLegacyWindow;
-    configuringLegacyWindow = self;
+    const BackingGeometry oldRoot(root), oldScene(scene);
+    BackingGeometry newRoot(root), newScene(scene);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     @try {
-        const BackingGeometry oldRoot(root), oldScene(scene);
-        BackingGeometry newRoot(root), newScene(scene);
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
+        UIWindow *previous = configuringLegacyWindow;
+        configuringLegacyWindow = self;
         @try {
             [self lc32_configureRootLayer:root sceneTransformLayer:scene transformLayer:transform];
-            // A scene host may discard its CAContext root layer's transform.
-            // Express the same mapping below that boundary instead: publish an
-            // upright root extent and carry its transform on the existing child.
-            // This preserves the legacy window/view coordinate system, including
-            // hit testing, without depending on the host's root-transform policy.
-            CGAffineTransform rotation = root.affineTransform;
-            if(!CGAffineTransformIsIdentity(rotation)) {
-                CGRect frame = root.frame;
-                CGPoint position = [root convertPoint:scene.position toLayer:root.superlayer];
-                scene.affineTransform = CGAffineTransformConcat(scene.affineTransform, rotation);
-                root.affineTransform = CGAffineTransformIdentity;
-                root.bounds = (CGRect){CGPointZero, frame.size};
-                root.frame = frame;
-                scene.position = CGPointMake(position.x - frame.origin.x,
-                    position.y - frame.origin.y);
-            }
-            newRoot = BackingGeometry(root);
-            newScene = BackingGeometry(scene);
-            oldRoot.apply(root);
-            oldScene.apply(scene);
         } @finally {
-            [CATransaction commit];
+            configuringLegacyWindow = previous;
         }
-        // UIKit's intermediate root rotation is only a coordinate-system
-        // change. Animate from the previously published geometry to the final
-        // rebased geometry, never from that temporary portrait-layer setup.
-        // Keep the caller's animation timing and disabled-actions policy.
-        newRoot.apply(root);
-        newScene.apply(scene);
-        PresentInitialBacking(self, scene);
+        // A scene host may discard its CAContext root layer's transform.
+        // Express the same mapping below that boundary instead: publish an
+        // upright root extent and carry its transform on the existing child.
+        // This preserves the legacy window/view coordinate system, including
+        // hit testing, without depending on the host's root-transform policy.
+        CGAffineTransform rotation = root.affineTransform;
+        if(!CGAffineTransformIsIdentity(rotation)) {
+            CGRect frame = root.frame;
+            CGPoint position = [root convertPoint:scene.position toLayer:root.superlayer];
+            scene.affineTransform = CGAffineTransformConcat(scene.affineTransform, rotation);
+            root.affineTransform = CGAffineTransformIdentity;
+            root.bounds = (CGRect){CGPointZero, frame.size};
+            root.frame = frame;
+            scene.position = CGPointMake(position.x - frame.origin.x,
+                position.y - frame.origin.y);
+        }
+        newRoot = BackingGeometry(root);
+        newScene = BackingGeometry(scene);
+        oldRoot.apply(root);
+        oldScene.apply(scene);
+        // Re-fit a fixed portrait phone canvas inside this disabled-actions
+        // transaction before it commits, so UIKit's intermediate scene-sized
+        // window bounds (e.g. 320x694) are never published separately from
+        // the 320x480/320x568 restore.
+        LC32RefitPortraitPhoneCanvasWindowNow(self);
     } @finally {
-        configuringLegacyWindow = previous;
+        [CATransaction commit];
     }
-    LC32RefitPortraitPhoneCanvasWindowNow(self);
+    // UIKit's intermediate root rotation is only a coordinate-system
+    // change. Animate from the previously published geometry to the final
+    // rebased geometry, never from that temporary portrait-layer setup.
+    // Keep the caller's animation timing and disabled-actions policy.
+    newRoot.apply(root);
+    newScene.apply(scene);
+    PresentInitialBacking(self, scene);
 }
 - (BOOL)lc32_windowOwnsInterfaceOrientation {
     return configuringLegacyWindow == self || [self lc32_windowOwnsInterfaceOrientation];
