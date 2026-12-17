@@ -414,8 +414,13 @@ extern "C" void LC32UIKitModernCanvasWindowSetRootViewController(
     LC32SyncModernCanvasRootView(window);
 }
 
+static __weak UIWindow *LastGuestWindow = nil;
+
 /* The game made a window key: it is the game's. */
 extern "C" void LC32UIKitModernCanvasGuestMadeKey(UIWindow *window) {
+    if([window isKindOfClass:UIWindow.class] && !IsBackdrop(window)) {
+        LastGuestWindow = window;
+    }
     if(!IsCandidateWindow(window)) return;
     MarkGuestWindow(window);
     LC32UIKitFitModernCanvasWindow(window);
@@ -474,7 +479,14 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
 
 /* The backdrops are the lowest windows, so one would be the first entry of
  * UIApplication.windows, which engines and ad SDKs take as the app's window
- * to present from. Keep them out of the game's view. */
+ * to present from. Keep them out of the game's view.
+ *
+ * Also preserve the most recent live guest window if iOS 13+ disconnects the
+ * UIWindowScene while closing or backgrounding the app. Pre-UIScene iOS kept
+ * the app's window in UIApplication.windows until exit; legacy games with an
+ * active display link or timer (e.g. Real Racing's -[EAGLView UpdateUI]) call
+ * [[[UIApplication sharedApplication] windows] objectAtIndex:0] without a
+ * count check and otherwise throw NSRangeException during app close. */
 @interface UIApplication (LC32ModernPhoneCanvas)
 - (NSArray<UIWindow *> *)lc32_modernCanvasWindows;
 @end
@@ -494,9 +506,33 @@ extern "C" void LC32UIKitModernCanvasWindowInitialized(UIWindow *window) {
         ^BOOL(UIWindow *window, NSUInteger, BOOL *) {
             return IsBackdrop(window);
         }];
-    if(!backdrops.count) return windows;
-    NSMutableArray<UIWindow *> *visible = [windows mutableCopy];
-    [visible removeObjectsAtIndexes:backdrops];
+    NSArray<UIWindow *> *visible = windows;
+    if(backdrops.count) {
+        NSMutableArray<UIWindow *> *filtered = [windows mutableCopy];
+        [filtered removeObjectsAtIndexes:backdrops];
+        visible = filtered;
+    }
+    if(visible.count) {
+        UIWindow *current = LastGuestWindow;
+        if(!current || ![visible containsObject:current]) {
+            for(UIWindow *window in visible) {
+                if(window.guest_selfOrNull) {
+                    LastGuestWindow = window;
+                    break;
+                }
+            }
+        }
+        return visible;
+    }
+    UIWindow *fallback = LastGuestWindow;
+    if(fallback) {
+        UIWindowScene *scene = fallback.windowScene;
+        if(!scene ||
+                scene.activationState == UISceneActivationStateUnattached ||
+                ![self.connectedScenes containsObject:scene]) {
+            return @[fallback];
+        }
+    }
     return visible;
 }
 @end
