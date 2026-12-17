@@ -1411,6 +1411,35 @@ bool LC32WindowNeedsLegacyPhoneCanvas(
            fabs(contentLong - 480) < epsilon;
 }
 
+bool LC32WindowHasVisibleDirectEAGLSubview(UIWindow *window, UIView *excluding) {
+    Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    if(!window || !eaglLayerClass) return false;
+    for(UIView *subview in LC32NativeViewSubviews(window)) {
+        if(subview == excluding || LC32NativeViewHidden(subview)) continue;
+        CALayer *layer = LC32NativeViewLayer(subview);
+        if(layer && [layer isKindOfClass:eaglLayerClass]) return true;
+    }
+    return false;
+}
+
+bool LC32IsHiddenBookkeepingDirectRoot(
+        UIWindow *window, UIViewController *controller) {
+    UIView *contentView = nil;
+    if(!LC32NativeViewIfLoaded(controller, &contentView) ||
+            !LC32NativeViewHidden(contentView)) {
+        return false;
+    }
+    UIView *superview = LC32NativeViewSuperview(contentView);
+    if(superview == window) return true;
+    /* Real Racing 2 1.0.0 adds EAGLView directly to UIWindow, hides
+     * GameViewController.view without adding it to the window, and then calls
+     * setRootViewController:. Wrapping that hidden controller in a canvas
+     * container leaves EAGLView as a direct window child and resizes it to the
+     * full scene, re-running layoutSubviews/Construct() and corrupting heap. */
+    return superview == nil &&
+        LC32WindowHasVisibleDirectEAGLSubview(window, contentView);
+}
+
 bool LC32WindowNeedsImmediateLegacyPhoneCanvas(
         UIWindow *window, UIViewController *controller) {
     if(!window || !window.guest_selfOrNull || !controller ||
@@ -1421,10 +1450,7 @@ bool LC32WindowNeedsImmediateLegacyPhoneCanvas(
 
     if(!LC32GuestUsesFixedLandscapePhoneCanvas()) return false;
 
-    UIView *contentView = nil;
-    if(LC32NativeViewIfLoaded(controller, &contentView) &&
-            LC32NativeViewHidden(contentView) &&
-            LC32NativeViewSuperview(contentView) == window) return false;
+    if(LC32IsHiddenBookkeepingDirectRoot(window, controller)) return false;
 
     /* Unattached roots still need their fixed portrait surface isolated
      * before UIKit creates and lays out the renderer. */
@@ -1447,10 +1473,7 @@ NSNumber *LC32LegacyDirectGuestRootStateForAssignment(
     }
     if(LC32NativeApplicationState() == UIApplicationStateActive) return nil;
 
-    UIView *contentView = nil;
-    if(!LC32NativeViewIfLoaded(controller, &contentView) ||
-            !LC32NativeViewHidden(contentView) ||
-            LC32NativeViewSuperview(contentView) != window) return nil;
+    if(!LC32IsHiddenBookkeepingDirectRoot(window, controller)) return nil;
 
     /* Main-nib games can archive a hidden bookkeeping controller alongside
      * their real renderer as direct UIWindow children, then assign that
@@ -2413,13 +2436,50 @@ void LC32FitTurnedRootlessWindowPlacement(
 bool LC32FitPresentedViewInTurnedRootlessWindow(UIView *view) {
     UIWindow *window = LC32NativeViewWindow(view);
     UIView *container = LC32NativeViewSuperview(view);
-    LC32LegacyRootlessWindowPlacement placement;
-    if(!window || !container || !LC32WindowUsesRootlessPhoneCanvas(window) ||
-            !LC32ReadRootlessWindowPlacement(window, placement) ||
-            placement.yielded) return false;
-    CGAffineTransform turn = placement.appliedTransform;
-    if(!LC32TransformNearlyEquals(LC32NativeViewTransform(window), turn))
+    if(!window || !container || !LC32WindowUsesRootlessPhoneCanvas(window))
         return false;
+    LC32LegacyRootlessWindowPlacement placement;
+    const bool hasPlacement =
+        LC32ReadRootlessWindowPlacement(window, placement) &&
+        !placement.yielded;
+    CALayer *windowLayer = LC32NativeViewLayer(window);
+    NSValue *appliedSublayer = objc_getAssociatedObject(
+        window, LC32LegacyDirectWindowAppliedSublayerTransformKey);
+    bool sublayerScaled = false;
+    if(appliedSublayer && windowLayer) {
+        CATransform3D appliedTransform;
+        [appliedSublayer getValue:&appliedTransform
+                             size:sizeof(appliedTransform)];
+        sublayerScaled = CATransform3DEqualToTransform(
+            windowLayer.sublayerTransform, appliedTransform);
+    }
+    CGAffineTransform turn = CGAffineTransformIdentity;
+    if(hasPlacement) {
+        turn = placement.appliedTransform;
+        if(!LC32TransformNearlyEquals(LC32NativeViewTransform(window), turn))
+            return false;
+    } else if(sublayerScaled &&
+            LC32TransformNearlyEquals(LC32NativeViewTransform(window),
+                CGAffineTransformIdentity)) {
+        CGFloat ancestorAngle = 0;
+        if(LC32LegacyWindowAncestorRotation(windowLayer, ancestorAngle) &&
+                fabs(sin(ancestorAngle)) > 0.5) {
+            turn = CGAffineTransformMakeRotation(ancestorAngle);
+        } else if(LC32NativeViewBounds(window).size.height >
+                LC32NativeViewBounds(window).size.width) {
+            const UIInterfaceOrientation orientation =
+                LC32WindowIsPortraitHostedLandscape(window)
+                    ? LC32PortraitHostedLandscapeSide()
+                    : LC32GuestInterfacePolicy().preferredOrientation;
+            if(UIInterfaceOrientationIsLandscape(orientation)) {
+                turn = CGAffineTransformMakeRotation(
+                    orientation == UIInterfaceOrientationLandscapeLeft
+                        ? M_PI_2 : -M_PI_2);
+            }
+        }
+    } else {
+        return false;
+    }
     if(LC32WindowIsPortraitHostedLandscape(window)) {
         /* The window itself stays upright; turn the presentation as the
          * window would have been turned for the guest's landscape side. */
@@ -2443,11 +2503,16 @@ bool LC32FitPresentedViewInTurnedRootlessWindow(UIView *view) {
     const CGAffineTransform counterTurn = CGAffineTransformMake(
         turn.a / scale, -turn.b / scale, -turn.c / scale, turn.d / scale, 0, 0);
     const CGRect windowBounds = LC32NativeViewBounds(window);
+    const CGRect canvasBounds =
+        (sublayerScaled && windowBounds.size.height > windowBounds.size.width)
+            ? CGRectMake(0, 0, LC32GuestPhoneCanvasShortEdge(),
+                LC32GuestPhoneCanvasLongEdge())
+            : windowBounds;
     const CGPoint center = [container convertPoint:CGPointMake(
-            CGRectGetMidX(windowBounds), CGRectGetMidY(windowBounds))
+            CGRectGetMidX(canvasBounds), CGRectGetMidY(canvasBounds))
         fromView:window];
     const CGRect bounds = CGRectMake(0, 0,
-        windowBounds.size.height, windowBounds.size.width);
+        canvasBounds.size.height, canvasBounds.size.width);
     const CGPoint childCenter =
         CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
     /* The transition also leaves the presented content (AVPlayerView) offset
@@ -4786,6 +4851,8 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
          * be applied twice. */
         LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
     }
+    if(portraitRootlessWindow)
+        LC32FitPresentedViewsInTurnedRootlessWindow(window, 0);
     return true;
 }
 
@@ -5859,9 +5926,15 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
         const CGFloat longEdge = MAX(
             bounds.size.width, bounds.size.height);
         constexpr CGFloat epsilon = 0.5;
+        static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+        const bool isEAGLRoot =
+            [LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass];
+        /* A 568h SDK 6+ game's MainWindow.nib often still archives its
+         * EAGLView at the iPhone 4 320x480 size (Real Racing 2 1.13.03);
+         * match it so rotatedGLRoot still classifies it as landscape. */
         if(fabs(shortEdge - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
-                fabs(longEdge - LC32GuestPhoneCanvasLongEdge()) < epsilon) {
-            static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+                (fabs(longEdge - LC32GuestPhoneCanvasLongEdge()) < epsilon ||
+                 (isEAGLRoot && fabs(longEdge - 480.0) < epsilon))) {
             /* The GL surface may be the controller's view itself or an
              * unturned child covering it (Star Battalion's nib wraps its
              * EAGLView in a plain controller view). */
@@ -5873,15 +5946,14 @@ LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
                     LC32NativeViewTransform(contentView),
                     CGAffineTransformIdentity) &&
                 LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true);
-            const bool portraitGLSurface = portraitGLChild ||
-                [LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass];
+            const bool portraitGLSurface = portraitGLChild || isEAGLRoot;
             /* iOS 6 turned and resized a landscape-only root even when it
              * is the GL view itself (Zenonia 5's cocos2d EAGLView), before
              * the engine sized its framebuffer at makeKeyAndVisible. A guest
              * GL view that overrides -setTransform: blocks UIKit's rotation
              * and keeps a portrait drawable instead. */
             const bool rotatedGLRoot =
-                [LC32NativeViewLayer(contentView) isKindOfClass:eaglLayerClass] &&
+                isEAGLRoot &&
                 !lockedPortraitGLRoot &&
                 LC32GetGuestExecutableSDKVersion() >= 0x60000 &&
                 !(LC32GuestInterfacePolicy().declaredOrientations &
@@ -10555,8 +10627,7 @@ static UIInterfaceOrientation LC32LegacyPresentationLandscapeSide(
      * lookup out, as for LC32LegacyRootControllerTurnsLandscape. */
     if(LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
             LC32SuppressGuestOrientationQuery ||
-            !LC32ObjectUsesGuestClass(controller) ||
-            LC32ControllerIsMoviePlayer(controller))
+            !LC32ObjectUsesGuestClass(controller))
         return UIInterfaceOrientationUnknown;
     UIInterfaceOrientation side = LC32LegacyTransitionSide;
     if(!UIInterfaceOrientationIsLandscape(side))

@@ -111,6 +111,7 @@ typedef enum : uint32_t {
     LC32CoreTextOpFontDescriptorCreateMatching = 60,
     LC32CoreTextOpFontDescriptorCopyAttribute = 61,
     LC32CoreTextOpFontDescriptorCopyAttributes = 62,
+    LC32CoreTextOpFontDescriptorCreateMatchingDescriptors = 63,
 } LC32CoreTextOpcode;
 
 #endif

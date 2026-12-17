@@ -8804,6 +8804,83 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
                  protocolLookup:nullptr];
 }
 
+static const char *LC32SkipOneObjCMethodType(const char *p) {
+    if(!p || !*p) return nullptr;
+    p = LC32UnqualifiedType(p);
+    switch(*p) {
+        case 'c': case 'C': case 'i': case 'I': case 's': case 'S':
+        case 'l': case 'L': case 'q': case 'Q': case 'f': case 'd':
+        case 'B': case 'v': case '*': case '#': case ':':
+            return p + 1;
+        case '@':
+            if(p[1] == '?') return p + 2;
+            if(p[1] == '"') {
+                const char *end = strchr(p + 2, '"');
+                return end ? end + 1 : nullptr;
+            }
+            return p + 1;
+        case '^':
+            return LC32SkipOneObjCMethodType(p + 1);
+        case '{': case '(': case '[': {
+            const char open = *p;
+            const char close = open == '{' ? '}' : (open == '(' ? ')' : ']');
+            int depth = 1;
+            ++p;
+            while(*p && depth > 0) {
+                if(*p == open) ++depth;
+                else if(*p == close) --depth;
+                ++p;
+            }
+            return depth == 0 ? p : nullptr;
+        }
+        case 'b': {
+            ++p;
+            if(*p < '0' || *p > '9') return nullptr;
+            while(*p >= '0' && *p <= '9') ++p;
+            return p;
+        }
+        default:
+            return nullptr;
+    }
+}
+
+/*
+ * Legacy games using class_addMethod() sometimes omit the '@' for self in
+ * hand-written type strings (e.g. Firemint's Cloudcell SDK registers push
+ * delegate callbacks with "v:@@" instead of "v@:@@").  The ObjC runtime
+ * reports one fewer argument than the selector has, so LC32InvokeGuestSelectorRaw
+ * drops the final argument (NSError or NSData) and leaves garbage in r3.
+ * Repair the encoding when the first argument token is ':' and inserting '@'
+ * makes the argument count match 2 + colonCount(sel).
+ */
+static bool LC32RepairMissingSelfMethodTypes(
+        const char *types, SEL sel, std::string &repaired) {
+    if(!types || !sel) return false;
+    const char *afterReturn = LC32SkipOneObjCMethodType(types);
+    if(!afterReturn || *afterReturn != ':') return false;
+
+    const char *selectorName = sel_getName(sel);
+    size_t expectedArgs = 2;
+    for(const char *s = selectorName; s && *s; ++s) {
+        if(*s == ':') ++expectedArgs;
+    }
+
+    size_t argCount = 0;
+    const char *p = afterReturn;
+    while(*p) {
+        p = LC32SkipOneObjCMethodType(p);
+        if(!p) return false;
+        ++argCount;
+        while(*p >= '0' && *p <= '9') ++p;
+    }
+    if(argCount + 1 != expectedArgs) return false;
+
+    repaired.assign(types, afterReturn);
+    repaired.push_back('@');
+    repaired.append(afterReturn);
+    return true;
+}
+
 + (BOOL)addGuestMethod:(u32)guest_method
               selector:(SEL)sel
                toClass:(Class)cls
@@ -8840,6 +8917,16 @@ static IMP LC32NativeObjectAccessorForGuestPointer(SEL selector,
     }
 
     const char *guestMethodTypes = host_method_types.hostPtr;
+    std::string repairedGuestMethodTypes;
+    if(LC32RepairMissingSelfMethodTypes(
+            guestMethodTypes, sel, repairedGuestMethodTypes)) {
+        fprintf(stderr,
+            "LC32: repaired missing self in guest method encoding for "
+            "%c[%s %s]: %s -> %s\n",
+            class_isMetaClass(cls) ? '+' : '-', class_getName(cls),
+            selectorName, guestMethodTypes, repairedGuestMethodTypes.c_str());
+        guestMethodTypes = repairedGuestMethodTypes.c_str();
+    }
     const char *expectedHostTypes =
         LC32ExpectedHostMethodTypes(cls, sel, protocolLookup);
     IMP nativeAccessor = LC32NativeObjectAccessorForGuestPointer(

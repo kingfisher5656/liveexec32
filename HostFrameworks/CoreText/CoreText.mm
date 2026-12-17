@@ -301,6 +301,17 @@ u32 LC32_CoreText_Dispatch(u32 opcode, u32 guestCall, u32) {
             return match ? LC32GuestObjectForOwnedHostObject(match) : 0;
         }
 
+        case LC32CoreTextOpFontDescriptorCreateMatchingDescriptors: {
+            if(!RequireCoreTextSlots(call, 2)) return 0;
+            CTFontDescriptorRef descriptor =
+                SlotHostObject<CTFontDescriptorRef>(call, 0);
+            if(!descriptor) return 0;
+            CFArrayRef matches =
+                CTFontDescriptorCreateMatchingFontDescriptors(
+                    descriptor, SlotHostObject<CFSetRef>(call, 1));
+            return matches ? LC32GuestObjectForOwnedHostObject(matches) : 0;
+        }
+
         case LC32CoreTextOpFontDescriptorCopyAttribute: {
             if(!RequireCoreTextSlots(call, 2)) return 0;
             CTFontDescriptorRef descriptor =

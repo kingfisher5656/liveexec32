@@ -246,6 +246,15 @@ static const char *GuestMachineOverride() {
              * models like "iPhone15,2" read '1' and fall into IOS_Unknown (11).
              * Report iPhone 5 (enum 3), its highest widescreen iPhone tier. */
             { "com.zynga.phosphor.horn.1", "HornGame", "iPhone5,1", nullptr },
+            /* Real Racing 2 1.13.03 (SettingsLoader::findPlistMatch) picks the
+             * res/eds/<model>.plist with the longest common prefix. Two-digit
+             * models such as "iPhone15,2" share "iPhone1" (7 chars) with
+             * iPhone1,2.plist (iPhone 3G, GL_ES_1, empty SHADERS_TO_LOAD) over
+             * iPhone5,1.plist (6 chars), crashing with a NULL shader pointer in
+             * mtRenderGLPP::bindShader(). Report iPhone 5, its highest phone
+             * profile (568-pt widescreen, GL_ES_2, anisotropic filtering);
+             * 1.0.0 only checks for "iPhone1,2". */
+            { "com.firemint.realracing2", "RealRacing2", "iPhone5,1", nullptr },
             /* Early Unreal Engine 4 (IOSPlatformMisc GetIOSDeviceType)
              * knows iPhone models up to iPhone7,x (iPhone 6 / 6 Plus) and
              * stops with LowLevelFatalError "This IOS device type is not

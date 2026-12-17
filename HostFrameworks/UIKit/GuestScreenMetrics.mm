@@ -6,6 +6,7 @@
 #if LC32_UIKIT_COMPATIBILITY
 #include <atomic>
 #include <cmath>
+#include <pthread.h>
 #include "../../include/LC32GameProfile.h"
 
 @interface UIScreenMode (LC32ScreenMetricsPrivate)
@@ -120,9 +121,16 @@ static void LC32FitLandscapeLaunchWindow(id window, const uint64_t *) {
         bounds.size.height);
 }
 
+static std::atomic<double> LC32CachedGuestMainScreenScale{0};
+
 /* The scale the guest reads from -[UIScreen scale] (2 on a fixed phone
  * canvas). Pre-iOS-8 UIKit backed drawRect: at this scale. */
 extern "C" CGFloat LC32UIKitGuestMainScreenScale(void) {
+    if(!pthread_main_np()) {
+        const double cached = LC32CachedGuestMainScreenScale.load(
+            std::memory_order_relaxed);
+        if(cached >= 1.0 && std::isfinite(cached)) return (CGFloat)cached;
+    }
     return [UIScreen.mainScreen lc32_guestScreenScale];
 }
 
@@ -260,8 +268,15 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
 
 @implementation UIScreen (LC32GuestScreenMetrics)
 - (CGFloat)lc32_guestScreenScale {
+    auto recordMainScale = [&](CGFloat value) {
+        if(self == UIScreen.mainScreen && value >= 1.0 && std::isfinite(value))
+            LC32CachedGuestMainScreenScale.store(
+                (double)value, std::memory_order_relaxed);
+        return value;
+    };
     LC32ClassicScreenGeometry saved;
-    if(LC32GetClassicScreenGeometry(self, &saved)) return saved.scale;
+    if(LC32GetClassicScreenGeometry(self, &saved))
+        return recordMainScale(saved.scale);
     CGFloat scale = NativeScale(self);
     if(usesLegacyMetrics && !hasApplicationModeSize)
         scale = LegacyScale(self, scale);
@@ -293,7 +308,7 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
     // display, from 1x up to the panel's own scale. Engines size their
     // drawable from this.
     if(CGFloat requested = LC32GuestRequestedRenderScale(self)) {
-        return requested;
+        return recordMainScale(requested);
     }
     // Otherwise the fixed phone canvas is a Retina 320x480 screen at most.
     // Some engines derive integer asset/world scales from the resulting
@@ -303,7 +318,7 @@ static CGFloat LC32GuestRequestedRenderScale(UIScreen *screen) {
              LC32UIKitClassicIPadScreen(nullptr, nullptr))) && scale > 2.0) {
         scale = 2.0;
     }
-    return scale;
+    return recordMainScale(scale);
 }
 
 /* Pixels of the guest's screen, portrait-ordered (iOS 8 API). */

@@ -106,6 +106,13 @@ CTFontDescriptorRef CTFontDescriptorCreateMatchingFontDescriptor(
         LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes)) : NULL;
 }
 
+CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(
+        CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    return descriptor ? (CFArrayRef)LC32_CT_CALL(
+        LC32CoreTextOpFontDescriptorCreateMatchingDescriptors,
+        LC32_CT_HOST(descriptor), LC32_CT_HOST(mandatoryAttributes)) : NULL;
+}
+
 CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor,
                                         CFStringRef attribute) {
     return descriptor && attribute ? (CFTypeRef)LC32_CT_CALL(

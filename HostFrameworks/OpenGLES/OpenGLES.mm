@@ -4323,6 +4323,8 @@ size_t VertexAttribElementCount(GLenum pname) {
 
 @end
 
+extern "C" CGFloat LC32UIKitGuestMainScreenScale(void);
+
 @implementation EAGLContext (LC32EAGLCompatibility)
 
 + (void)load {
@@ -4342,6 +4344,19 @@ size_t VertexAttribElementCount(GLenum pname) {
     BOOL requestedRGB565 = NO;
     if([(id)drawable isKindOfClass:CAEAGLLayer.class]) {
         drawableLayer = (CAEAGLLayer *)(id)drawable;
+        if(self.guest_selfOrNull) {
+            /* On a 3x iPhone running a 2x guest canvas, UIKit raises
+             * layer.contentsScale to 3x when an EAGLView that implements
+             * -drawRect: enters the window, mismatching the scale the guest
+             * read from -[UIScreen scale] (Real Racing 2 1.13.03 then deletes
+             * and recreates its framebuffer every frame). Keep the layer
+             * within the guest's main-screen scale ceiling. */
+            const CGFloat guestScale = LC32UIKitGuestMainScreenScale();
+            if(guestScale >= 1.0 && std::isfinite(guestScale) &&
+                    drawableLayer.contentsScale > guestScale + 0.01) {
+                drawableLayer.contentsScale = guestScale;
+            }
+        }
         NSDictionary *properties = drawableLayer.drawableProperties;
         NSMutableDictionary *normalized =
             [NSMutableDictionary dictionaryWithCapacity:properties.count];
