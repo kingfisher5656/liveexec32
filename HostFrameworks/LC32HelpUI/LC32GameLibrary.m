@@ -259,6 +259,8 @@ static BOOL LC32PhoneCanvasHost(NSBundle *bundle) {
                 isEqualToString:@"com.disney.MonstersRun"] ||
             [self.bundleIdentifier
                 isEqualToString:@"com.gamelion.doodlefit"] ||
+            [self.bundleIdentifier
+                isEqualToString:@"com.renderpaz.zombiehwy"] ||
             ([self.bundleIdentifier isEqualToString:@"com.epicgames.ZenGarden"]
                 && !tallIPad);
         return classic

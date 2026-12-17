@@ -119,24 +119,54 @@ static void testAutorelease(void) {
 
 static void testSharedSpaces(void) {
     const unsigned baseline = deallocations;
-    BOOL balanced = YES;
-    for(unsigned i = 0; i < 8; ++i) {
-        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-        CGColorSpaceRef second = CGColorSpaceCreateDeviceRGB();
-        if(!space || !second) { balanced = NO; break; }
-        const uint32_t guest = (uint32_t)(uintptr_t)space;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+    CGColorSpaceRef cmyk = CGColorSpaceCreateDeviceCMYK();
+    BOOL ok = rgb != NULL && gray != NULL && cmyk != NULL;
+    const uint32_t rgbGuest = (uint32_t)(uintptr_t)rgb;
+    const uint64_t rgbHost = rgb ? [(id)rgb host_self] : 0;
+    if(ok) {
         LC32CFTypeDeallocProbe *probe = [LC32CFTypeDeallocProbe new];
-        objc_setAssociatedObject((id)space, &probeKey, probe,
+        objc_setAssociatedObject((id)rgb, &probeKey, probe,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [probe release];
-        balanced &= space == second && [(id)space LC32_retainCount] == 2;
-        CGColorSpaceRelease(second);
-        balanced &= CGColorSpaceGetNumberOfComponents(space) == 3;
-        CFRelease(space);
-        balanced &= LC32LookupHostMapping(guest) == 0 &&
-            deallocations == baseline + i + 1;
     }
-    check("shared-colorspace-repeated-create-release", balanced);
+
+    for(unsigned i = 0; ok && i < 8; ++i) {
+        CGColorSpaceRef second = CGColorSpaceCreateDeviceRGB();
+        ok &= second == rgb &&
+            CGColorSpaceRetain(rgb) == rgb &&
+            CFRetain(rgb) == rgb &&
+            [(id)rgb retain] == (id)rgb;
+        @autoreleasepool {
+            ok &= CFAutorelease(rgb) == rgb;
+        }
+        /* Excess releases on an immortal device color space must not tear down
+         * its guest proxy or corrupt objects allocated immediately afterward
+         * (as happens when a game releases one DeviceRGB space per loop run). */
+        CGColorSpaceRelease(rgb);
+        CFRelease(rgb);
+        [(id)rgb release];
+        CGColorSpaceRelease(rgb);
+        CGColorSpaceRelease(gray);
+        CGColorSpaceRelease(cmyk);
+
+        NSObject *neighbor = [NSObject new];
+        CGFloat comps[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+        CGColorRef color = CGColorCreate(rgb, comps);
+        CGColorSpaceRelease(rgb);
+        ok &= neighbor != nil && color != NULL &&
+            (uint32_t)(uintptr_t)neighbor != rgbGuest &&
+            (uint32_t)(uintptr_t)color != rgbGuest &&
+            LC32LookupHostMapping(rgbGuest) == rgbHost &&
+            CGColorSpaceGetNumberOfComponents(rgb) == 3 &&
+            CGColorSpaceGetNumberOfComponents(gray) == 1 &&
+            CGColorSpaceGetNumberOfComponents(cmyk) == 4 &&
+            deallocations == baseline;
+        if(color) CGColorRelease(color);
+        [neighbor release];
+    }
+    check("shared-colorspace-immortal-singleton", ok);
 }
 
 static void testCIContextCreateCGImage(void) {
@@ -305,7 +335,7 @@ static unsigned testBorrowedRunLoopLifetime(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    unsigned expectedProbes = 16;
+    unsigned expectedProbes = 8;
     @autoreleasepool {
         for(unsigned mode = 0; mode < 3; ++mode) testOwnedReferences(mode);
         if(!failures) {

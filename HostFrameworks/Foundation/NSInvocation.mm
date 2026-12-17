@@ -89,6 +89,14 @@ static bool LC32PrepareHostInvocationValue(const char *type, u32 guestStorage,
             LC32StoreHostInvocationValue(hostStorage, hostSelector);
             return nativeSize == sizeof(hostSelector);
         }
+        case '^': {
+            u32 guestPointer = 0;
+            if(!LC32ReadGuestInvocationValue(guestStorage, guestPointer))
+                return false;
+            const u64 hostPointer = guestPointer;
+            LC32StoreHostInvocationValue(hostStorage, hostPointer);
+            return nativeSize == sizeof(hostPointer);
+        }
         case 'B':
         case 'C': {
             uint8_t value = 0;
@@ -228,6 +236,10 @@ static bool LC32CopyHostInvocationValueToGuest(const char *type,
             bits = bits ? guest_sel_registerName(sel_getName((SEL)bits)) : 0;
             guestSize = 4;
             break;
+        case '^':
+            if(bits != (u64)(u32)bits) return false;
+            guestSize = 4;
+            break;
         case 'B': case 'c': case 'C': guestSize = 1; break;
         case 's': case 'S': guestSize = 2; break;
         case 'i': case 'I': case 'l': case 'L': case 'f':
@@ -250,7 +262,7 @@ static bool LC32TransferHostInvocationValue(NSInvocation *invocation,
     const char *unqualified = type;
     while(unqualified && *unqualified && strchr("rnNoORVA", *unqualified)) unqualified++;
     if(!argument && unqualified && *unqualified == 'v') return true;
-    if(!unqualified || !*unqualified || !strchr("@#:BcCsSiIlLqQfd{", *unqualified))
+    if(!unqualified || !*unqualified || !strchr("@#:BcCsSiIlLqQfd{^", *unqualified))
         return false;
     NSUInteger size = 0;
     NSGetSizeAndAlignment(type, &size, nullptr);

@@ -710,6 +710,7 @@ struct LC32HostWeakMappingEntry {
     LC32NativeWeakSlot weakHostObject;
     bool weakCompatible;
     bool invocationRetainCompatible;
+    bool immortalOpaqueCF;
     /* Diagnostics only: the native class name at publication. LiveExec32
      * never disposes classes, so the runtime's string outlives the entry. */
     const char *hostClassName;
@@ -718,7 +719,8 @@ struct LC32HostWeakMappingEntry {
     std::mutex nativeProxyReleaseMutex;
 
     LC32HostWeakMappingEntry(id hostObject, u32 guest, u64 serial,
-                             LC32HostMappingLifetime mappingLifetime)
+                             LC32HostMappingLifetime mappingLifetime,
+                             bool isImmortalOpaqueCF = false)
         : guestObject(guest), generation(serial),
           expectedHostAddress((u64)hostObject),
           state(LC32HostWeakMappingState::Live),
@@ -727,6 +729,7 @@ struct LC32HostWeakMappingEntry {
               LC32HostMappingRetirementProvenance::None),
           weakHostObject(nil), weakCompatible(false),
           invocationRetainCompatible(true),
+          immortalOpaqueCF(isImmortalOpaqueCF),
           hostClassName(class_getName(object_getClass(hostObject))) {
         /* NSAutoreleasePool uses its object as a one-shot pool token. A
          * balanced retain/release around -init or -drain can pop that token
@@ -859,7 +862,8 @@ static u64 LC32CurrentHostMappingThreadToken() {
 
 static u64 LC32PublishHostMapping(
         id hostObject, u32 guestObject,
-        LC32HostMappingLifetime requestedLifetime) {
+        LC32HostMappingLifetime requestedLifetime,
+        bool isImmortalOpaqueCF = false) {
     if(!hostObject || !guestObject) return 0;
 
     const u64 generation = LC32NextHostWeakGeneration();
@@ -868,7 +872,8 @@ static u64 LC32PublishHostMapping(
         /* Initializing native weak storage may acquire libobjc's SideTable.
          * It must remain outside the registry mutex. */
         entry = std::make_shared<LC32HostWeakMappingEntry>(
-            hostObject, guestObject, generation, requestedLifetime);
+            hostObject, guestObject, generation, requestedLifetime,
+            isImmortalOpaqueCF);
     } catch(const std::bad_alloc &) {
         return 0;
     }
@@ -912,6 +917,11 @@ static u64 LC32PublishHostMapping(
                           LC32HostMappingLifetime::Provisional) {
                 iterator->second->lifetime =
                     LC32HostMappingLifetime::Permanent;
+            }
+            if(isImmortalOpaqueCF &&
+                    iterator->second->lifetime ==
+                        LC32HostMappingLifetime::Permanent) {
+                iterator->second->immortalOpaqueCF = true;
             }
             publishedGeneration = iterator->second->generation;
             unused = std::move(entry);
@@ -4299,13 +4309,15 @@ u32 LC32HostToGuestArgument(char *type, u64 value) {
         }
         case '^':
             /*
-             * Legacy Cocoa callbacks use void * as an opaque context token.
-             * Guest shims pass those tokens to the host zero-extended, so
-             * values which still fit in 32 bits can safely make the return
-             * trip without exposing or dereferencing host memory. Reject a
-             * real ARM64 pointer instead of silently truncating it.
+             * Legacy Cocoa callbacks and guest-targeted NSInvocations (e.g.
+             * ASIHTTPRequest passing SEL * / id * / void *) pass 32-bit guest
+             * addresses zero-extended through host pointer slots. No ARM64
+             * host pointer lies below 4 GiB (__PAGEZERO), so values that still
+             * fit in 32 bits can safely make the return trip without exposing
+             * or dereferencing host memory. Reject a real ARM64 pointer
+             * instead of silently truncating it.
              */
-            if(type[1] == 'v' && value == (u64)(u32)value) {
+            if(value == (u64)(u32)value) {
                 return (u32)value;
             }
             /*
@@ -5427,25 +5439,31 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                     (id)hostArgument);
             }
             if(registered) {
-                assert(guest_argc <
-                       sizeof(guest_args) / sizeof(*guest_args));
-                const char *selectorName = sel_getName(_cmd);
-                if(unqualifiedType[0] == '^' &&
-                        !(unqualifiedType[1] == 'v' &&
-                          hostArgument == (u64)(u32)hostArgument) &&
-                        strncmp(unqualifiedType, "^{_NSZone=",
-                                sizeof("^{_NSZone=") - 1) &&
-                        strncmp(unqualifiedType, "^{NSZone=",
-                                sizeof("^{NSZone=") - 1)) {
-                    fprintf(stderr,
-                        "LC32: cannot marshal host pointer argument %d "
-                        "(%s) for selector %s (value=0x%llx)\n",
-                        i - 2, unqualifiedType,
-                        selectorName ? selectorName : "<null>",
-                        (unsigned long long)hostArgument);
+                if(unqualifiedType[0] == 'q' || unqualifiedType[0] == 'Q') {
+                    assert(guest_argc + 2 <=
+                           sizeof(guest_args) / sizeof(*guest_args));
+                    guest_args[guest_argc++] = (u32)hostArgument;
+                    guest_args[guest_argc++] = (u32)(hostArgument >> 32);
+                } else {
+                    assert(guest_argc <
+                           sizeof(guest_args) / sizeof(*guest_args));
+                    const char *selectorName = sel_getName(_cmd);
+                    if(unqualifiedType[0] == '^' &&
+                            hostArgument != (u64)(u32)hostArgument &&
+                            strncmp(unqualifiedType, "^{_NSZone=",
+                                    sizeof("^{_NSZone=") - 1) &&
+                            strncmp(unqualifiedType, "^{NSZone=",
+                                    sizeof("^{NSZone=") - 1)) {
+                        fprintf(stderr,
+                            "LC32: cannot marshal host pointer argument %d "
+                            "(%s) for selector %s (value=0x%llx)\n",
+                            i - 2, unqualifiedType,
+                            selectorName ? selectorName : "<null>",
+                            (unsigned long long)hostArgument);
+                    }
+                    guest_args[guest_argc++] = LC32HostToGuestArgument(
+                        argType, hostArgument);
                 }
-                guest_args[guest_argc++] = LC32HostToGuestArgument(
-                    argType, hostArgument);
             } else if(!callbackFailure) {
                 LC32GuestBlockCallbackArgument &argument =
                     callback.arguments[i - 2];
@@ -5519,8 +5537,7 @@ static u64 LC32InvokeGuestSelectorRaw(id self, SEL _cmd,
                     }
                     case '^':
                         argument.kind = LC32GuestBlockValueUnsigned32;
-                        if(unqualifiedType[1] == 'v' &&
-                                hostArgument == (u64)(u32)hostArgument) {
+                        if(hostArgument == (u64)(u32)hostArgument) {
                             argument.value = hostArgument;
                         } else if(!strncmp(unqualifiedType, "^{_NSZone=",
                                       sizeof("^{_NSZone=") - 1) ||
@@ -7294,8 +7311,18 @@ static u32 LC32ReleaseNativeProxyOwnership(
         auto iterator = registry.entries.find(guestObject);
         if(iterator == registry.entries.end() ||
            iterator->second->expectedHostAddress != hostAddress ||
-           iterator->second->state != LC32HostWeakMappingState::Live ||
-           iterator->second->lifetime != LC32HostMappingLifetime::Pinned ||
+           iterator->second->state != LC32HostWeakMappingState::Live) {
+            return LC32NativeProxyReleaseNotApplicable;
+        }
+        if(iterator->second->lifetime == LC32HostMappingLifetime::Permanent &&
+           iterator->second->immortalOpaqueCF) {
+            /* Immortal opaque CF/CG singletons (e.g. DeviceRGB color space)
+             * ignore native CFRelease. Keep their single guest proxy alive
+             * forever so excess guest releases cannot free and recycle the
+             * guest address into an unrelated object. */
+            return LC32NativeProxyReleaseHandled;
+        }
+        if(iterator->second->lifetime != LC32HostMappingLifetime::Pinned ||
            !iterator->second->weakCompatible ||
            !iterator->second->invocationRetainCompatible) {
             return LC32NativeProxyReleaseNotApplicable;
@@ -7946,9 +7973,45 @@ static bool LC32HostObjectIsOpaqueCF(id object) {
     return object_getClass(object) == objc_getClass("__NSCFType");
 }
 
+static bool LC32HostObjectIsImmortalOpaqueCF(id object) {
+    if(!LC32HostObjectIsOpaqueCF(object)) return false;
+    /* CoreFoundation/CoreGraphics process-lifetime singletons such as
+     * CGColorSpaceCreateDeviceRGB/Gray/CMYK and named color spaces report
+     * sentinel retain counts (UINT32_MAX or CFIndexMax) and ignore CFRelease. */
+    const CFIndex retainCount = CFGetRetainCount((CFTypeRef)object);
+    return retainCount >= static_cast<CFIndex>(UINT32_MAX) || retainCount < 0;
+}
+
+static void LC32PromoteImmortalOpaqueCFMapping(id hostObject, u32 guestObject) {
+    if(!hostObject || !guestObject) return;
+    bool promoted = false;
+    {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        auto iterator = registry.entries.find(guestObject);
+        if(iterator != registry.entries.end() &&
+           iterator->second->state == LC32HostWeakMappingState::Live &&
+           iterator->second->expectedHostAddress == (u64)hostObject) {
+            if(iterator->second->lifetime == LC32HostMappingLifetime::Provisional) {
+                iterator->second->lifetime = LC32HostMappingLifetime::Permanent;
+            }
+            if(iterator->second->lifetime == LC32HostMappingLifetime::Permanent) {
+                iterator->second->immortalOpaqueCF = true;
+                promoted = true;
+            }
+        }
+    }
+    if(!promoted) {
+        (void)LC32PublishHostMapping(
+            hostObject, guestObject, LC32HostMappingLifetime::Permanent, true);
+    }
+}
+
 // Caller holds the peer's monitor and guarantees its native lifetime.
-// Publication remains provisional unless a lifetime pin is installed.
-static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
+// Publication remains provisional unless a lifetime pin is installed or the
+// peer is an immortal opaque CF singleton promoted before reverse publication.
+static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
+                                bool immortalOpaqueCF = false) {
     static std::atomic<u32> guestSetHostSelfCache{0};
     const u32 selector = LC32CachedGuestSelector(
         guestSetHostSelfCache, "initWithHostSelf:");
@@ -7957,7 +8020,12 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
     u32 args[] = {ptr, selector, (u32)(u64)hostObject,
         (u32)((u64)hostObject >> 32)};
     ptr = guest_objc_msgSend(sizeof(args) / sizeof(*args), args);
-    if(ptr) [hostObject setGuest_self:ptr];
+    if(ptr) {
+        if(immortalOpaqueCF) {
+            LC32PromoteImmortalOpaqueCFMapping(hostObject, ptr);
+        }
+        [hostObject setGuest_self:ptr];
+    }
     return ptr;
 }
 
@@ -8146,13 +8214,22 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass) {
     // Opaque CF objects neither support weak promotion nor reliably destroy
     // Objective-C associations. Give their proxy its own native reference;
     // a native-owned lifetime pin would survive CF deallocation indefinitely.
+    // Immortal opaque CF singletons never deallocate natively and keep a
+    // permanent guest proxy that ignores excess releases.
     const bool opaqueCF = LC32HostObjectIsOpaqueCF(self);
-    if(opaqueCF) CFRetain((CFTypeRef)self);
-    ptr = LC32CreateGuestProxy(self, ptr);
+    const bool immortalOpaqueCF =
+        opaqueCF && LC32HostObjectIsImmortalOpaqueCF(self);
+    if(opaqueCF && !immortalOpaqueCF) CFRetain((CFTypeRef)self);
+    ptr = LC32CreateGuestProxy(self, ptr, immortalOpaqueCF);
 
     if(!ptr) {
-        if(opaqueCF) CFRelease((CFTypeRef)self);
+        if(opaqueCF && !immortalOpaqueCF) CFRelease((CFTypeRef)self);
         return 0;
+    }
+
+    if(immortalOpaqueCF) {
+        LC32OperationTraceLiveObject("guest-self-created", self, ptr);
+        return ptr;
     }
 
     if(opaqueCF) {
@@ -8187,7 +8264,16 @@ extern "C" u32 LC32GuestObjectForOwnedHostObject(CFTypeRef object) {
     id hostObject = (id)object;
     u32 guestObject = 0;
     @synchronized(hostObject) {
-        if(LC32HostObjectIsOpaqueCF(hostObject) &&
+        if(LC32HostObjectIsImmortalOpaqueCF(hostObject)) {
+            guestObject = [hostObject guest_selfOrNull];
+            if(!guestObject) {
+                const u32 guestClass = guest_objc_getClass("__NSCFType");
+                if(guestClass) {
+                    guestObject = LC32CreateGuestProxy(
+                        hostObject, guestClass, true);
+                }
+            }
+        } else if(LC32HostObjectIsOpaqueCF(hostObject) &&
                 ![hostObject guest_selfOrNull]) {
             // Adopt a CF Create/Copy +1 directly. An extra autoreleased
             // native reference would postpone final release callbacks.
