@@ -75,6 +75,20 @@ typedef enum : uint32_t {
     LC32CFNetworkOpHostStartInfoResolution = 58,
     LC32CFNetworkOpHostCancelInfoResolution = 59,
     LC32CFNetworkOpStreamCreatePairWithSocketToCFHost = 60,
+    LC32CFNetworkOpNetServiceSetClient = 61,
+    LC32CFNetworkOpNetServiceScheduleWithRunLoop = 62,
+    LC32CFNetworkOpNetServiceUnscheduleFromRunLoop = 63,
+    LC32CFNetworkOpNetServiceRegisterWithOptions = 64,
+    LC32CFNetworkOpNetServiceResolveWithTimeout = 65,
+    LC32CFNetworkOpNetServiceCancel = 66,
+    LC32CFNetworkOpNetServiceBrowserGetTypeID = 67,
+    LC32CFNetworkOpNetServiceBrowserCreate = 68,
+    LC32CFNetworkOpNetServiceBrowserInvalidate = 69,
+    LC32CFNetworkOpNetServiceBrowserSearchForDomains = 70,
+    LC32CFNetworkOpNetServiceBrowserSearchForServices = 71,
+    LC32CFNetworkOpNetServiceBrowserStopSearch = 72,
+    LC32CFNetworkOpNetServiceBrowserScheduleWithRunLoop = 73,
+    LC32CFNetworkOpNetServiceBrowserUnscheduleFromRunLoop = 74,
 } LC32CFNetworkOpcode;
 
 #endif

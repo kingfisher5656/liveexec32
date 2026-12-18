@@ -453,6 +453,7 @@ $(eval $(call lc32_guest_test,lc32-cfdictionary-callbacks,cfdictionary_callbacks
 $(eval $(call lc32_guest_test,lc32-cfset-callbacks,cfset_callbacks.m,Foundation CoreFoundation LC32))
 $(eval $(call lc32_guest_test,lc32-cfnetwork-http,cfnetwork_http.m,CFNetwork CoreFoundation Foundation LC32))
 $(eval $(call lc32_guest_test,lc32-cfnetwork-host-resolution,cfnetwork_host_resolution.m,CFNetwork CoreFoundation Foundation))
+$(eval $(call lc32_guest_test,lc32-cfnetwork-netservice,cfnetwork_netservice.m,CFNetwork CoreFoundation Foundation))
 $(eval $(call lc32_guest_test,lc32-systemconfiguration,systemconfiguration_reachability.m,SystemConfiguration Foundation CoreFoundation))
 lc32-systemconfiguration_CFLAGS := -Wno-nonnull -DLC32_TEST_COPY_QUERIES=1
 $(eval $(call lc32_guest_test,lc32-collection-object-buffers,collection_object_buffers.m,Foundation))
@@ -645,6 +646,7 @@ lc32-coretext-bridge_CFLAGS := -fno-objc-arc
 lc32-foundation-null-utf8_CFLAGS := -fno-objc-arc
 lc32-ext-audio-file-wrap_CFLAGS := -Wall -Wextra -Werror
 lc32-cfnetwork-host-resolution_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations
+lc32-cfnetwork-netservice_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations -Wno-nonnull
 lc32-foundation-constants_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror
 lc32-locale-constants_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror
 lc32-imageio-roundtrip_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror
