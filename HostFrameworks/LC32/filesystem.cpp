@@ -142,7 +142,8 @@ void LC32Filesystem::addGuestPathAlias(string guest, string target) {
 }
 
 // Translate path between emulated mount point paths
-bool LC32Filesystem::pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output) {
+bool LC32Filesystem::pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output, bool *matchedNonRootMount) {
+    if(matchedNonRootMount) *matchedNonRootMount = false;
     if(input == nullptr || output == nullptr) {
         errno = EFAULT;
         return false;
@@ -173,6 +174,7 @@ bool LC32Filesystem::pathLeftToRight(const vector<string>& leftVec, const vector
                 errno = ENAMETOOLONG;
                 return false;
             }
+            if(matchedNonRootMount) *matchedNonRootMount = (lmp != rmp);
             return true;
         }
     }
@@ -188,6 +190,11 @@ bool LC32Filesystem::pathLeftToRight(const vector<string>& leftVec, const vector
 }
 
 bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
+    return pathGuestToHost(input, output, nullptr);
+}
+
+bool LC32Filesystem::pathGuestToHost(const char *input, char *output, bool *usedExplicitMapping) {
+    if(usedExplicitMapping) *usedExplicitMapping = false;
     if(input == nullptr || output == nullptr) {
         errno = EFAULT;
         return false;
@@ -227,9 +234,11 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
                 errno = ENAMETOOLONG;
                 return false;
             }
+            if(usedExplicitMapping) *usedExplicitMapping = true;
             return true;
         }
     }
+    bool aliased = false;
     for(size_t index = 0; index < guestAliasVec.size(); index++) {
         const string &alias = guestAliasVec[index];
         if(!isSubpath(normalizedPath, alias)) continue;
@@ -243,10 +252,18 @@ bool LC32Filesystem::pathGuestToHost(const char *input, char *output) {
         snprintf(aliasedPath, sizeof(aliasedPath), "%s%s",
             target.c_str(), suffix);
         memcpy(normalizedPath, aliasedPath, strlen(aliasedPath) + 1);
+        aliased = true;
         break;
     }
-    return pathLeftToRight(
-        guestmpVec, hostmpVec, normalizedPath, output);
+    bool matchedNonRootMount = false;
+    if(!pathLeftToRight(guestmpVec, hostmpVec, normalizedPath, output,
+            &matchedNonRootMount)) {
+        return false;
+    }
+    if(usedExplicitMapping) {
+        *usedExplicitMapping = aliased || matchedNonRootMount;
+    }
+    return true;
 }
 
 bool LC32Filesystem::pathGuestToHost(u32 inputAddr, char *output) {

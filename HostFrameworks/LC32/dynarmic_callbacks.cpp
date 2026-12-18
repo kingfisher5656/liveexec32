@@ -1063,6 +1063,34 @@ public:
              "N.O.V.A. 2 HD queues first-movie handleDisplayConnect: asynchronously"},
             {0x000ba868, 0xe30413dc, 0xe3a03001, 0xe3401047, 0xe3a03000,
              "N.O.V.A. 2 HD queues orientationFix asynchronously"},
+            /*
+             * Mirror's Edge 1.5.7 (iPhone, Thumb, PIE at 0x11004000) and
+             * Mirror's Edge for iPad 1.1.52 (ARM, non-PIE at 0x1000):
+             * Mayhem::Request::HandleError converts [error localizedDescription]
+             * and two error-dict strings via
+             * [str cStringUsingEncoding:[NSString defaultCStringEncoding]]
+             * (NSMacOSRomanStringEncoding = 30) and assigns the result straight
+             * to std::string::operator=(const char *). Because EA's Mayhem
+             * servers are retired, GetUserRequest::RequestIndirect hits an
+             * NSXMLParser error on launch; on non-Latin iOS locales (Korean,
+             * Japanese, Chinese, etc.) localizedDescription contains non-MacRoman
+             * characters, so cStringUsingEncoding:30 returns NULL and
+             * std::string::operator= crashes in strlen(NULL). Pass
+             * NSUTF8StringEncoding (4) instead of [NSString defaultCStringEncoding]
+             * ("mov r2, r0" -> "movs r2, #4" / "mov r2, #4") at all three sites.
+             */
+            {0x110d7204, 0xed6af178, 0xf6424602, 0xf2c050b2, 0xf6422204,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x110d72f0, 0xf1786810, 0x4602ecf4, 0x40c4f642, 0x2204ecf4,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x110d7330, 0xecd4f178, 0xf6424602, 0xf2c04086, 0xf6422204,
+             "Mirror's Edge uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be828, 0xe1a0100a, 0xe1a02000, 0xe1a00008, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be978, 0xe1a0100a, 0xe1a02000, 0xe1a00008, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            {0x000be9c8, 0xe1a01006, 0xe1a02000, 0xe1a00004, 0xe3a02004,
+             "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

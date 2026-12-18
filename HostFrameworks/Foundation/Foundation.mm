@@ -1,12 +1,40 @@
 @import Foundation;
+#import <objc/runtime.h>
 #import "bridge.h"
 #import "MachPort.h"
+#import "../LC32/host_selector_hooks.h"
 #include "filesystem.h"
 #include "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
 
 #include <cstring>
+#include <sys/stat.h>
 
 namespace {
+
+NSString *LC32HostPathForGuestFileManagerPath(NSString *path) {
+    if(![path isKindOfClass:NSString.class] || path.length == 0 ||
+            !sharedHandle.fs) {
+        return path;
+    }
+    const char *raw = path.fileSystemRepresentation;
+    if(!raw || !raw[0]) return path;
+    char hostPath[PATH_MAX];
+    bool usedExplicitMapping = false;
+    if(!sharedHandle.fs->pathGuestToHost(raw, hostPath, &usedExplicitMapping) ||
+            strcmp(raw, hostPath) == 0) {
+        return path;
+    }
+    if(!usedExplicitMapping) {
+        /* RootFS fallback: only redirect when the host path is missing and the
+         * RootFS copy exists, so host iOS system resources remain visible. */
+        struct stat st = {};
+        if(lstat(raw, &st) == 0 || lstat(hostPath, &st) != 0) {
+            return path;
+        }
+    }
+    return [NSFileManager.defaultManager
+        stringWithFileSystemRepresentation:hostPath length:strlen(hostPath)];
+}
 
 NSString *LC32GuestHomeDirectory() {
     const char *path = getenv("LC32_GUEST_HOME");
@@ -166,3 +194,186 @@ u32 LC32_Foundation_CreateDelayedTimer(u32 guestCall, u32, u32) {
 }
 
 __END_DECLS
+
+@implementation NSFileManager (LC32GuestPathTranslation)
+
+- (NSDictionary<NSFileAttributeKey, id> *)lc32_attributesOfFileSystemForPath:(NSString *)path
+                                                                       error:(NSError **)error {
+    SEL sel = @selector(attributesOfFileSystemForPath:error:);
+    using Fn = NSDictionary *(*)(id, SEL, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), error);
+}
+
+- (NSDictionary *)lc32_fileSystemAttributesAtPath:(NSString *)path {
+    SEL sel = @selector(fileSystemAttributesAtPath:);
+    using Fn = NSDictionary *(*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (NSDictionary<NSFileAttributeKey, id> *)lc32_attributesOfItemAtPath:(NSString *)path
+                                                                error:(NSError **)error {
+    SEL sel = @selector(attributesOfItemAtPath:error:);
+    using Fn = NSDictionary *(*)(id, SEL, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), error);
+}
+
+- (BOOL)lc32_fileExistsAtPath:(NSString *)path {
+    SEL sel = @selector(fileExistsAtPath:);
+    using Fn = BOOL (*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (BOOL)lc32_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
+    SEL sel = @selector(fileExistsAtPath:isDirectory:);
+    using Fn = BOOL (*)(id, SEL, NSString *, BOOL *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), isDirectory);
+}
+
+- (BOOL)lc32_isReadableFileAtPath:(NSString *)path {
+    SEL sel = @selector(isReadableFileAtPath:);
+    using Fn = BOOL (*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (BOOL)lc32_isWritableFileAtPath:(NSString *)path {
+    SEL sel = @selector(isWritableFileAtPath:);
+    using Fn = BOOL (*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (BOOL)lc32_isExecutableFileAtPath:(NSString *)path {
+    SEL sel = @selector(isExecutableFileAtPath:);
+    using Fn = BOOL (*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (BOOL)lc32_isDeletableFileAtPath:(NSString *)path {
+    SEL sel = @selector(isDeletableFileAtPath:);
+    using Fn = BOOL (*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (NSArray<NSString *> *)lc32_contentsOfDirectoryAtPath:(NSString *)path
+                                                  error:(NSError **)error {
+    SEL sel = @selector(contentsOfDirectoryAtPath:error:);
+    using Fn = NSArray *(*)(id, SEL, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), error);
+}
+
+- (BOOL)lc32_createDirectoryAtPath:(NSString *)path
+       withIntermediateDirectories:(BOOL)createIntermediates
+                        attributes:(NSDictionary *)attributes
+                             error:(NSError **)error {
+    SEL sel = @selector(createDirectoryAtPath:withIntermediateDirectories:attributes:error:);
+    using Fn = BOOL (*)(id, SEL, NSString *, BOOL, NSDictionary *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path),
+        createIntermediates, attributes, error);
+}
+
+- (BOOL)lc32_removeItemAtPath:(NSString *)path error:(NSError **)error {
+    SEL sel = @selector(removeItemAtPath:error:);
+    using Fn = BOOL (*)(id, SEL, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), error);
+}
+
+- (NSData *)lc32_contentsAtPath:(NSString *)path {
+    SEL sel = @selector(contentsAtPath:);
+    using Fn = NSData *(*)(id, SEL, NSString *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path));
+}
+
+- (BOOL)lc32_createFileAtPath:(NSString *)path
+                     contents:(NSData *)data
+                   attributes:(NSDictionary *)attr {
+    SEL sel = @selector(createFileAtPath:contents:attributes:);
+    using Fn = BOOL (*)(id, SEL, NSString *, NSData *, NSDictionary *);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(path), data, attr);
+}
+
+- (BOOL)lc32_copyItemAtPath:(NSString *)srcPath
+                     toPath:(NSString *)dstPath
+                      error:(NSError **)error {
+    SEL sel = @selector(copyItemAtPath:toPath:error:);
+    using Fn = BOOL (*)(id, SEL, NSString *, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(srcPath),
+        LC32HostPathForGuestFileManagerPath(dstPath), error);
+}
+
+- (BOOL)lc32_moveItemAtPath:(NSString *)srcPath
+                     toPath:(NSString *)dstPath
+                      error:(NSError **)error {
+    SEL sel = @selector(moveItemAtPath:toPath:error:);
+    using Fn = BOOL (*)(id, SEL, NSString *, NSString *, NSError **);
+    return ((Fn)LC32NativeHostMethod(self, sel))(
+        self, sel, LC32HostPathForGuestFileManagerPath(srcPath),
+        LC32HostPathForGuestFileManagerPath(dstPath), error);
+}
+
+@end
+
+@interface LC32LegacyFileManagerHooks : NSObject
+@end
+
+@implementation LC32LegacyFileManagerHooks
++ (void)load {
+    Class fm = objc_getClass("NSFileManager");
+    if(!fm) return;
+    struct HookEntry {
+        SEL original;
+        SEL replacement;
+    };
+    const HookEntry entries[] = {
+        {@selector(attributesOfFileSystemForPath:error:),
+         @selector(lc32_attributesOfFileSystemForPath:error:)},
+        {@selector(fileSystemAttributesAtPath:),
+         @selector(lc32_fileSystemAttributesAtPath:)},
+        {@selector(attributesOfItemAtPath:error:),
+         @selector(lc32_attributesOfItemAtPath:error:)},
+        {@selector(fileExistsAtPath:),
+         @selector(lc32_fileExistsAtPath:)},
+        {@selector(fileExistsAtPath:isDirectory:),
+         @selector(lc32_fileExistsAtPath:isDirectory:)},
+        {@selector(isReadableFileAtPath:),
+         @selector(lc32_isReadableFileAtPath:)},
+        {@selector(isWritableFileAtPath:),
+         @selector(lc32_isWritableFileAtPath:)},
+        {@selector(isExecutableFileAtPath:),
+         @selector(lc32_isExecutableFileAtPath:)},
+        {@selector(isDeletableFileAtPath:),
+         @selector(lc32_isDeletableFileAtPath:)},
+        {@selector(contentsOfDirectoryAtPath:error:),
+         @selector(lc32_contentsOfDirectoryAtPath:error:)},
+        {@selector(createDirectoryAtPath:withIntermediateDirectories:attributes:error:),
+         @selector(lc32_createDirectoryAtPath:withIntermediateDirectories:attributes:error:)},
+        {@selector(removeItemAtPath:error:),
+         @selector(lc32_removeItemAtPath:error:)},
+        {@selector(contentsAtPath:),
+         @selector(lc32_contentsAtPath:)},
+        {@selector(createFileAtPath:contents:attributes:),
+         @selector(lc32_createFileAtPath:contents:attributes:)},
+        {@selector(copyItemAtPath:toPath:error:),
+         @selector(lc32_copyItemAtPath:toPath:error:)},
+        {@selector(moveItemAtPath:toPath:error:),
+         @selector(lc32_moveItemAtPath:toPath:error:)},
+    };
+    for(const HookEntry &entry : entries) {
+        LC32RegisterHostSelectorHook(fm, entry.original,
+            {entry.replacement, nullptr});
+    }
+}
+@end

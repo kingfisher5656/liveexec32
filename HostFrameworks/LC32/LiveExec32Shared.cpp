@@ -1223,13 +1223,22 @@ static void ExposeLegacyHomeBesideBundle(const std::string &guestHome,
             strcmp(resolvedParent, resolvedHome) == 0) {
         return;
     }
-    for(const char *name : {"Documents", "Library", "tmp"}) {
-        const std::string sibling = parent + "/" + name;
-        struct stat metadata = {};
-        if(lstat(sibling.c_str(), &metadata) == 0) continue;
-        sharedHandle.fs->addGuestPathAlias(sibling, guestHome + "/" + name);
-        LC32_DEBUG_PRINTF("legacy HOME alias %s -> %s/%s\n",
-            sibling.c_str(), guestHome.c_str(), name);
+    std::vector<std::string> parents;
+    parents.push_back(parent);
+    if(parent.rfind("/private/var/", 0) == 0) {
+        parents.push_back(parent.substr(strlen("/private")));
+    } else if(parent.rfind("/var/", 0) == 0) {
+        parents.push_back("/private" + parent);
+    }
+    for(const std::string &candidateParent : parents) {
+        for(const char *name : {"Documents", "Library", "tmp"}) {
+            const std::string sibling = candidateParent + "/" + name;
+            struct stat metadata = {};
+            if(lstat(sibling.c_str(), &metadata) == 0) continue;
+            sharedHandle.fs->addGuestPathAlias(sibling, guestHome + "/" + name);
+            LC32_DEBUG_PRINTF("legacy HOME alias %s -> %s/%s\n",
+                sibling.c_str(), guestHome.c_str(), name);
+        }
     }
 }
 

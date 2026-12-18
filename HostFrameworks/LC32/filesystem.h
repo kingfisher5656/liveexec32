@@ -12,7 +12,7 @@ class LC32Filesystem {
 
 private:
     bool isSubpath(string_view target, string_view base);
-    bool pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output);
+    bool pathLeftToRight(const vector<string>& leftVec, const vector<string>& rightVec, const char *input, char *output, bool *matchedNonRootMount = nullptr);
 
 public:
     void destroy() {
@@ -26,6 +26,7 @@ public:
     void addGuestPathAlias(string guest, string target);
     bool pathGuestToHost(uint32_t inputAddr, char *output);
     bool pathGuestToHost(const char *input, char *output);
+    bool pathGuestToHost(const char *input, char *output, bool *usedExplicitMapping);
     bool pathHostToGuest(const char *input, uint32_t outputAddr);
     bool pathHostToGuest(const char *input, char *output);
 

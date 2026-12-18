@@ -8480,8 +8480,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
             LC32NativeSetViewNeedsLayout(contentView);
             [self scheduleGuestLayout];
         }
-        if(_geometryMode ==
-                LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas &&
+        if(LC32GeometryModePreservesPhoneCanvas(_geometryMode) &&
                 !LC32ControllerIsMoviePlayer(_guestContentController)) {
             LC32FitLegacyCanvasSiblingViews(self.view, canvasView);
         }
@@ -8564,8 +8563,7 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     /* A movie root covers the game's renderer while it plays; that renderer
      * goes back to the rootless window fit afterwards and must keep its
      * untransformed portrait drawable for it (9mm). */
-    if(_geometryMode ==
-            LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas &&
+    if(LC32GeometryModePreservesPhoneCanvas(_geometryMode) &&
             _canvasView &&
             !LC32ControllerIsMoviePlayer(_guestContentController)) {
         LC32FitLegacyCanvasSiblingViews(self.view, _canvasView);
