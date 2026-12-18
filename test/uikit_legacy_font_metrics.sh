@@ -87,12 +87,14 @@ for sdk in 0 7 10 11; do
         # Isolate each layout case, then run eight mixed animated/nonanimated
         # presentation/dismissal cycles in one process to check native cleanup,
         # and dismiss an ordinary full-screen controller (completion included).
-        for test_case in plain text untitled titled repeat modal; do
+        for test_case in plain text untitled titled repeat modal early; do
             alert_case=$test_case
             repeat_alerts=NO
             ordinary_modal=NO
+            early_alert=NO
             if [ "$test_case" = repeat ]; then alert_case=plain; repeat_alerts=YES; fi
             if [ "$test_case" = modal ]; then alert_case=plain; ordinary_modal=YES; fi
+            if [ "$test_case" = early ]; then alert_case=plain; early_alert=YES; fi
             log="$workdir/sdk$sdk-$language-$test_case.log"
             status=0
             bounded "$run_timeout" xcrun simctl launch --console "$device" "$bundle" \
@@ -100,6 +102,7 @@ for sdk in 0 7 10 11; do
                 -LC32ExpectedLanguage "$language" -LC32AlertCase "$alert_case" \
                 -LC32RepeatAlerts "$repeat_alerts" \
                 -LC32OrdinaryModalOnly "$ordinary_modal" \
+                -LC32EarlyAlertDismiss "$early_alert" \
                 >"$log" 2>&1 || status=$?
             echo "Font test launch SDK$sdk/$language/$test_case status=$status"
             sed -n '1,160p' "$log"

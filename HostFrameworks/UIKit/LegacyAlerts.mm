@@ -15,6 +15,7 @@
 - (void)_windowControllerBasedPresentViewController:(UIViewController *)presented
                                     withTransition:(int)transition completion:(void (^)(void))completion;
 - (void)_didFinishDismissTransition:(UIViewController *)dismissed;
+- (id)_transitionCoordinator;
 @end
 
 struct LC32AlertBuildVersion { uint32_t platform, version; };
@@ -32,6 +33,7 @@ struct NativeMethod {
 
 NativeMethod alertPolicy, publicPresent, modernPresent, viewInit, viewHosting;
 NativeMethod windowPolicy, publicDismiss, privateDismiss, finishDismiss, finishDismissWithController;
+NativeMethod transitionCoordinator;
 NativeMethod alertAnimator, builtinDelegate, builtinDuration, builtinAnimator;
 NativeMethod textEffectsSceneBounds;
 NativeMethod windowTransitionDone, presentationCompletion;
@@ -318,6 +320,19 @@ void FinishDismissWithController(UIViewController *self, SEL selector, UIViewCon
     ((void (*)(id, SEL, UIViewController *))finishDismissWithController.original)(self, selector, dismissed);
 }
 
+// Modern alert presentations run through UIPresentationController, whose active
+// transition coordinator is only queried when _transitionCoordinator takes its
+// modern policy branch. Under a pre-iOS-8 SDK it looks up UIWindowController's
+// legacy transition controller instead and returns nil, so
+// _UIAlertControllerShimPresenter skips animateAlongsideTransition:completion:
+// and dismisses while the alert is still presenting. UIKit drops that
+// dismissal, leaving short-lived UIAlertView spinners (Scribble Hero's
+// "Loading / Please Wait...") stuck on screen blocking all touches.
+id TransitionCoordinator(UIViewController *self, SEL selector) {
+    PolicyScope scope(DismissesAlert(self), transitionCoordinator);
+    return ((id (*)(id, SEL))transitionCoordinator.original)(self, selector);
+}
+
 // The same path fetches the caller's completion block for a finished dismissal
 // from _presentationCompletionBlock. iOS 26.4 split UIViewController's single
 // pending action in two, and that getter only reads the presentation's: the
@@ -390,6 +405,9 @@ bool PrepareAlertHooks(void *nativeImage) {
     if([controller instancesRespondToSelector:@selector(_didFinishDismissTransition:)] &&
        !Prepare(finishDismissWithController, controller, "_didFinishDismissTransition:", "v", {"@"}, nativeImage))
         return false;
+    if([controller instancesRespondToSelector:@selector(_transitionCoordinator)] &&
+       !Prepare(transitionCoordinator, controller, "_transitionCoordinator", "@", {}, nativeImage))
+        return false;
     return true;
 }
 } // namespace
@@ -456,6 +474,8 @@ bool PrepareAlertHooks(void *nativeImage) {
         Replace(finishDismiss, (IMP)FinishDismiss);
         if(finishDismissWithController.method)
             Replace(finishDismissWithController, (IMP)FinishDismissWithController);
+        if(transitionCoordinator.method)
+            Replace(transitionCoordinator, (IMP)TransitionCoordinator);
         Replace(alertAnimator, (IMP)AnimateAlert);
         Replace(builtinDuration, (IMP)BuiltinDuration);
         Replace(builtinAnimator, (IMP)AnimateBuiltin);

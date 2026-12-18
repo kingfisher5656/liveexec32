@@ -294,6 +294,76 @@ static unsigned checkEmptySheetHeaders(UIView *view) {
     exit(failures ? 1 : 0);
 }
 
+static NSArray<UIWindow *> *allVisibleWindows(void) {
+    SEL allSel = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    if([UIWindow respondsToSelector:allSel]) {
+        return ((NSArray<UIWindow *> *(*)(id, SEL, BOOL, BOOL))objc_msgSend)(
+            UIWindow.class, allSel, YES, YES);
+    }
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if(!window.hidden) [windows addObject:window];
+        }
+    }
+    return windows;
+}
+
+static UIWindow *visibleAlertShimWindow(void) {
+    Class shimWindow = NSClassFromString(@"_UIAlertControllerShimPresenterWindow");
+    if(!shimWindow) return nil;
+    for(UIWindow *window in allVisibleWindows()) {
+        if([window isKindOfClass:shimWindow] && !window.hidden) return window;
+    }
+    return nil;
+}
+
+static void logEarlyAlertFailureState(NSString *tag, UIWindow *shim) {
+    if(!shim) return;
+    printf("legacy-font-%s-shim: window=%p hidden=%d key=%d root=%s presented=%s\n",
+        tag.UTF8String, (__bridge void *)shim, (int)shim.hidden, (int)shim.isKeyWindow,
+        shim.rootViewController ? class_getName(shim.rootViewController.class) : "nil",
+        shim.rootViewController.presentedViewController ?
+            class_getName(shim.rootViewController.presentedViewController.class) : "nil");
+}
+
+- (void)runEarlyAlertDismissCycle:(BOOL)immediate {
+    NSString *tag = immediate ? @"early-alert-0ms" : @"early-alert-50ms";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Loading\nPlease Wait..."
+        message:nil delegate:nil cancelButtonTitle:nil otherButtonTitles:nil];
+    [alert show];
+    void (^dismissNow)(void) = ^{
+        UIWindow *shim = visibleAlertShimWindow();
+        id coord = shim.rootViewController.transitionCoordinator;
+        printf("legacy-font-%s: shim=%p coordinator=%p policy=%d\n",
+            tag.UTF8String, (__bridge void *)shim, (__bridge void *)coord,
+            nativeWindowTransformPolicy());
+        check([tag stringByAppendingString:@"-has-coordinator"], shim != nil && coord != nil);
+        [alert dismissWithClickedButtonIndex:0 animated:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                UIWindow *afterShim = visibleAlertShimWindow();
+                printf("legacy-font-%s-after: visible=%d shim=%p policy=%d\n",
+                    tag.UTF8String, (int)alert.isVisible, (__bridge void *)afterShim,
+                    nativeWindowTransformPolicy());
+                if(afterShim) logEarlyAlertFailureState(tag, afterShim);
+                check([tag stringByAppendingString:@"-dismissed"],
+                    !alert.isVisible && afterShim == nil);
+                check([tag stringByAppendingString:@"-policy-unchanged"],
+                    nativeWindowTransformPolicy() == self.originalWindowPolicy);
+                if(immediate) [self runEarlyAlertDismissCycle:NO];
+                else [self finish];
+            });
+    };
+#pragma clang diagnostic pop
+    if(immediate) dismissNow();
+    else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+        dispatch_get_main_queue(), dismissNow);
+}
+
 - (void)finishAfterNestedModalControl {
     // The alert completion runs inside UIKit's native dismissal stack. Start
     // an unrelated modal dismissal synchronously there: an alert-only policy
@@ -528,7 +598,9 @@ static unsigned checkEmptySheetHeaders(UIView *view) {
     [self.window makeKeyAndVisible];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
         dispatch_get_main_queue(), ^{
-            if([[NSUserDefaults standardUserDefaults] boolForKey:@"LC32OrdinaryModalOnly"])
+            if([[NSUserDefaults standardUserDefaults] boolForKey:@"LC32EarlyAlertDismiss"])
+                [self runEarlyAlertDismissCycle:YES];
+            else if([[NSUserDefaults standardUserDefaults] boolForKey:@"LC32OrdinaryModalOnly"])
                 [self finishAfterNestedModalControl];
             else [self showAlertCase:(unsigned)index];
         });
