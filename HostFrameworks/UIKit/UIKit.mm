@@ -72,6 +72,8 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 - (void)scheduleGuestLayout;
 - (void)fitGuestCanvasSiblings;
 - (BOOL)applyGuestRootFrame:(CGRect)frame;
+- (BOOL)guestRootFrameFromNativeFrame:(CGRect)frame
+                             outFrame:(CGRect *)outFrame;
 - (BOOL)isGuestContentView:(UIView *)view;
 - (void)dropGuestRootQuarterTurn;
 - (UIView *)guestCanvasView;
@@ -8528,6 +8530,50 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
     return YES;
 }
 
+/* Inverse of -applyGuestRootFrame: for guest reads of the landscape canvas
+ * root's -frame. Pre-iOS-8 UIKit rotated a landscape root controller's view
+ * inside the portrait window, so its -frame was in portrait window coordinates
+ * (e.g. 320x568) while its -bounds were landscape (568x320). Engines such as
+ * Firemonkeys' PlatformImpl (Need for Speed Most Wanted) size child GL views
+ * from (parentView.frame.size.height, parentView.frame.size.width) assuming
+ * that portrait -frame; returning the unturned canvas frame swaps the GL view
+ * to 320x568 and squeezes it onto the left half of the screen. */
+- (BOOL)guestRootFrameFromNativeFrame:(CGRect)frame
+                             outFrame:(CGRect *)outFrame {
+    UIView *contentView = _guestContentView;
+    if(!outFrame || !contentView || !_canvasView ||
+            _geometryMode !=
+                LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
+            !isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+            !isfinite(frame.size.width) || !isfinite(frame.size.height) ||
+            !(frame.size.height > 0) ||
+            !(frame.size.width > frame.size.height)) {
+        return NO;
+    }
+    const CGFloat longEdge = LC32GuestPhoneCanvasLongEdge();
+    const CGFloat shortEdge = LC32GuestPhoneCanvasShortEdge();
+    if(frame.size.width > longEdge + 0.5 ||
+            frame.size.height > shortEdge + 0.5) {
+        return NO;
+    }
+    const CGPoint landscapeCenter = CGPointMake(
+        CGRectGetMidX(frame), CGRectGetMidY(frame));
+    // Inverse of -applyGuestRootFrame: (LandscapeRight +90 deg, Left -90 deg).
+    const bool landscapeLeft =
+        self.interfaceOrientation == UIInterfaceOrientationLandscapeLeft;
+    const CGPoint portraitCenter = landscapeLeft
+        ? CGPointMake(landscapeCenter.y, longEdge - landscapeCenter.x)
+        : CGPointMake(shortEdge - landscapeCenter.y, landscapeCenter.x);
+    const CGFloat portraitWidth = frame.size.height;
+    const CGFloat portraitHeight = frame.size.width;
+    *outFrame = CGRectMake(
+        portraitCenter.x - portraitWidth * 0.5,
+        portraitCenter.y - portraitHeight * 0.5,
+        portraitWidth, portraitHeight);
+    return YES;
+}
+
 /* LC32UIKitReplacesUnityViewTurn: the game turned its GL root to a landscape
  * side itself. The canvas already shows that side, and the landscape bounds
  * the game sets next match it. */
@@ -9541,23 +9587,56 @@ static void LC32WindowDidAddSubview(id self, SEL _cmd, UIView *subview) {
     });
 }
 
+static LC32LegacyIPadContainerController *LC32LegacyContainerForCanvasChild(
+        UIView *view) {
+    UIView *canvas = LC32NativeViewSuperview(view);
+    if(![canvas isKindOfClass:LC32LegacyCanvasWrapperView.class]) return nil;
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForWindow(LC32NativeViewWindow(view));
+    if(!container) {
+        /* Before makeKeyAndVisible attaches the container's view to the
+         * window, view.window is still nil; walk up from _canvasView to its
+         * owning container controller. */
+        UIView *wrapper = LC32NativeViewSuperview(canvas);
+        if([wrapper isKindOfClass:LC32LegacyCanvasWrapperView.class]) {
+            UIResponder *responder = wrapper.nextResponder;
+            if([responder isKindOfClass:
+                    LC32LegacyIPadContainerController.class]) {
+                container = (LC32LegacyIPadContainerController *)responder;
+            }
+        }
+    }
+    return container;
+}
+
 /* A guest frame on the canvas root is in the old portrait window's
  * coordinates; see -[LC32LegacyIPadContainerController applyGuestRootFrame:]. */
 static void (*LC32OriginalViewSetFrame)(id, SEL, CGRect);
 
 static void LC32ViewSetFrame(id self, SEL _cmd, CGRect frame) {
     UIView *view = (UIView *)self;
-    if(frame.size.height > frame.size.width &&
-            [LC32NativeViewSuperview(view)
-                isKindOfClass:LC32LegacyCanvasWrapperView.class]) {
+    if(frame.size.height > frame.size.width) {
         LC32LegacyIPadContainerController *container =
-            LC32LegacyContainerForWindow(LC32NativeViewWindow(view));
+            LC32LegacyContainerForCanvasChild(view);
         if([container isGuestContentView:view] &&
                 [container applyGuestRootFrame:frame]) {
             return;
         }
     }
     LC32OriginalViewSetFrame(self, _cmd, frame);
+}
+
+/* GuestSelectorHooks.mm, for guest reads of -[UIView frame]. */
+extern "C" bool LC32UIKitGuestViewFrameInPortraitWindow(
+        UIView *view, CGRect nativeFrame, CGRect *outFrame) {
+    if(!pthread_main_np() || !view || !outFrame ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas()) {
+        return false;
+    }
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForCanvasChild(view);
+    return [container isGuestContentView:view] &&
+        [container guestRootFrameFromNativeFrame:nativeFrame outFrame:outFrame];
 }
 
 /* LegacyRotation.mm: report a sideways start to this controller as a turn from

@@ -901,9 +901,12 @@ extern "C" bool LC32UIKitGuestIsPhoneAppOnPad(void);
 #import "LC32LegacyRotation.h"
 
 extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void);
+extern "C" bool LC32UIKitGuestViewFrameInPortraitWindow(
+    UIView *view, CGRect nativeFrame, CGRect *outFrame);
 
 @interface UIView (LC32LandscapeLaunchBounds)
 - (CGRect)lc32_guestViewBounds;
+- (CGRect)lc32_guestViewFrame;
 @end
 
 @implementation UIView (LC32LandscapeLaunchBounds)
@@ -960,6 +963,17 @@ extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void);
     return CGRectMake(bounds.origin.x, bounds.origin.y,
         screenBounds.size.height, screenBounds.size.width);
 }
+
+- (CGRect)lc32_guestViewFrame {
+    using RectGetter = CGRect (*)(id, SEL);
+    const CGRect frame = ((RectGetter)LC32NativeHostMethod(self,
+        @selector(frame)))(self, @selector(frame));
+    CGRect guestFrame;
+    if(LC32UIKitGuestViewFrameInPortraitWindow(self, frame, &guestFrame)) {
+        return guestFrame;
+    }
+    return frame;
+}
 @end
 
 @implementation CADisplayLink (LC32GuestInitialPresentation)
@@ -981,6 +995,8 @@ extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void);
 + (void)load {
     LC32RegisterHostSelectorHook(UIView.class, @selector(bounds),
         {@selector(lc32_guestViewBounds), nullptr});
+    LC32RegisterHostSelectorHook(UIView.class, @selector(frame),
+        {@selector(lc32_guestViewFrame), nullptr});
     // Run after the complete guest setter (including native subclass overrides),
     // never for setters issued by UIKit's own layout or compatibility code.
     auto geometryChanged = [](id view, const uint64_t *) {
