@@ -113,6 +113,8 @@ typedef NS_ENUM(NSUInteger, LC32LegacyIPadGeometryMode) {
 @property(nonatomic, assign) UIWindow *window;
 @end
 
+static void LC32RestoreLegacyCanvasSiblingViews(UIWindow *window);
+
 /*
 symbol = r0 + r1 << 32
 r0 = r2
@@ -1285,6 +1287,7 @@ void LC32InstallGuestWindowRootViewController(
         if(container) {
             [container setGuestContentController:nil
                                      geometryMode:geometryMode];
+            LC32RestoreLegacyCanvasSiblingViews(window);
         }
         UIView *rootView = nil;
         LC32NativeViewIfLoaded(controller, &rootView);
@@ -8027,6 +8030,36 @@ static bool LC32CoverWindowWithTurnedCanvasRoot(UIView *rootView) {
 }
 @end
 
+struct LC32LegacyCanvasSiblingState {
+    CGAffineTransform originalTransform;
+    CGPoint originalCenter;
+    CGAffineTransform appliedTransform;
+    CGPoint appliedCenter;
+};
+const void *LC32LegacyCanvasSiblingStateKey = &LC32LegacyCanvasSiblingStateKey;
+
+static void LC32RestoreLegacyCanvasSiblingViews(UIWindow *window) {
+    if(!window) return;
+    for(UIView *view in LC32NativeViewSubviews(window)) {
+        NSValue *savedValue = objc_getAssociatedObject(
+            view, LC32LegacyCanvasSiblingStateKey);
+        if(!savedValue) continue;
+        LC32LegacyCanvasSiblingState state;
+        [savedValue getValue:&state size:sizeof(state)];
+        objc_setAssociatedObject(view, LC32LegacyCanvasSiblingStateKey,
+            nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        const CGAffineTransform curTransform = LC32NativeViewTransform(view);
+        const CGPoint curCenter = LC32NativeViewCenter(view);
+        if(LC32TransformNearlyEquals(curTransform, state.appliedTransform)) {
+            LC32NativeSetViewTransform(view, state.originalTransform);
+        }
+        if(fabs(curCenter.x - state.appliedCenter.x) <= 0.5 &&
+                fabs(curCenter.y - state.appliedCenter.y) <= 0.5) {
+            LC32NativeSetViewCenter(view, state.originalCenter);
+        }
+    }
+}
+
 static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
                                             UIView *canvasView) {
     UIWindow *window = containerView.window;
@@ -8045,10 +8078,36 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
         const CGFloat scale = area.size.width / size.width;
         if(!(scale > 0) || !isfinite(scale)) continue;
         hasSiblings = true;
-        LC32NativeSetViewTransform(view,
-            CGAffineTransformMakeScale(scale, scale));
-        LC32NativeSetViewCenter(view,
-            CGPointMake(CGRectGetMidX(area), CGRectGetMidY(area)));
+        const CGAffineTransform newTransform =
+            CGAffineTransformMakeScale(scale, scale);
+        const CGPoint newCenter = CGPointMake(
+            CGRectGetMidX(area), CGRectGetMidY(area));
+        NSValue *savedValue = objc_getAssociatedObject(
+            view, LC32LegacyCanvasSiblingStateKey);
+        LC32LegacyCanvasSiblingState state;
+        const CGAffineTransform curTransform = LC32NativeViewTransform(view);
+        const CGPoint curCenter = LC32NativeViewCenter(view);
+        if(savedValue) {
+            [savedValue getValue:&state size:sizeof(state)];
+            if(!LC32TransformNearlyEquals(curTransform, state.appliedTransform)) {
+                state.originalTransform = curTransform;
+            }
+            if(fabs(curCenter.x - state.appliedCenter.x) > 0.5 ||
+                    fabs(curCenter.y - state.appliedCenter.y) > 0.5) {
+                state.originalCenter = curCenter;
+            }
+        } else {
+            state.originalTransform = curTransform;
+            state.originalCenter = curCenter;
+        }
+        state.appliedTransform = newTransform;
+        state.appliedCenter = newCenter;
+        objc_setAssociatedObject(view, LC32LegacyCanvasSiblingStateKey,
+            [NSValue valueWithBytes:&state
+                           objCType:@encode(LC32LegacyCanvasSiblingState)],
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        LC32NativeSetViewTransform(view, newTransform);
+        LC32NativeSetViewCenter(view, newCenter);
     }
     if(!hasSiblings) return;
     containerView.backgroundColor = UIColor.clearColor;

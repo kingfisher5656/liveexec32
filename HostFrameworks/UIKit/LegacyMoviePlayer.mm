@@ -106,10 +106,13 @@ IMP LC32OriginalMoviePlayerStop;
 IMP LC32OriginalMoviePlayerPlay;
 IMP LC32OriginalMoviePlayerPrepareToPlay;
 IMP LC32OriginalMoviePlayerInitWithContentURL;
+IMP LC32OriginalMoviePlayerSetContentURL;
+IMP LC32OriginalMoviePlayerLoadState;
 IMP LC32OriginalPostNotification;
 IMP LC32OriginalPostNotificationNameObjectUserInfo;
 NSString *LC32MoviePlayerDidFinishName;
 const void *LC32MoviePlayerStoppedKey = &LC32MoviePlayerStoppedKey;
+const void *LC32MoviePlayerLocalFileKey = &LC32MoviePlayerLocalFileKey;
 const void *LC32MoviePlayerPlayingPostedKey = &LC32MoviePlayerPlayingPostedKey;
 // Set once a player's DidFinish was delivered (cleared by -play).
 const void *LC32MoviePlayerFinishedKey = &LC32MoviePlayerFinishedKey;
@@ -402,14 +405,73 @@ void LC32LegacyMoviePlayerStop(id self, SEL cmd) {
     LC32RunMovieAutoDismiss(self);
 }
 
+void LC32RecordMoviePlayerLocalFile(id player, NSURL *url) {
+    if(!player) return;
+    const BOOL isFile = [url isKindOfClass:NSURL.class] && url.isFileURL;
+    objc_setAssociatedObject(player, LC32MoviePlayerLocalFileKey,
+        isFile ? @YES : @NO, OBJC_ASSOCIATION_RETAIN);
+}
+
 id LC32LegacyMoviePlayerInitWithContentURL(id self, SEL cmd, NSURL *url) {
     id player = ((id (*)(id, SEL, NSURL *))
         LC32OriginalMoviePlayerInitWithContentURL)(self, cmd, url);
+    LC32RecordMoviePlayerLocalFile(player, url);
     if([player respondsToSelector:@selector(setShouldAutoplay:)]) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(
             player, @selector(setShouldAutoplay:), YES);
     }
     return player;
+}
+
+void LC32LegacyMoviePlayerSetContentURL(id self, SEL cmd, NSURL *url) {
+    LC32RecordMoviePlayerLocalFile(self, url);
+    ((void (*)(id, SEL, NSURL *))LC32OriginalMoviePlayerSetContentURL)(
+        self, cmd, url);
+}
+
+/*
+ * On iOS 3.2-8, MPMoviePlayerController reported both
+ * MPMovieLoadStatePlayable (1 << 0) and MPMovieLoadStatePlaythroughOK (1 << 1)
+ * once a local movie (or buffered stream) could play through without stalling.
+ * Current MediaPlayer's AVPlayerViewController shim only sets Playable and
+ * never sets PlaythroughOK. Games that poll loadState & PlaythroughOK (Need
+ * for Speed: Hot Pursuit's -[ViewVideo preloaded]) never saw preloading finish
+ * until cleanup cleared mMoviePlayer, and then pushed their dead ViewVideo
+ * back onto the window above ViewGLES (blocking touches on the left half of
+ * the screen).
+ */
+NSUInteger LC32LegacyMoviePlayerLoadState(id self, SEL cmd) {
+    NSUInteger state = ((NSUInteger (*)(id, SEL))
+        LC32OriginalMoviePlayerLoadState)(self, cmd);
+    constexpr NSUInteger playable = 1u << 0;
+    constexpr NSUInteger playthroughOK = 1u << 1;
+    constexpr NSUInteger stalled = 1u << 2;
+    if(!(state & playable) || (state & playthroughOK) || (state & stalled))
+        return state;
+    NSNumber *localFile = objc_getAssociatedObject(
+        self, LC32MoviePlayerLocalFileKey);
+    if(localFile.boolValue) {
+        return state | playthroughOK;
+    }
+    if(NSThread.isMainThread) {
+        if(!localFile && [self respondsToSelector:@selector(contentURL)]) {
+            NSURL *url = ((NSURL *(*)(id, SEL))objc_msgSend)(
+                self, @selector(contentURL));
+            if([url isKindOfClass:NSURL.class] && url.isFileURL) {
+                return state | playthroughOK;
+            }
+        }
+        id avPlayer = LC32MoviePlayerAVPlayer(self);
+        id item = [avPlayer respondsToSelector:@selector(currentItem)]
+            ? ((id (*)(id, SEL))objc_msgSend)(avPlayer, @selector(currentItem))
+            : nil;
+        if([item respondsToSelector:@selector(isPlaybackLikelyToKeepUp)] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(
+                    item, @selector(isPlaybackLikelyToKeepUp))) {
+            return state | playthroughOK;
+        }
+    }
+    return state;
 }
 
 /*
@@ -1836,6 +1898,18 @@ void LC32InstallLegacyMoviePlayerStopHooks() {
     if(viewMethod && !LC32OriginalMoviePlayerView) {
         LC32OriginalMoviePlayerView = method_setImplementation(
             viewMethod, (IMP)LC32LegacyMoviePlayerView);
+    }
+    Method setContentURL = class_getInstanceMethod(
+        playerClass, @selector(setContentURL:));
+    if(setContentURL && !LC32OriginalMoviePlayerSetContentURL) {
+        LC32OriginalMoviePlayerSetContentURL = method_setImplementation(
+            setContentURL, (IMP)LC32LegacyMoviePlayerSetContentURL);
+    }
+    Method loadState = class_getInstanceMethod(
+        playerClass, @selector(loadState));
+    if(loadState && !LC32OriginalMoviePlayerLoadState) {
+        LC32OriginalMoviePlayerLoadState = method_setImplementation(
+            loadState, (IMP)LC32LegacyMoviePlayerLoadState);
     }
 }
 
