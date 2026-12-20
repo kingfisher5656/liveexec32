@@ -440,6 +440,7 @@ static inline BOOL LC32BundleMayRetainLegacyLandscapePhoneCanvas(
  *   auto      today's per-case rules (default)
  *   original  the screen iOS itself gave the game on a later iPhone: 320x480
  *             (3:2) without 568-point launch art, else 320x568 (16:9)
+ *   3:2       320x480 even with 568-point launch art
  *   wide      320x568 even without tall launch art (screen-relative engines)
  *   4:3       360x480, the iPad's shape, for screen-relative engines; on an
  *             iPad, games with an iPad layout get the 768x1024 iPad screen
@@ -449,6 +450,7 @@ static inline BOOL LC32BundleMayRetainLegacyLandscapePhoneCanvas(
 typedef enum {
     LC32AspectModeAuto,
     LC32AspectModeOriginal,
+    LC32AspectModeThreeTwo,
     LC32AspectModeWide,
     LC32AspectModeFill,
     LC32AspectModeFourThree,
@@ -458,6 +460,8 @@ static inline LC32AspectMode LC32AspectModeFromString(const char *value) {
     if(!value) return LC32AspectModeAuto;
     if(strcmp(value, "original") == 0 || strcmp(value, "1") == 0)
         return LC32AspectModeOriginal;
+    if(strcmp(value, "3:2") == 0)
+        return LC32AspectModeThreeTwo;
     if(strcmp(value, "wide") == 0 || strcmp(value, "16:9") == 0)
         return LC32AspectModeWide;
     if(strcmp(value, "fill") == 0 || strcmp(value, "native") == 0)
@@ -523,6 +527,11 @@ static inline LC32AspectCanvas LC32BundleAspectCanvasForHost(
     if(mode == LC32AspectModeFill) return result;
     result.letterboxed = YES;
     result.landscape = LC32BundleLaunchesLandscape(bundle);
+    if(mode == LC32AspectModeThreeTwo) {
+        result.longEdge = 480;
+        result.shortEdge = 320;
+        return result;
+    }
     if(mode == LC32AspectModeFourThree) {
         result.longEdge = 480;
         result.shortEdge = 360;
@@ -605,8 +614,9 @@ static inline BOOL LC32BundleModernTallLaunchArt(
  *     on a phone at least 414 points wide)
  *   568-point launch art: 320x568
  *   otherwise: 320x480
- * original picks that screen; wide never goes below 16:9 (320x568); fill
- * keeps the whole scene and auto keeps today's full-screen behaviour. */
+ * original picks that screen; 3:2 forces 320x480; wide never goes below 16:9
+ * (320x568); 4:3 forces 360x480; fill keeps the whole scene and auto keeps
+ * today's full-screen behaviour. */
 typedef struct {
     /* NO: the mode does not change this bundle (it fills the scene). */
     BOOL applies;
@@ -628,6 +638,12 @@ static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
     result.applies = YES;
     if(mode == LC32AspectModeFill) return result;
     NSDictionary *info = [bundle infoDictionary];
+    if(mode == LC32AspectModeThreeTwo) {
+        result.letterboxed = YES;
+        result.shortEdge = 320;
+        result.longEdge = 480;
+        return result;
+    }
     if(mode == LC32AspectModeFourThree) {
         result.letterboxed = YES;
         result.shortEdge = 360;

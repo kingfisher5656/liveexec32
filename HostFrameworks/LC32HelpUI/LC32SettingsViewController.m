@@ -118,6 +118,9 @@ static LC32Setting *LC32ShapeSetting(NSArray *inherit) {
         LC32Option(@"Original", @"original",
             @"The shape iOS gave this game: 3:2, 16:9, or 375×667 for iOS 8+ "
             "games made for the iPhone 6"),
+        LC32Option(@"3:2", @"3:2",
+            @"Always 320×480 (the 3.5-inch iPhone screen), even with an "
+            "iPhone 5 or newer launch image"),
         LC32Option(@"16:9", @"wide",
             @"Never 3:2: at least a 320×568 screen, even without an iPhone 5 "
             "launch image. Works only in games that adapt to the screen size"),
@@ -689,8 +692,9 @@ static NSString *LC32OptionTitle(LC32Setting *setting, NSString *value) {
 static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
     if([key isEqualToString:@"LC32_ASPECT"]) {
         NSDictionary *names = @{@"auto": @"Automatic shape",
-            @"original": @"Original shape", @"wide": @"16:9",
-            @"4:3": @"4:3", @"ipad": @"4:3", @"fill": @"Full screen"};
+            @"original": @"Original shape", @"3:2": @"3:2", @"wide": @"16:9",
+            @"16:9": @"16:9", @"4:3": @"4:3", @"ipad": @"4:3",
+            @"fill": @"Full screen", @"native": @"Full screen"};
         return names[value] ?: [@"Shape " stringByAppendingString:value];
     }
     if([key isEqualToString:@"LC32_CANVAS_SCALE"])
