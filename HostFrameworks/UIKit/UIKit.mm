@@ -999,9 +999,10 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
          * hard-codes a 1024-point-wide iPad movie view. RoomBreak 4 enters
          * iPad mode only when CCDirector.winSize is 1024x768 at launch.
          * Ancient War 2 hard-codes a 1024x768 iPad view, video ad frame, and
-         * touch coordinate scaling. Monsters, Inc. Run, Doodle Fit, and Zombie
-         * Highway lay out their iPad UI for a fixed 768x1024 screen and draw
-         * into a corner on larger iPads without the classic screen. */
+         * touch coordinate scaling. Monsters, Inc. Run, Doodle Fit, Zombie
+         * Highway, and Eternity Warriors lay out their iPad UI for a fixed
+         * 768x1024 / 1024x768 screen and draw into part of a larger iPad
+         * without the classic screen. */
         const bool knownClassic =
             [identifier isEqualToString:@"com.idsoftware.ragehd"] ||
             [identifier isEqualToString:@"com.gameloft.9mm"] ||
@@ -1012,6 +1013,7 @@ const LC32LegacyCanvasPolicy& LC32GuestLegacyCanvasPolicy(void) {
             [identifier isEqualToString:@"com.disney.MonstersRun"] ||
             [identifier isEqualToString:@"com.gamelion.doodlefit"] ||
             [identifier isEqualToString:@"com.renderpaz.zombiehwy"] ||
+            [identifier isEqualToString:@"com.glu.fantasybros"] ||
             ([identifier isEqualToString:@"com.epicgames.ZenGarden"] &&
              !LC32UIKitIPadScreenIsClassicHeight());
         bool classicAllowed;
@@ -5181,7 +5183,8 @@ extern "C" bool LC32NativeLegacyRotationUsesLegacyPolicy(Class cls);
  * CCDirector.winSize and detect iPad layout (winSize == 1024x768) right
  * after makeKeyAndVisible. Hold the turned view in the classic 1024x768
  * coordinate space (center 384,512) rather than the scene-sized window. */
-static void LC32RotateClassicIPadGLRootAtLaunch(UIWindow *window) {
+static void LC32RotateClassicIPadGLRootAtLaunch(UIWindow *window,
+                                                bool layoutView = true) {
     static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
     static bool rotating = false;
     if(rotating || !window || !window.guest_selfOrNull ||
@@ -5301,7 +5304,7 @@ static void LC32RotateClassicIPadGLRootAtLaunch(UIWindow *window) {
                 [CATransaction commit];
             }
         }];
-        if(Dynarmic_guest_thread_is_registered() &&
+        if(layoutView && Dynarmic_guest_thread_is_registered() &&
                 LC32NativeViewSuperview(view) == window &&
                 view.nextResponder == controller) {
             LC32NativeSetViewNeedsLayout(view);
@@ -5701,15 +5704,13 @@ static bool LC32UIKitReplacesUnityViewTurn(
  *
  * The answer is needed before the first drawable allocation, so this does not
  * wait for LC32CanQueryGuestOrientation; the canvas is chosen when old UIKit
- * asked as well (root assignment, makeKeyAndVisible, or the end of launch for
- * a main-nib window). Asking can change the engine's state (RAGE HD
- * recalibrates its accelerometer), so ask only once, the launch side last.
- *
- * Not covered: a main-nib game that allocates its only drawable inside its
- * launch method, before the postponed adoption (LC32FitPostponedNibGLRoot
- * keeps that view portrait). Its engine may not be able to answer yet. */
+ * asked as well (root assignment, makeKeyAndVisible, a main-nib window's
+ * addSubview:, or the end of launch for a main-nib window). Asking can change
+ * the engine's state (RAGE HD recalibrates its accelerometer), so ask only
+ * once, the launch side last. */
 bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
-                                    UIView *contentView) {
+                                    UIView *contentView,
+                                    bool cacheRefusal = true) {
     static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
     const SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
     const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
@@ -5759,9 +5760,15 @@ bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
             asking = false;
         }
         answer = @(landscape);
-        objc_setAssociatedObject(controller,
-            &LC32LegacyGLRootTurnsLandscapeKey, answer,
-            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        /* During a main-nib window's addSubview:, a game whose engine is not
+         * initialized yet may refuse every orientation and only accept
+         * landscape once didFinishLaunching finishes. Leave that refusal
+         * uncached so post-launch adoption can ask again. */
+        if(cacheRefusal || portrait || landscape) {
+            objc_setAssociatedObject(controller,
+                &LC32LegacyGLRootTurnsLandscapeKey, answer,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         fprintf(stderr, "LC32: GL root controller %s %s\n",
             object_getClassName(controller),
             portrait ? "accepts portrait; not turned"
@@ -9777,17 +9784,7 @@ static char LC32PostponedNibAdoptionKey;
 /* Set once the launch delegate returned and the postponed adoption ran. */
 static bool LC32PostponedNibAdoptionDone;
 
-static bool LC32IsPostponedNibGLRoot(UIWindow *window, UIView *view) {
-    if(!view || LC32PostponedNibAdoptionDone || !objc_getAssociatedObject(
-                window, &LC32PostponedNibAdoptionKey) ||
-            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
-            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
-            LC32GameProfileLandscapeGLRoot() ||
-            LC32NativeWindowRootViewController(window)) return false;
-    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
-    if(![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass] ||
-            !LC32TransformNearlyEquals(LC32NativeViewTransform(view),
-                                       CGAffineTransformIdentity)) return false;
+static UIViewController *LC32PostponedNibGLRootOwner(UIView *view) {
     // The native getter: the guest must not run before UIKit adds the view.
     using NextResponder = UIResponder *(*)(id, SEL);
     static NextResponder nextResponder = reinterpret_cast<NextResponder>(
@@ -9796,9 +9793,24 @@ static bool LC32IsPostponedNibGLRoot(UIWindow *window, UIView *view) {
     UIView *rootView = nil;
     if(![next isKindOfClass:UIViewController.class] ||
             !LC32NativeViewIfLoaded((UIViewController *)next, &rootView) ||
-            rootView != view ||
+            rootView != view) return nil;
+    return (UIViewController *)next;
+}
+
+static bool LC32IsPostponedNibGLRoot(UIWindow *window, UIView *view) {
+    if(!view || LC32PostponedNibAdoptionDone || !objc_getAssociatedObject(
+                window, &LC32PostponedNibAdoptionKey) ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas() ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            LC32NativeWindowRootViewController(window)) return false;
+    static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+    if(![LC32NativeViewLayer(view) isKindOfClass:eaglLayerClass] ||
+            !LC32TransformNearlyEquals(LC32NativeViewTransform(view),
+                                       CGAffineTransformIdentity)) return false;
+    UIViewController *controller = LC32PostponedNibGLRootOwner(view);
+    if(!controller ||
             !LC32WindowNeedsImmediateLegacyPhoneCanvas(
-                window, (UIViewController *)next)) return false;
+                window, controller)) return false;
     /* Any other size is the game's own choice. */
     const CGSize size = LC32NativeViewBounds(view).size;
     if(CGSizeEqualToSize(size, CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
@@ -9806,12 +9818,23 @@ static bool LC32IsPostponedNibGLRoot(UIWindow *window, UIView *view) {
         return true;
     return LC32OriginalDefaultInitialViewFrame && CGSizeEqualToSize(size,
         LC32OriginalDefaultInitialViewFrame(
-            next, NSSelectorFromString(@"_defaultInitialViewFrame")).size);
+            controller, NSSelectorFromString(@"_defaultInitialViewFrame")).size);
 }
 
 static void LC32FitPostponedNibGLRoot(UIWindow *window, UIView *view) {
-    const CGSize canvas = CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
-                                     LC32GuestPhoneCanvasLongEdge());
+    UIViewController *controller = LC32PostponedNibGLRootOwner(view);
+    const bool turnsLandscape =
+        (LC32GameProfileLandscapeGLRoot() &&
+         !(LC32GuestInterfacePolicy().declaredOrientations &
+           (UIInterfaceOrientationMaskPortrait |
+            UIInterfaceOrientationMaskPortraitUpsideDown))) ||
+        (controller && LC32LegacyGLRootTurnsLandscape(
+            controller, view, /*cacheRefusal=*/false));
+    const CGSize canvas = turnsLandscape
+        ? CGSizeMake(LC32GuestPhoneCanvasLongEdge(),
+                     LC32GuestPhoneCanvasShortEdge())
+        : CGSizeMake(LC32GuestPhoneCanvasShortEdge(),
+                     LC32GuestPhoneCanvasLongEdge());
     const CGSize size = LC32NativeViewBounds(view).size;
     if(LC32NativeViewSuperview(view) != window ||
             CGSizeEqualToSize(size, canvas)) return;
@@ -9830,14 +9853,19 @@ static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
         window.guest_selfOrNull && LC32GuestUsesFixedLandscapePhoneCanvas()
             ? LC32LegacyContainerForWindow(window) : nil;
     if([container restoreGuestContentView:subview]) return;
-    if(!LC32PostponedNibAdoptionDone &&
-            objc_getAssociatedObject(window, &LC32PostponedNibAdoptionKey) &&
-            !LC32NativeWindowRootViewController(window)) {
+    const bool postponedNib = !LC32PostponedNibAdoptionDone &&
+        objc_getAssociatedObject(window, &LC32PostponedNibAdoptionKey) &&
+        !LC32NativeWindowRootViewController(window);
+    if(postponedNib) {
         LC32PreserveRootlessRendererAutoresizing(window, true);
     }
     const bool nibGLRoot = LC32IsPostponedNibGLRoot(window, subview);
     LC32OriginalWindowAddSubview(self, _cmd, subview);
-    if(nibGLRoot) LC32FitPostponedNibGLRoot(window, subview);
+    if(nibGLRoot) {
+        LC32FitPostponedNibGLRoot(window, subview);
+    } else if(postponedNib && LC32GuestUsesClassicIPadScreen()) {
+        LC32RotateClassicIPadGLRootAtLaunch(window, false);
+    }
 }
 
 /* Tapsonic builds its gameplay EAGLView with -initWithCoder:nil. Old UIKit
@@ -9973,8 +10001,13 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
             }
             return;
         }
-        if(!LC32MainInterfaceLoadDepth && LC32GuestUsesClassicIPadScreen()) {
-            LC32RotateClassicIPadGLRootAtLaunch(self);
+        if(LC32GuestUsesClassicIPadScreen()) {
+            if(!LC32MainInterfaceLoadDepth) {
+                LC32RotateClassicIPadGLRootAtLaunch(self);
+            } else {
+                objc_setAssociatedObject(self, &LC32PostponedNibAdoptionKey,
+                                         @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
         }
         LC32WatchFullScreenRootlessWindow(self);
         // The renderer's view may be added right after this call.
