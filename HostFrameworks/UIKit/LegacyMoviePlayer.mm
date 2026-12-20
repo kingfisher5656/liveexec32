@@ -113,6 +113,9 @@ IMP LC32OriginalPostNotificationNameObjectUserInfo;
 NSString *LC32MoviePlayerDidFinishName;
 const void *LC32MoviePlayerStoppedKey = &LC32MoviePlayerStoppedKey;
 const void *LC32MoviePlayerLocalFileKey = &LC32MoviePlayerLocalFileKey;
+const void *LC32MoviePlayerPreparedKey = &LC32MoviePlayerPreparedKey;
+const void *LC32MoviePlayerOwnedByControllerKey =
+    &LC32MoviePlayerOwnedByControllerKey;
 const void *LC32MoviePlayerPlayingPostedKey = &LC32MoviePlayerPlayingPostedKey;
 // Set once a player's DidFinish was delivered (cleared by -play).
 const void *LC32MoviePlayerFinishedKey = &LC32MoviePlayerFinishedKey;
@@ -412,6 +415,40 @@ void LC32RecordMoviePlayerLocalFile(id player, NSURL *url) {
         isFile ? @YES : @NO, OBJC_ASSOCIATION_RETAIN);
 }
 
+/*
+ * Like MPMoviePlayerViewController, a stand-alone MPMoviePlayerController on
+ * iPhone OS 3.2-4.x began preloading from -initWithContentURL:. Games such as
+ * Spore Origins (Core_MovieController, SDK 4.3) observe
+ * MPMoviePlayerLoadStateDidChangeNotification and never call -prepareToPlay or
+ * -play until that notification arrives; on current MediaPlayer the player
+ * stays at MPMovieLoadStateUnknown forever and the game hangs on a black
+ * screen. Start preloading asynchronously once the guest finishes configuring
+ * the player, unless it belongs to an MPMoviePlayerViewController (which runs
+ * its own loader) or the guest already called -prepareToPlay / -play / -stop.
+ */
+void LC32ScheduleLegacyMoviePlayerAutoPrepare(id player, NSURL *url) {
+    if(!player || !url || LC32GetGuestExecutableSDKVersion() >= 0x50000)
+        return;
+    __weak id weakPlayer = player;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id strongPlayer = weakPlayer;
+        if(!strongPlayer || LC32MoviePlayerWasStopped(strongPlayer) ||
+                objc_getAssociatedObject(
+                    strongPlayer, LC32MoviePlayerOwnedByControllerKey) ||
+                objc_getAssociatedObject(
+                    strongPlayer, LC32MoviePlayerPreparedKey) ||
+                ![strongPlayer respondsToSelector:@selector(prepareToPlay)] ||
+                ![strongPlayer respondsToSelector:@selector(loadState)])
+            return;
+        const NSUInteger loadState =
+            ((NSUInteger (*)(id, SEL))objc_msgSend)(
+                strongPlayer, @selector(loadState));
+        if(loadState != 0) return;
+        ((void (*)(id, SEL))objc_msgSend)(
+            strongPlayer, @selector(prepareToPlay));
+    });
+}
+
 id LC32LegacyMoviePlayerInitWithContentURL(id self, SEL cmd, NSURL *url) {
     id player = ((id (*)(id, SEL, NSURL *))
         LC32OriginalMoviePlayerInitWithContentURL)(self, cmd, url);
@@ -420,6 +457,7 @@ id LC32LegacyMoviePlayerInitWithContentURL(id self, SEL cmd, NSURL *url) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(
             player, @selector(setShouldAutoplay:), YES);
     }
+    LC32ScheduleLegacyMoviePlayerAutoPrepare(player, url);
     return player;
 }
 
@@ -484,8 +522,6 @@ NSUInteger LC32LegacyMoviePlayerLoadState(id self, SEL cmd) {
  * after -play, show its view in an overlay window the way the old framework
  * did, turned to the landscape side the app uses, and let a tap skip it.
  */
-const void *LC32MoviePlayerOwnedByControllerKey =
-    &LC32MoviePlayerOwnedByControllerKey;
 const void *LC32MoviePlayerOverlayKey = &LC32MoviePlayerOverlayKey;
 constexpr int64_t LC32StandaloneMovieDelay = 300 * NSEC_PER_MSEC;
 
@@ -1216,6 +1252,8 @@ void LC32LegacyMoviePlayerSetFullscreenAnimated(id self, SEL cmd,
 
 void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     LC32SetMoviePlayerStopped(self, false);
+    objc_setAssociatedObject(self, LC32MoviePlayerPreparedKey, @YES,
+        OBJC_ASSOCIATION_RETAIN);
     // An explicit -play replaces the one-shot autoplay.
     objc_setAssociatedObject(self, LC32MoviePlayerAutoplayedKey, @YES,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1342,6 +1380,8 @@ void LC32LegacyMoviePlayerSetEndPlaybackTime(id self, SEL cmd,
 // Also reached from the native -play, which prepares the player first.
 void LC32LegacyMoviePlayerPrepareToPlay(id self, SEL cmd) {
     LC32SetMoviePlayerStopped(self, false);
+    objc_setAssociatedObject(self, LC32MoviePlayerPreparedKey, @YES,
+        OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(self, LC32MoviePlayerPlayingPostedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     id previousItem = LC32MoviePlayerCurrentItem(self);

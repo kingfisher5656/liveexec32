@@ -1091,6 +1091,28 @@ public:
              "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
             {0x000be9c8, 0xe1a01006, 0xe1a02000, 0xe1a00004, 0xe3a02004,
              "Mirror's Edge for iPad uses UTF-8 in Mayhem::Request::HandleError"},
+            /*
+             * Spore Origins 1.0.78 (armv6 Thumb, non-PIE at 0x1000): EA's
+             * retired Synergy server (https://synergy.eamobile.com) now hits
+             * AWS API Gateway and answers /m2u/api/core/getMessage with HTTP
+             * 403 JSON {"message":"Missing Authentication Token"} (no
+             * resultCode or messageId). EAMTX_Network never checks the HTTP
+             * status code, so NetworkHandler_CallBack (0x88d1c) sees
+             * [nil intValue] == 0 >= 0, builds an EAMTX_Message with
+             * messageId == nil, and -[EAMTX_UserInfo showMessages] pops up a
+             * "Missing Authentication Token" UIAlertView. Dismissing that alert
+             * calls -[EAMTX_UserInfo messageFinished:keep:NO] (0x8bd30), which
+             * does [m_ExcludedMessageIds addObject:nil] and crashes with
+             * NSInvalidArgumentException. Skip building the dead-server
+             * message at 0x89388 ("bne 0x8938c; b 0x896ec" -> "mov r8, r8;
+             * b 0x896ec") and return immediately from -[EAMTX_UserInfo
+             * showMessages] at 0x8bdac ("push {r4,r5,r7,lr}" -> "bx lr") so
+             * any previously archived bogus message cannot crash either.
+             */
+            {0x00089388, 0x2e00e1b5, 0xe1afd100, 0x465948e3, 0xe1af46c0,
+             "Spore Origins skips dead-server EAMTX getMessage popups"},
+            {0x0008bdac, 0x0001a066, 0xaf02b5b0, 0x49114c10, 0xaf024770,
+             "Spore Origins skips dead-server EAMTX showMessages alerts"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
