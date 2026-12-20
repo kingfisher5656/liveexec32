@@ -3,6 +3,7 @@
 #import <LC32/LC32.h>
 #import <objc/runtime.h>
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,8 +19,57 @@
  * C strings get their own associated storage: the generic guest buffer also
  * backs CFStringGetCharactersPtr, whose UniChar pointer must survive a later
  * UTF8String on the same string.
+ *
+ * Legacy iOS 2/3 games (notably Gameloft's H.A.W.X across all seven profile
+ * and settings save/load paths) fetch -[NSString UTF8String], immediately
+ * release the enclosing NSAutoreleasePool, and then pass the pointer to
+ * fopen(). On original iOS, CFString / _NSInlineData bytes sit past the
+ * ObjC header and pool drain did not allocate, so the path survived. Here
+ * the bytes start at offset 0 of a standalone malloc block, so free() inside
+ * [pool release] immediately overwrote bytes 0..9 with tiny_free_list
+ * metadata or recycled the block before fopen(). Quarantining recently freed
+ * small C-string buffers in a bounded FIFO ring keeps those bytes intact
+ * across an immediate pool drain and fopen() sequence without leaking.
  */
 static const void *kLC32CStringBuffer = &kLC32CStringBuffer;
+
+enum {
+    kLC32CStringQuarantineSlots = 64,
+    kLC32CStringQuarantineMaxBytes = 4096,
+};
+
+static pthread_mutex_t gLC32CStringQuarantineLock = PTHREAD_MUTEX_INITIALIZER;
+static void *gLC32CStringQuarantine[kLC32CStringQuarantineSlots];
+static uint32_t gLC32CStringQuarantineHead = 0;
+
+static void LC32QuarantineOrFreeCStringBytes(void *bytes, uint32_t capacity) {
+    if(!bytes) return;
+    if(capacity > kLC32CStringQuarantineMaxBytes) {
+        free(bytes);
+        return;
+    }
+    pthread_mutex_lock(&gLC32CStringQuarantineLock);
+    void *evicted = gLC32CStringQuarantine[gLC32CStringQuarantineHead];
+    gLC32CStringQuarantine[gLC32CStringQuarantineHead] = bytes;
+    gLC32CStringQuarantineHead =
+        (gLC32CStringQuarantineHead + 1u) % kLC32CStringQuarantineSlots;
+    pthread_mutex_unlock(&gLC32CStringQuarantineLock);
+    free(evicted);
+}
+
+@interface LC32CStringGuestBuffer : LC32GuestBuffer
+@end
+
+@implementation LC32CStringGuestBuffer
+- (void)dealloc {
+    void *bytes = _bytes;
+    uint32_t capacity = _capacity;
+    _bytes = NULL;
+    _capacity = 0;
+    LC32QuarantineOrFreeCStringBytes(bytes, capacity);
+    [super dealloc];
+}
+@end
 
 static char *LC32ZeroPaddedCStringBuffer(id string, uint32_t required) {
     if(!string || !required || required > UINT32_MAX - 32) return NULL;
@@ -28,7 +78,7 @@ static char *LC32ZeroPaddedCStringBuffer(id string, uint32_t required) {
         LC32GuestBuffer *buffer =
             objc_getAssociatedObject(string, kLC32CStringBuffer);
         if(!buffer) {
-            buffer = [LC32GuestBuffer new];
+            buffer = [LC32CStringGuestBuffer new];
             objc_setAssociatedObject(string, kLC32CStringBuffer, buffer,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             [buffer release];
