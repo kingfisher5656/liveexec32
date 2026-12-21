@@ -1,6 +1,7 @@
 @import Foundation;
 
 #import "bridge.h"
+#import "host_selector_hooks.h"
 #import "../../GuestFrameworks/Foundation/LC32FoundationBridge.h"
 
 #include <atomic>
@@ -665,3 +666,41 @@ u64 LC32InvokeHostNSStringFormat(u64 host_self,
     }
     return [(id)result guest_self];
 }
+
+@implementation NSString (LC32LegacyCharacterAtIndex)
+- (unichar)lc32_guestCharacterAtIndex:(NSUInteger)index {
+    /* On 32-bit iOS (CoreFoundation's _CFStringCheckAndGetCharacterAtIndex),
+     * the bounds check compared signed 32-bit CFIndex `idx >= length` without
+     * testing `idx < 0`. Signed underflows such as `i - 1` at `i == 0`
+     * (0xFFFFFFFF, i.e. (int32_t)-1 in SEED 2.0.0 -[Function getArrText1:::])
+     * passed that check instead of raising an out-of-bounds exception. On a
+     * 64-bit host the zero-extended 32-bit argument fails unsigned
+     * `index >= length` and terminates the app. Return 0 (without reading out
+     * of bounds) for negative 32-bit indices while leaving positive
+     * out-of-bounds indices (including 32-bit NSNotFound == INT32_MAX) to
+     * native NSString validation. */
+    if(index > INT32_MAX && index <= UINT32_MAX) {
+        static std::atomic<bool> logged{false};
+        if(!logged.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr,
+                "LC32: NSString characterAtIndex: negative 32-bit index "
+                "0x%lx -> 0\n",
+                static_cast<unsigned long>(index));
+        }
+        return 0;
+    }
+    using Getter = unichar (*)(id, SEL, NSUInteger);
+    return ((Getter)LC32NativeHostMethod(self, @selector(characterAtIndex:)))(
+        self, @selector(characterAtIndex:), index);
+}
+@end
+
+@interface LC32LegacyNSStringHooks : NSObject
+@end
+
+@implementation LC32LegacyNSStringHooks
++ (void)load {
+    LC32RegisterHostSelectorHook(NSString.class, @selector(characterAtIndex:),
+        {@selector(lc32_guestCharacterAtIndex:), nullptr});
+}
+@end

@@ -118,6 +118,29 @@ int main(int argc, const char **argv) {
             extInit && HasCharacters((NSString *)extInit, extA, 5));
         if(extInit) CFRelease(extInit);
 
+        /* Negative 32-bit signed indices (e.g. i - 1 at i == 0 -> 0xFFFFFFFF)
+         * bypassed 32-bit CoreFoundation's signed `idx >= length` check. */
+        NSString *heapStr = [NSString stringWithFormat:@"%s",
+            "I can surely find a great adventure out on the continent..."];
+        NSString *shortStr = [NSString stringWithFormat:@"%s", "Okay~"];
+        NSString *constStr = @"SEED";
+        NSString *emptyStr = @"";
+        Check("characterAtIndex-negative-heap",
+            [heapStr characterAtIndex:(NSUInteger)-1] == 0 &&
+            [heapStr characterAtIndex:0x80000000U] == 0 &&
+            [heapStr characterAtIndex:0] == 'I' &&
+            [heapStr characterAtIndex:heapStr.length - 1] == '.');
+        Check("characterAtIndex-negative-short",
+            [shortStr characterAtIndex:(NSUInteger)-1] == 0 &&
+            [shortStr characterAtIndex:0] == 'O' &&
+            [shortStr characterAtIndex:4] == '~');
+        Check("characterAtIndex-negative-const",
+            [constStr characterAtIndex:(NSUInteger)-1] == 0 &&
+            [constStr characterAtIndex:0] == 'S' &&
+            [constStr characterAtIndex:3] == 'D');
+        Check("characterAtIndex-negative-empty",
+            [emptyStr characterAtIndex:(NSUInteger)-1] == 0);
+
         printf("characters: %u checks, %u failures\n", checks, failures);
         return failures != 0;
     }
