@@ -19,11 +19,13 @@ static void report(const char *name, BOOL passed) {
 
 @interface LC32LegacyWindowDelegate : NSObject <UIApplicationDelegate>
 @property(nonatomic, retain) UIWindow *window;
+@property(nonatomic, retain) UINavigationController *navigationController;
 @end
 
 @implementation LC32LegacyWindowDelegate
 
 @synthesize window = _window;
+@synthesize navigationController = _navigationController;
 
 - (void)applicationDidFinishLaunching:(UIApplication *)application {
     (void)application;
@@ -33,6 +35,13 @@ static void report(const char *name, BOOL passed) {
         self.window = [[UIWindow alloc] initWithFrame:archivedFrame];
 #if !__has_feature(objc_arc)
         [self.window release];
+#endif
+        UIViewController *unusedRoot = [[UIViewController alloc] init];
+        self.navigationController =
+            [[UINavigationController alloc] initWithRootViewController:unusedRoot];
+#if !__has_feature(objc_arc)
+        [unusedRoot release];
+        [self.navigationController release];
 #endif
         LC32LegacyWindowContentView *content =
             [[LC32LegacyWindowContentView alloc]
@@ -46,6 +55,8 @@ static void report(const char *name, BOOL passed) {
         const NSUInteger originalSubviewCount = self.window.subviews.count;
         const BOOL initialPassed =
             self.window.rootViewController == nil &&
+            (!self.navigationController.isViewLoaded ||
+             self.navigationController.view.window == nil) &&
             originalSubviewCount == 2 &&
             self.window.subviews.firstObject == background &&
             self.window.subviews.lastObject == content;
@@ -53,6 +64,9 @@ static void report(const char *name, BOOL passed) {
         [self.window makeKeyAndVisible];
 
         const BOOL rootHiddenPassed = self.window.rootViewController == nil;
+        const BOOL unusedControllerSkippedPassed =
+            !self.navigationController.isViewLoaded ||
+            self.navigationController.view.window == nil;
         NSArray<UIView *> *installedSubviews = self.window.subviews;
         const BOOL hierarchyPassed =
             content.superview == self.window &&
@@ -65,6 +79,8 @@ static void report(const char *name, BOOL passed) {
         NSArray<UIView *> *repeatedSubviews = self.window.subviews;
         const BOOL idempotencePassed =
             self.window.rootViewController == nil &&
+            (!self.navigationController.isViewLoaded ||
+             self.navigationController.view.window == nil) &&
             repeatedSubviews.count == installedSubviewCount &&
             repeatedSubviews.count >= 2 &&
             repeatedSubviews[repeatedSubviews.count - 2] == background &&
@@ -77,6 +93,8 @@ static void report(const char *name, BOOL passed) {
 
         report("initial-shape", initialPassed);
         report("guest-root-remains-nil", rootHiddenPassed);
+        report("unused-delegate-controller-not-adopted",
+               unusedControllerSkippedPassed);
         report("direct-subview-preserved", hierarchyPassed);
         report("repeated-make-key-is-idempotent", idempotencePassed);
         report("archived-geometry-preserved", geometryPassed);
@@ -103,6 +121,7 @@ static void report(const char *name, BOOL passed) {
 
 - (void)dealloc {
 #if !__has_feature(objc_arc)
+    [_navigationController release];
     [_window release];
     [super dealloc];
 #endif

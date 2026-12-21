@@ -7117,6 +7117,19 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
         if(controller) break;
     }
 
+    /* When the window already holds direct subviews and none of them is owned
+     * by a view controller, install the inert direct-view root behind them
+     * instead of guessing an unattached controller from the app delegate.
+     * Main-nib games built from Xcode templates can leave an unused controller
+     * outlet (such as Inotia 3's UINavigationController with "Root View
+     * Controller") wired on the delegate while rendering into a direct
+     * EAGLView child of the window. */
+    if(!controller && LC32InstallLegacyDirectSubviewRoot(window)) {
+        LC32ApplyLegacyWindowPolicy(window);
+        LC32ScaleLegacyIPadWindow(window);
+        return;
+    }
+
     /* iOS never made up a root controller. An empty window shown during launch
      * by an iOS 6+ game gets its own in the same launch method: Unity 4.3
      * (Honkai Gakuen) shows the window first, then installs its splash
@@ -7142,12 +7155,6 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
                 break;
             }
         }
-    }
-
-    if(!controller && LC32InstallLegacyDirectSubviewRoot(window)) {
-        LC32ApplyLegacyWindowPolicy(window);
-        LC32ScaleLegacyIPadWindow(window);
-        return;
     }
 
     if(controller) {
