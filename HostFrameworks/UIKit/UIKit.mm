@@ -1725,12 +1725,14 @@ bool LC32LegacyWindowHasAncestorCompositor(
     return false;
 }
 
-bool LC32WindowUsesRootlessPhoneCanvas(UIWindow *window) {
+bool LC32WindowUsesRootlessPhoneCanvas(
+        UIWindow *window, bool installingDirectRoot = false) {
     return window && window.guest_selfOrNull &&
         LC32GetGuestExecutableSDKVersion() < 0x80000 &&
         LC32GuestUsesFixedLandscapePhoneCanvas() &&
-        ([LC32NativeWindowRootViewController(window)
-            isKindOfClass:LC32LegacyWindowRootController.class] ||
+        (installingDirectRoot ||
+         [LC32NativeWindowRootViewController(window)
+             isKindOfClass:LC32LegacyWindowRootController.class] ||
          [objc_getAssociatedObject(
              window, LC32HideLegacyDirectGuestWindowRootKey) boolValue]);
 }
@@ -2056,8 +2058,10 @@ bool LC32WindowIsPortraitHostedLandscape(UIWindow *window) {
  * as a portrait canvas in the compatibility container (Grabatron). Both are
  * upright in their window once UIKit no longer turns it for a landscape scene,
  * so hosting them only needs the portrait scene. */
-bool LC32WindowUsesPortraitPhoneCanvas(UIWindow *window) {
-    if(LC32WindowUsesRootlessPhoneCanvas(window)) return true;
+bool LC32WindowUsesPortraitPhoneCanvas(
+        UIWindow *window, bool installingDirectRoot = false) {
+    if(LC32WindowUsesRootlessPhoneCanvas(window, installingDirectRoot))
+        return true;
     LC32LegacyIPadContainerController *container =
         window && window.guest_selfOrNull
             ? LC32LegacyContainerForWindow(window) : nil;
@@ -2186,13 +2190,16 @@ UIDeviceOrientation LC32SceneDeviceOrientation(UIWindowScene *scene) {
 }
 
 void LC32DecidePortraitHostedLandscape(UIWindow *window,
-                                       UIInterfaceOrientation current) {
+                                       UIInterfaceOrientation current,
+                                       bool installingDirectRoot = false) {
     if(LC32PortraitHostedLandscape != LC32PortraitHostState::Undecided ||
             !LC32MaskForInterfaceOrientation(current) ||
-            !LC32WindowUsesPortraitPhoneCanvas(window)) return;
+            !LC32WindowUsesPortraitPhoneCanvas(window, installingDirectRoot))
+        return;
     /* A rootless window sized like the guest screen is turned as a whole
      * (Starfront); one already resized to the scene is the 9mm shape. */
-    const bool rootless = LC32WindowUsesRootlessPhoneCanvas(window);
+    const bool rootless =
+        LC32WindowUsesRootlessPhoneCanvas(window, installingDirectRoot);
     const CGRect windowBounds = LC32NativeViewLayer(window).bounds;
     if(rootless && !LC32WindowHasGuestPortraitCanvasSize(
             LC32NativeViewLayer(window)) &&
@@ -6900,6 +6907,33 @@ void LC32ApplyLegacyWindowPolicy(UIWindow *window) {
                 });
             }
         }
+        if(scene && (currentMask & UIInterfaceOrientationMaskPortrait) &&
+                [rootController isKindOfClass:
+                    LC32LegacyWindowRootController.class] &&
+                !(LC32PortraitHostFollowsLandscapeDevice(window) &&
+                  LC32PortraitHostDeviceIsSideways(window))) {
+            /* If the synthetic root was attached before portrait-hosting was
+             * decided (e.g. before the window joined a scene or got its canvas
+             * bounds), UIKit already turned the window and its transform layer
+             * to landscape inside this portrait scene. Sync it back now so the
+             * portrait-hosted placement does not sit inside a rotated layer. */
+            static SEL getOrientation =
+                sel_registerName("_windowInterfaceOrientation");
+            static SEL updateOrientation =
+                sel_registerName("_updateToInterfaceOrientation:duration:force:");
+            if([window respondsToSelector:getOrientation] &&
+                    [window respondsToSelector:updateOrientation]) {
+                const UIInterfaceOrientation windowOrientation =
+                    ((UIInterfaceOrientation (*)(id, SEL))objc_msgSend)(
+                        window, getOrientation);
+                if(UIInterfaceOrientationIsLandscape(windowOrientation)) {
+                    ((void (*)(id, SEL, UIInterfaceOrientation,
+                        NSTimeInterval, BOOL))objc_msgSend)(
+                            window, updateOrientation,
+                            UIInterfaceOrientationPortrait, 0, NO);
+                }
+            }
+        }
         return;
     }
 
@@ -7019,6 +7053,15 @@ bool LC32InstallLegacyDirectSubviewRoot(UIWindow *window) {
     if(!existingSubviewCount) return false;
 
     LC32PreserveRootlessRendererAutoresizing(window, true);
+    /* Decide portrait-hosted landscape before assigning the synthetic root so
+     * UIKit sees a portrait-only supportedInterfaceOrientations mask during
+     * setRootViewController: instead of turning _UIWindowTransformLayer to
+     * landscape inside an already-portrait scene (Spore Origins). */
+    if(window.windowScene) {
+        const UIInterfaceOrientation current =
+            LC32WindowSceneOrientation(window, LC32WindowSceneBounds(window));
+        LC32DecidePortraitHostedLandscape(window, current, true);
+    }
 
     UIViewController *controller =
         [[LC32LegacyWindowRootController alloc] initWithNibName:nil
