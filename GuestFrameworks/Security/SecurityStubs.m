@@ -200,12 +200,6 @@ SecPolicyRef SecPolicyCreateWithProperties(CFTypeRef identifier,
     return NULL;
 }
 
-OSStatus SecTrustSetPolicies(SecTrustRef trust, CFTypeRef policies) {
-    (void)trust;
-    (void)policies;
-    return errSecUnimplemented;
-}
-
 OSStatus SecTrustCopyPolicies(SecTrustRef trust, CFArrayRef *policies) {
     (void)trust;
     if(policies) *policies = NULL;
@@ -221,20 +215,6 @@ OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef trust, Boolean allow) {
 OSStatus SecTrustGetNetworkFetchAllowed(SecTrustRef trust, Boolean *allow) {
     (void)trust;
     if(allow) *allow = false;
-    return errSecUnimplemented;
-}
-
-OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
-                                       CFArrayRef anchors) {
-    (void)trust;
-    (void)anchors;
-    return errSecUnimplemented;
-}
-
-OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
-                                           Boolean anchorsOnly) {
-    (void)trust;
-    (void)anchorsOnly;
     return errSecUnimplemented;
 }
 
@@ -254,25 +234,6 @@ OSStatus SecTrustSetVerifyDate(SecTrustRef trust, CFDateRef verifyDate) {
 CFAbsoluteTime SecTrustGetVerifyTime(SecTrustRef trust) {
     (void)trust;
     return 0;
-}
-
-OSStatus SecTrustGetTrustResult(SecTrustRef trust,
-                                SecTrustResultType *result) {
-    (void)trust;
-    if(result) *result = kSecTrustResultInvalid;
-    return errSecUnimplemented;
-}
-
-CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
-    (void)trust;
-    return 0;
-}
-
-SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
-                                                 CFIndex index) {
-    (void)trust;
-    (void)index;
-    return NULL;
 }
 
 CFDataRef SecTrustCopyExceptions(SecTrustRef trust) {

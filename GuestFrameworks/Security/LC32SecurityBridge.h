@@ -42,6 +42,17 @@ typedef enum : uint32_t {
     LC32SecurityOpTrustCopyInfo = 5,
     LC32SecurityOpCertificateCreateWithData = 6,
     LC32SecurityOpCertificateCopyData = 7,
+    LC32SecurityOpPolicyCreateSSL = 8,
+    LC32SecurityOpPolicyCreateBasicX509 = 9,
+    LC32SecurityOpTrustCreateWithCertificates = 10,
+    LC32SecurityOpTrustSetPolicies = 11,
+    LC32SecurityOpTrustSetAnchorCertificates = 12,
+    LC32SecurityOpTrustSetAnchorCertificatesOnly = 13,
+    LC32SecurityOpTrustEvaluate = 14,
+    LC32SecurityOpTrustGetTrustResult = 15,
+    LC32SecurityOpTrustGetCertificateCount = 16,
+    LC32SecurityOpTrustGetCertificateAtIndex = 17,
+    LC32SecurityOpTrustCopyPublicKey = 18,
 } LC32SecurityOpcode;
 
 #endif

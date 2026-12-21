@@ -404,12 +404,6 @@ OSStatus SecKeyRawSign(SecKeyRef key, SecPadding padding,
     return errSecUnimplemented;
 }
 
-SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
-    (void)server;
-    (void)hostname;
-    return NULL;
-}
-
 CFTypeID SecPolicyGetTypeID(void) {
     return 0;
 }
@@ -478,28 +472,137 @@ CFDataRef SecCertificateCopyData(SecCertificateRef certificate) {
     return (CFDataRef)LC32SecurityFinishOwnedResult(status, guestResult);
 }
 
+/*
+ * AFNetworking (e.g. Heyzap/Chartboost AFSecurityPolicy) builds its policy
+ * array with [policies addObject:(__bridge_transfer id)SecPolicyCreateSSL(...)]
+ * / SecPolicyCreateBasicX509() and then evaluates or pins the trust chain, so
+ * returning NULL aborts with NSInvalidArgumentException on the first HTTPS
+ * authentication challenge.
+ */
+SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname) {
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpPolicyCreateSSL, &status,
+        (uint64_t)(server ? 1 : 0), LC32_SECURITY_HOST(hostname));
+    return (SecPolicyRef)LC32SecurityFinishOwnedResult(status, guestResult);
+}
+
 SecPolicyRef SecPolicyCreateBasicX509(void) {
-    return NULL;
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32SecurityDispatch(
+        LC32SecurityOpPolicyCreateBasicX509, NULL, 0, &status);
+    return (SecPolicyRef)LC32SecurityFinishOwnedResult(status, guestResult);
 }
 
 OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates,
                                         CFTypeRef policies,
                                         SecTrustRef *trust) {
-    (void)certificates;
-    (void)policies;
     if(trust) *trust = NULL;
-    return errSecUnimplemented;
+    if(!certificates || !trust) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustCreateWithCertificates, &status,
+        LC32_SECURITY_HOST(certificates), LC32_SECURITY_HOST(policies));
+    return LC32SecurityFinishItemResult(status, guestResult,
+        (CFTypeRef *)trust);
+}
+
+OSStatus SecTrustSetPolicies(SecTrustRef trust, CFTypeRef policies) {
+    if(!trust) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(LC32SecurityOpTrustSetPolicies, &status,
+        LC32_SECURITY_HOST(trust), LC32_SECURITY_HOST(policies));
+    return status;
+}
+
+OSStatus SecTrustSetAnchorCertificates(SecTrustRef trust,
+                                       CFArrayRef anchors) {
+    if(!trust) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(LC32SecurityOpTrustSetAnchorCertificates, &status,
+        LC32_SECURITY_HOST(trust), LC32_SECURITY_HOST(anchors));
+    return status;
+}
+
+OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef trust,
+                                           Boolean anchorsOnly) {
+    if(!trust) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    (void)LC32_SECURITY_CALL(LC32SecurityOpTrustSetAnchorCertificatesOnly,
+        &status, LC32_SECURITY_HOST(trust),
+        (uint64_t)(anchorsOnly ? 1 : 0));
+    return status;
 }
 
 OSStatus SecTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
-    (void)trust;
     if(result) *result = kSecTrustResultInvalid;
-    return errSecUnimplemented;
+    if(!trust) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t rawResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustEvaluate, &status, LC32_SECURITY_HOST(trust));
+    if(status == errSecSuccess && result) {
+        *result = (SecTrustResultType)rawResult;
+    }
+    return status;
+}
+
+OSStatus SecTrustGetTrustResult(SecTrustRef trust,
+                                SecTrustResultType *result) {
+    if(result) *result = kSecTrustResultInvalid;
+    if(!trust || !result) return errSecParam;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t rawResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetTrustResult, &status, LC32_SECURITY_HOST(trust));
+    if(status == errSecSuccess) {
+        *result = (SecTrustResultType)rawResult;
+    }
+    return status;
+}
+
+CFIndex SecTrustGetCertificateCount(SecTrustRef trust) {
+    if(!trust) return 0;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t count = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetCertificateCount, &status,
+        LC32_SECURITY_HOST(trust));
+    return status == errSecSuccess ? (CFIndex)count : 0;
+}
+
+SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef trust,
+                                                 CFIndex index) {
+    if(!trust || index < 0) return NULL;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustGetCertificateAtIndex, &status,
+        LC32_SECURITY_HOST(trust), (uint64_t)(uint32_t)index);
+    SecCertificateRef certificate =
+        (SecCertificateRef)LC32SecurityFinishOwnedResult(status, guestResult);
+    if(!certificate) return NULL;
+    static const char kTrustCertKeys[64] = {};
+    const SEL key = index < 64
+        ? (SEL)&kTrustCertKeys[index]
+        : (SEL)(uintptr_t)certificate;
+    SecCertificateRef kept = (SecCertificateRef)
+        LC32KeepBorrowedResultWithOwner((id)trust, key, (id)certificate);
+    CFRelease(certificate);
+    return kept;
 }
 
 SecKeyRef SecTrustCopyPublicKey(SecTrustRef trust) {
-    (void)trust;
-    return NULL;
+    if(!trust) return NULL;
+
+    OSStatus status = errSecUnimplemented;
+    const uint32_t guestResult = LC32_SECURITY_CALL(
+        LC32SecurityOpTrustCopyPublicKey, &status, LC32_SECURITY_HOST(trust));
+    return (SecKeyRef)LC32SecurityFinishOwnedResult(status, guestResult);
 }
 
 size_t SecKeyGetBlockSize(SecKeyRef key) {

@@ -283,6 +283,57 @@ CFDictionaryRef CallTrustCopyInfo(SecTrustRef trust) {
     return SecTrustCopyInfo(trust);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+OSStatus CallTrustCreateWithCertificates(CFTypeRef certificates,
+                                         CFTypeRef policies,
+                                         SecTrustRef *trust) {
+    SecurityHostCallQuiescence quiescence;
+    return SecTrustCreateWithCertificates(certificates, policies, trust);
+}
+
+OSStatus CallTrustEvaluate(SecTrustRef trust, SecTrustResultType *result) {
+    SecurityHostCallQuiescence quiescence;
+    return SecTrustEvaluate(trust, result);
+}
+
+OSStatus CallTrustGetTrustResult(SecTrustRef trust,
+                                 SecTrustResultType *result) {
+    SecurityHostCallQuiescence quiescence;
+    return SecTrustGetTrustResult(trust, result);
+}
+
+SecKeyRef CallTrustCopyPublicKey(SecTrustRef trust) {
+    SecurityHostCallQuiescence quiescence;
+    return SecTrustCopyPublicKey(trust);
+}
+
+CFIndex CallTrustGetCertificateCount(SecTrustRef trust) {
+    return SecTrustGetCertificateCount(trust);
+}
+
+SecCertificateRef CallTrustGetCertificateAtIndex(SecTrustRef trust,
+                                                 CFIndex index) {
+    return SecTrustGetCertificateAtIndex(trust, index);
+}
+#pragma clang diagnostic pop
+
+bool IsValidTrustObject(CFTypeRef object) {
+    return object && CFGetTypeID(object) == SecTrustGetTypeID();
+}
+
+bool IsValidPolicyOrArray(CFTypeRef object) {
+    if(!object) return true;
+    const CFTypeID typeID = CFGetTypeID(object);
+    return typeID == SecPolicyGetTypeID() || typeID == CFArrayGetTypeID();
+}
+
+bool IsValidCertificateOrArray(CFTypeRef object) {
+    if(!object) return false;
+    const CFTypeID typeID = CFGetTypeID(object);
+    return typeID == SecCertificateGetTypeID() || typeID == CFArrayGetTypeID();
+}
+
 u32 FinishOwnedResult(OSStatus &status, CFTypeRef nativeResult) {
     if(status != errSecSuccess) {
         if(nativeResult) CFRelease(nativeResult);
@@ -369,6 +420,119 @@ u32 LC32_Security_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
                         SecCertificateGetTypeID()) break;
                 status = errSecSuccess;
                 CFDataRef nativeResult = SecCertificateCopyData(certificate);
+                guestResult = FinishOwnedResult(status, nativeResult);
+                break;
+            }
+            case LC32SecurityOpPolicyCreateSSL: {
+                if(!RequireSlots(call, 2)) break;
+                CFStringRef hostname = SlotHostObject<CFStringRef>(call, 1);
+                if(hostname && CFGetTypeID(hostname) != CFStringGetTypeID()) {
+                    break;
+                }
+                status = errSecSuccess;
+                SecPolicyRef nativeResult =
+                    SecPolicyCreateSSL(call.slots[0] != 0, hostname);
+                guestResult = FinishOwnedResult(status, nativeResult);
+                break;
+            }
+            case LC32SecurityOpPolicyCreateBasicX509: {
+                if(!RequireSlots(call, 0)) break;
+                status = errSecSuccess;
+                SecPolicyRef nativeResult = SecPolicyCreateBasicX509();
+                guestResult = FinishOwnedResult(status, nativeResult);
+                break;
+            }
+            case LC32SecurityOpTrustCreateWithCertificates: {
+                if(!RequireSlots(call, 2)) break;
+                CFTypeRef certificates = SlotHostObject<CFTypeRef>(call, 0);
+                CFTypeRef policies = SlotHostObject<CFTypeRef>(call, 1);
+                if(!IsValidCertificateOrArray(certificates) ||
+                        !IsValidPolicyOrArray(policies)) break;
+                SecTrustRef nativeTrust = nullptr;
+                status = CallTrustCreateWithCertificates(
+                    certificates, policies, &nativeTrust);
+                guestResult = FinishOwnedResult(status, nativeTrust);
+                break;
+            }
+            case LC32SecurityOpTrustSetPolicies: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                CFTypeRef policies = SlotHostObject<CFTypeRef>(call, 1);
+                if(!IsValidTrustObject(trust) ||
+                        !IsValidPolicyOrArray(policies)) break;
+                status = SecTrustSetPolicies(trust, policies);
+                break;
+            }
+            case LC32SecurityOpTrustSetAnchorCertificates: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                CFArrayRef anchors = SlotHostObject<CFArrayRef>(call, 1);
+                if(!IsValidTrustObject(trust) ||
+                        (anchors && CFGetTypeID(anchors) != CFArrayGetTypeID())) {
+                    break;
+                }
+                status = SecTrustSetAnchorCertificates(trust, anchors);
+                break;
+            }
+            case LC32SecurityOpTrustSetAnchorCertificatesOnly: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                status = SecTrustSetAnchorCertificatesOnly(
+                    trust, call.slots[1] != 0);
+                break;
+            }
+            case LC32SecurityOpTrustEvaluate: {
+                if(!RequireSlots(call, 1)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                SecTrustResultType trustResult = kSecTrustResultInvalid;
+                status = CallTrustEvaluate(trust, &trustResult);
+                if(status == errSecSuccess) {
+                    guestResult = static_cast<u32>(trustResult);
+                }
+                break;
+            }
+            case LC32SecurityOpTrustGetTrustResult: {
+                if(!RequireSlots(call, 1)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                SecTrustResultType trustResult = kSecTrustResultInvalid;
+                status = CallTrustGetTrustResult(trust, &trustResult);
+                if(status == errSecSuccess) {
+                    guestResult = static_cast<u32>(trustResult);
+                }
+                break;
+            }
+            case LC32SecurityOpTrustGetCertificateCount: {
+                if(!RequireSlots(call, 1)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                const CFIndex count = CallTrustGetCertificateCount(trust);
+                status = errSecSuccess;
+                guestResult = count > 0 ? static_cast<u32>(count) : 0;
+                break;
+            }
+            case LC32SecurityOpTrustGetCertificateAtIndex: {
+                if(!RequireSlots(call, 2)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                const CFIndex index = static_cast<CFIndex>(call.slots[1]);
+                const CFIndex count = CallTrustGetCertificateCount(trust);
+                if(index < 0 || index >= count) break;
+                SecCertificateRef certificate =
+                    CallTrustGetCertificateAtIndex(trust, index);
+                if(!certificate) break;
+                status = errSecSuccess;
+                guestResult = FinishOwnedResult(status, CFRetain(certificate));
+                break;
+            }
+            case LC32SecurityOpTrustCopyPublicKey: {
+                if(!RequireSlots(call, 1)) break;
+                SecTrustRef trust = SlotHostObject<SecTrustRef>(call, 0);
+                if(!IsValidTrustObject(trust)) break;
+                status = errSecSuccess;
+                SecKeyRef nativeResult = CallTrustCopyPublicKey(trust);
                 guestResult = FinishOwnedResult(status, nativeResult);
                 break;
             }
