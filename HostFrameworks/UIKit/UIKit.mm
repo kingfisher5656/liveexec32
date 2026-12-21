@@ -1691,6 +1691,46 @@ bool LC32FindLegacyNestedPortraitRenderer(
     return true;
 }
 
+bool LC32LayerHasLandscapePhoneCanvasSize(CALayer *layer) {
+    const CGRect bounds = layer.bounds;
+    constexpr CGFloat epsilon = 0.5;
+    return fabs(bounds.size.width - LC32GuestPhoneCanvasLongEdge()) < epsilon &&
+        fabs(bounds.size.height - LC32GuestPhoneCanvasShortEdge()) < epsilon;
+}
+
+/* Fallback for rootless fixed-landscape phone games that render into a direct
+ * guest UIView (CoreGraphics -drawRect:, such as Inotia 1 / feanor2i) rather
+ * than a CAEAGLLayer. Returns the first direct visible guest portrait canvas
+ * view layer when no direct guest sibling is controller-owned, rotated, or
+ * already sized to landscape. */
+CALayer *LC32FindLegacyDirectPortraitViewLayer(
+        UIWindow *window, UIViewController *nativeRoot) {
+    using NextResponder = UIResponder *(*)(id, SEL);
+    static NextResponder nativeNextResponder = reinterpret_cast<NextResponder>(
+        class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    UIView *nativeRootView = nil;
+    if(nativeRoot) LC32NativeViewIfLoaded(nativeRoot, &nativeRootView);
+    CALayer *candidate = nil;
+    for(UIView *subview in LC32NativeViewSubviews(window)) {
+        if(subview == nativeRootView || LC32NativeViewHidden(subview)) continue;
+        if(!LC32ObjectUsesGuestClass(subview)) continue;
+        UIResponder *next = nativeNextResponder(subview, @selector(nextResponder));
+        if([next isKindOfClass:UIViewController.class])
+            return nil;
+        CALayer *layer = LC32NativeViewLayer(subview);
+        if(!layer || LC32ObjectUsesGuestClass(layer)) return nil;
+        if(LC32LegacyLayerPreservesPortraitCanvas(layer)) {
+            if(!candidate) candidate = layer;
+            continue;
+        }
+        if(!CATransform3DIsIdentity(layer.transform) ||
+                LC32LayerHasLandscapePhoneCanvasSize(layer)) {
+            return nil;
+        }
+    }
+    return candidate;
+}
+
 bool LC32TransformIsQuarterTurn(CATransform3D transform) {
     if(!CATransform3DIsAffine(transform)) return false;
     const CGAffineTransform t = CATransform3DGetAffineTransform(transform);
@@ -1770,10 +1810,12 @@ void LC32PreserveRootlessRendererAutoresizing(
         return;
     }
 
+    static Class rendererClass = NSClassFromString(@"CAEAGLLayer");
     NSMapTable<UIView *, LC32LegacyRendererAutoresizingState *> *saved =
         objc_getAssociatedObject(
             window, LC32LegacyRootlessRendererAutoresizingKey);
     bool alreadyPreserved = false;
+    bool preservedIsGL = false;
     for(UIView *view in saved.keyEnumerator) {
         LC32LegacyRendererAutoresizingState *state = [saved objectForKey:view];
         if(state.yielded || objc_getAssociatedObject(view,
@@ -1790,16 +1832,19 @@ void LC32PreserveRootlessRendererAutoresizing(
                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         } else {
             alreadyPreserved = true;
+            if(rendererClass &&
+                    [LC32NativeViewLayer(view) isKindOfClass:rendererClass]) {
+                preservedIsGL = true;
+            }
         }
     }
-    if(alreadyPreserved) return;
+    if(alreadyPreserved && preservedIsGL) return;
 
     CALayer *windowLayer = LC32NativeViewLayer(window);
     if(!windowLayer || LC32ObjectUsesGuestClass(windowLayer) ||
             !LC32TransformNearlyEquals(LC32NativeViewTransform(window),
                 CGAffineTransformIdentity) ||
             !CATransform3DIsIdentity(windowLayer.sublayerTransform)) return;
-    static Class rendererClass = NSClassFromString(@"CAEAGLLayer");
     if(!rendererClass) return;
     CALayer *renderer = nil;
     unsigned remainingLayers = 1024;
@@ -1807,6 +1852,14 @@ void LC32PreserveRootlessRendererAutoresizing(
         if(!LC32FindLegacyNestedPortraitRenderer(layer, rendererClass,
                 true, 0, remainingLayers, renderer)) return;
     }
+    if(alreadyPreserved) {
+        /* A direct non-GL view was preserved earlier; yield to a proven GL
+         * renderer if one has now been added to the window. */
+        if(!renderer) return;
+        LC32RestoreRootlessRendererAutoresizing(window);
+        saved = nil;
+    }
+    if(!renderer) renderer = LC32FindLegacyDirectPortraitViewLayer(window, root);
     if(!renderer) return;
 
     for(UIView *view in LC32NativeViewSubviews(window)) {
@@ -4704,6 +4757,10 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
                     window, windowLayer, savedTransform);
                 return true;
             }
+        }
+        if(!portraitRenderer) {
+            portraitRenderer = LC32FindLegacyDirectPortraitViewLayer(
+                window, nativeRoot);
         }
     } else {
         for(CALayer *layer in windowLayer.sublayers) {

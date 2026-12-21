@@ -507,26 +507,42 @@ extern "C" CGFloat LC32UIKitGuestMainScreenScale(void);
 
 /* iOS 3/4 drew UIView content into a CPU bitmap (unpadded 32-bit BGRx rows of
  * the layer's device size), and games wrote it directly. Recreate that for a
- * drawRect: context that has no pixels: the clip box at the screen scale
- * the guest sees (the host context may be at a higher native scale; games
- * such as Wild Frontier hard-code their row stride from -[UIScreen scale]),
- * opaque little-endian xRGB. */
+ * drawRect: context that has no pixels: the clip box in backing pixels,
+ * capped at the screen scale the guest sees (the host context may be at a
+ * higher native scale, e.g. 3x vs 2x in Wild Frontier, or lowered by the game
+ * via setContentScaleFactor:1.0f, as in Inotia 1 / feanor2i), opaque little-endian xRGB. */
 u32 MirrorOffscreen(CGContextRef context) {
     if(guestCallbackDepth <= 0) return 0;
     const CGRect clip = CGContextGetClipBoundingBox(context);
     if(CGRectIsNull(clip) || CGRectIsInfinite(clip) || CGRectIsEmpty(clip))
         return 0;
-    CGFloat scale = LC32UIKitGuestMainScreenScale();
-    if(!(scale >= 1) || !std::isfinite(scale)) scale = 1;
+    const CGAffineTransform ctm = CGContextGetCTM(context);
+    const CGFloat det = ctm.a * ctm.d - ctm.b * ctm.c;
+    if(!(std::fabs(det) > 1e-6) || !std::isfinite(det)) return 0;
+    const CGRect backingRect = CGRectApplyAffineTransform(clip, ctm);
+    if(CGRectIsNull(backingRect) || CGRectIsInfinite(backingRect) ||
+            CGRectIsEmpty(backingRect))
+        return 0;
+    CGFloat guestScale = LC32UIKitGuestMainScreenScale();
+    if(!(guestScale >= 1) || !std::isfinite(guestScale)) guestScale = 1;
+    const CGFloat ctmScale = std::min(
+        std::hypot(ctm.a, ctm.b), std::hypot(ctm.c, ctm.d));
+    const CGFloat scaleFactor =
+        (ctmScale > guestScale && std::isfinite(ctmScale))
+            ? (guestScale / ctmScale) : 1.0;
     const size_t width = static_cast<size_t>(
-        std::lround(clip.size.width * scale));
+        std::lround(backingRect.size.width * scaleFactor));
     const size_t height = static_cast<size_t>(
-        std::lround(clip.size.height * scale));
+        std::lround(backingRect.size.height * scaleFactor));
     if(TraceBitmapMirrors()) {
         std::fprintf(stderr,
-            "LC32 CG mirror: offscreen clip=(%.1f,%.1f %.1fx%.1f) scale=%.1f pixels=%zux%zu\n",
+            "LC32 CG mirror: offscreen clip=(%.1f,%.1f %.1fx%.1f) "
+            "backing=(%.1f,%.1f %.1fx%.1f) guestScale=%.1f ctmScale=%.2f "
+            "pixels=%zux%zu\n",
             clip.origin.x, clip.origin.y, clip.size.width, clip.size.height,
-            scale, width, height);
+            backingRect.origin.x, backingRect.origin.y,
+            backingRect.size.width, backingRect.size.height,
+            guestScale, ctmScale, width, height);
     }
     if(!width || !height || width > 16384 || height > 16384) return 0;
     const size_t bytesPerRow = width * 4;
@@ -547,7 +563,7 @@ u32 MirrorOffscreen(CGContextRef context) {
     backing->guestByteCount = byteCount;
     backing->ownsGuestData = true;
     backing->offscreen = true;
-    backing->offscreenRect = clip;
+    backing->offscreenRect = backingRect;
     RegisterHostMirror(context, backing);
     return guestData;
 }
@@ -568,18 +584,24 @@ void CompositeOffscreen(BitmapBacking *backing) {
         kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, provider,
         nullptr, false, kCGRenderingIntentDefault) : nullptr;
     if(image) {
-        /* UIKit's drawRect: space is flipped (y down); draw the first row at
-         * the top. */
-        const CGRect rect = backing->offscreenRect;
-        CGContextSaveGState(backing->context);
-        CGContextTranslateCTM(backing->context, 0,
-            CGRectGetMinY(rect) + CGRectGetMaxY(rect));
-        CGContextScaleCTM(backing->context, 1, -1);
-        CGContextSetBlendMode(backing->context, kCGBlendModeCopy);
-        CGContextSetInterpolationQuality(backing->context,
-            kCGInterpolationNone);
-        CGContextDrawImage(backing->context, rect, image);
-        CGContextRestoreGState(backing->context);
+        /* CGBitmapContextGetData writes raw backing pixels independent of the
+         * guest's CTM (Inotia 1 / feanor2i flips CTM before calling GetData
+         * and leaves it flipped). Invert the current CTM back to Y-up backing
+         * space so CGContextDrawImage always places row 0 at the top of the
+         * view. */
+        const CGAffineTransform currentCTM = CGContextGetCTM(backing->context);
+        const CGFloat det =
+            currentCTM.a * currentCTM.d - currentCTM.b * currentCTM.c;
+        if(std::fabs(det) > 1e-6 && std::isfinite(det)) {
+            CGContextSaveGState(backing->context);
+            CGContextConcatCTM(backing->context,
+                CGAffineTransformInvert(currentCTM));
+            CGContextSetBlendMode(backing->context, kCGBlendModeCopy);
+            CGContextSetInterpolationQuality(backing->context,
+                kCGInterpolationNone);
+            CGContextDrawImage(backing->context, backing->offscreenRect, image);
+            CGContextRestoreGState(backing->context);
+        }
         CGImageRelease(image);
     }
     CGDataProviderRelease(provider);
