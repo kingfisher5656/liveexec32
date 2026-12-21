@@ -989,6 +989,88 @@ void InterruptNativeThreadStateHostCalls(
     }
 }
 
+void InterruptGuestThreadHostCallOnce(gdb_thread_id_t threadId) {
+    if (threadId == 0) {
+        return;
+    }
+    /*
+     * Publishing InCall precedes the actual user-to-kernel transition by a
+     * narrow window where a single thread_abort can arrive before the syscall
+     * enters the kernel. Track the calls observed on attempt 0 and retry
+     * briefly while those exact records remain active with interruptRequested
+     * still set (so a new stack record at the same address is never aborted).
+     */
+    constexpr unsigned retryCount = 5;
+    constexpr useconds_t retryDelayMicroseconds = 200;
+    std::vector<DebuggerMachCall *> trackedCalls;
+
+    for (unsigned attempt = 0; attempt < retryCount; ++attempt) {
+        std::vector<std::pair<mach_port_t, bool>> threads;
+        bool trackedStillActive = false;
+        {
+            std::lock_guard<std::mutex> lock(debuggerMachCallsMutex);
+            for (DebuggerMachCall *call : debuggerMachCalls) {
+                if (call == nullptr ||
+                        call->guestThreadId != threadId ||
+                        !MACH_PORT_VALID(call->thread)) {
+                    continue;
+                }
+                if (attempt > 0) {
+                    if (std::find(trackedCalls.begin(), trackedCalls.end(),
+                                  call) == trackedCalls.end() ||
+                            !call->interruptRequested.load(
+                                std::memory_order_acquire)) {
+                        continue;
+                    }
+                }
+                const DebuggerMachCallPhase initialPhase =
+                    call->phase.load(std::memory_order_acquire);
+                if (attempt == 0 &&
+                        (initialPhase == DebuggerMachCallPhase::Arming ||
+                         initialPhase == DebuggerMachCallPhase::InCall)) {
+                    call->interruptRequested.store(
+                        true, std::memory_order_seq_cst);
+                    trackedCalls.push_back(call);
+                }
+                const DebuggerMachCallPhase phase =
+                    call->phase.load(std::memory_order_seq_cst);
+                if (phase == DebuggerMachCallPhase::Arming ||
+                        phase == DebuggerMachCallPhase::InCall) {
+                    trackedStillActive = true;
+                }
+                if (phase == DebuggerMachCallPhase::InCall) {
+                    auto existing = std::find_if(
+                        threads.begin(), threads.end(),
+                        [call](const auto &entry) {
+                            return entry.first == call->thread;
+                        });
+                    if (existing != threads.end()) {
+                        existing->second |= call->forceAbort;
+                    } else if (mach_port_mod_refs(
+                            mach_task_self(), call->thread,
+                            MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS) {
+                        threads.push_back({
+                            call->thread, call->forceAbort});
+                    }
+                }
+            }
+        }
+        for (const auto &entry : threads) {
+            if (entry.second) {
+                (void)thread_abort(entry.first);
+            } else {
+                (void)thread_abort_safely(entry.first);
+            }
+            (void)mach_port_deallocate(
+                mach_task_self(), entry.first);
+        }
+        if (!trackedStillActive || attempt + 1 == retryCount) {
+            return;
+        }
+        usleep(retryDelayMicroseconds);
+    }
+}
+
 void DrainDebuggerMachCalls() {
     for (;;) {
         InterruptDebuggerMachCalls();
@@ -4591,15 +4673,169 @@ int guest_setxattr(u32 guest_path, u32 guest_name, u32 guest_value,
         position, options, 0);
 }
 
-int guest_sigaction(int sig, u32 guest_act, u32 guest_oact) {
-    static sigaction_32 host_actions[SIGUSR2 + 1];
-    if (guest_oact) {
-        Dynarmic_mem_1write(guest_oact, sizeof(sigaction_32), (char *)&host_actions[sig]);
+static std::mutex guestSigactionMutex;
+static sigaction_32 guestSignalActions[NSIG] = {};
+
+static bool GuestSignalAction(int sig, sigaction_32 *outAction) {
+    if (sig <= 0 || sig >= NSIG) {
+        return false;
     }
-    if (guest_act) {
-        LC32_DEBUG_PRINTF("LC32: sigaction: 0x%08x -> ", host_actions[sig]._sa_handler);
-        Dynarmic_mem_1read(guest_act, sizeof(sigaction_32), (char *)&host_actions[sig]);
-        LC32_DEBUG_PRINTF("LC32: 0x%08x\n", host_actions[sig]._sa_handler);
+    std::lock_guard<std::mutex> lock(guestSigactionMutex);
+    if (outAction != nullptr) {
+        *outAction = guestSignalActions[sig];
+    }
+    return true;
+}
+
+int guest_sigaction(int sig, u32 guest_act, u32 guest_oact) {
+    static_assert(sizeof(sigaction_32) == 12,
+        "ARM32 struct sigaction layout mismatch");
+    static_assert(sizeof(__sigaction_32) == 16,
+        "ARM32 struct __sigaction layout mismatch");
+    if (sig <= 0 || sig >= NSIG) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    if (guest_act != 0 && (sig == SIGKILL || sig == SIGSTOP)) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+
+    __sigaction_32 incoming = {};
+    if (guest_act != 0 &&
+            !read_guest_memory_with_permissions(
+                guest_act, &incoming, sizeof(incoming), PROT_READ)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+
+    std::lock_guard<std::mutex> lock(guestSigactionMutex);
+    sigaction_32 previous = guestSignalActions[sig];
+    if (guest_oact != 0 &&
+            !write_guest_memory_with_permissions(
+                guest_oact, &previous, sizeof(previous), PROT_WRITE)) {
+        return return_with_carry_direct(EFAULT, true);
+    }
+    if (guest_act != 0) {
+        constexpr sigset_t uncatchableMask =
+            (static_cast<sigset_t>(1u) << (SIGKILL - 1)) |
+            (static_cast<sigset_t>(1u) << (SIGSTOP - 1));
+        sigaction_32 updated = {};
+        updated._sa_handler = incoming._sa_handler;
+        updated.sa_mask = incoming.sa_mask & ~uncatchableMask;
+        updated.sa_flags = incoming.sa_flags;
+        LC32_DEBUG_PRINTF("LC32: sigaction(%d): 0x%08x -> 0x%08x\n",
+            sig, guestSignalActions[sig]._sa_handler, updated._sa_handler);
+        guestSignalActions[sig] = updated;
+    }
+    return return_with_carry_direct(0, false);
+}
+
+static bool LookupGuestThreadForSignal(
+        mach_port_t targetPort, gdb_thread_id_t *outThreadId,
+        u32 *outSignalMask) {
+    if (!MACH_PORT_VALID(targetPort)) {
+        return false;
+    }
+    EnsureGuestThreadRegistry();
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestWorkqueueMutex);
+        if (guestWorkqueueUpcallActive &&
+                guestWorkqueueWaitingContextValid &&
+                targetPort == guestWorkqueueThreadPort) {
+            if (outThreadId != nullptr) {
+                *outThreadId = 2;
+            }
+            if (outSignalMask != nullptr) {
+                *outSignalMask = guestWorkqueueSignalMask;
+            }
+            return true;
+        }
+    }
+    const mach_port_t cooperativeMainPort =
+        !NativeGuestThreadsEnabled()
+        ? pthread_mach_thread_np(pthread_self())
+        : MACH_PORT_NULL;
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    for (const GuestThreadContext &thread : guestThreads) {
+        if (!thread.alive) {
+            continue;
+        }
+        const bool targetMatches =
+            thread.threadPort == targetPort ||
+            (thread.debuggerId == 1 &&
+             !MACH_PORT_VALID(thread.threadPort) &&
+             targetPort == cooperativeMainPort);
+        if (!targetMatches) {
+            continue;
+        }
+        if (outThreadId != nullptr) {
+            *outThreadId = thread.debuggerId;
+        }
+        if (outSignalMask != nullptr) {
+            *outSignalMask = thread.signalMask;
+        }
+        return true;
+    }
+    return false;
+}
+
+int guest_pthread_kill(
+        mach_port_t targetPort, u32 rawSignal, bool *shouldCrash) {
+    if (shouldCrash != nullptr) {
+        *shouldCrash = false;
+    }
+    if (rawSignal >= static_cast<u32>(NSIG)) {
+        return return_with_carry_direct(EINVAL, true);
+    }
+    const int sig = static_cast<int>(rawSignal);
+    gdb_thread_id_t targetThreadId = 0;
+    u32 targetSignalMask = 0;
+    const bool targetAlive = LookupGuestThreadForSignal(
+        targetPort, &targetThreadId, &targetSignalMask);
+    if (!targetAlive) {
+        return return_with_carry_direct(ESRCH, true);
+    }
+    if (sig == 0) {
+        // Signal zero probes whether the target thread exists.
+        return return_with_carry_direct(0, false);
+    }
+
+    sigaction_32 action = {};
+    (void)GuestSignalAction(sig, &action);
+    constexpr u32 kGuestSigDfl = 0;
+    constexpr u32 kGuestSigIgn = 1;
+    const bool defaultIgnore =
+        sig == SIGURG || sig == SIGCONT || sig == SIGCHLD ||
+        sig == SIGIO || sig == SIGWINCH || sig == SIGINFO;
+    const bool catchable = sig != SIGKILL && sig != SIGSTOP;
+    const bool ignored =
+        (catchable && action._sa_handler == kGuestSigIgn) ||
+        (defaultIgnore && action._sa_handler == kGuestSigDfl);
+    const bool nonFatalCaughtSignal =
+        action._sa_handler > kGuestSigIgn &&
+        (sig == SIGUSR1 || sig == SIGUSR2 || sig == SIGPIPE ||
+         sig == SIGALRM || sig == SIGVTALRM || sig == SIGPROF ||
+         sig == SIGXCPU || sig == SIGXFSZ || defaultIgnore);
+
+    if (ignored || nonFatalCaughtSignal) {
+        const bool masked =
+            (targetSignalMask & (1u << (sig - 1))) != 0;
+        if (nonFatalCaughtSignal && !masked &&
+                (action.sa_flags & SA_RESTART) == 0 &&
+                NativeGuestThreadsEnabled() &&
+                targetThreadId != 0 &&
+                targetThreadId != CurrentGuestThreadId()) {
+            /*
+             * Interrupt a blocking host wait (e.g. connect/recvfrom/poll)
+             * once without stalling the caller, so runtimes like Mono
+             * (Thread.Abort -> SIGUSR1 + wapi_interrupt_thread) can break
+             * out of blocking I/O and proceed immediately.
+             */
+            InterruptGuestThreadHostCallOnce(targetThreadId);
+        }
+        return return_with_carry_direct(0, false);
+    }
+
+    if (shouldCrash != nullptr) {
+        *shouldCrash = true;
     }
     return 0;
 }

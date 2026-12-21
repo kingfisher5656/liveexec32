@@ -112,6 +112,7 @@ int guest_setxattr(u32 guest_path, u32 guest_name, u32 guest_value,
                    size_t size, u_int32_t position, int options);
 int guest_sigaction(int signal, u32 guest_action, u32 guest_old_action);
 int guest_sigprocmask(int how, u32 guest_set, u32 guest_old_set);
+int guest_pthread_kill(mach_port_t target_port, u32 signal, bool *should_crash);
 int guest_ioctl(int fildes, u32 request, u32 guest_arg);
 int guest_pthread_sigmask(int how, u32 guest_set, u32 guest_old_set);
 ssize_t guest_readlink(u32 guest_path, u32 guest_buffer, size_t buffer_size);

@@ -700,6 +700,7 @@ void ClearAllGuestJitHalts(Dynarmic::HaltReason reason);
 void InterruptDebuggerMachCalls();
 void InterruptNativeThreadStateHostCalls(
     gdb_thread_id_t threadId, bool threadStatePause = true);
+void InterruptGuestThreadHostCallOnce(gdb_thread_id_t threadId);
 void DrainDebuggerMachCalls();
 void ScheduleMainGuestWorkqueueTransition();
 void DestroyNativeGuestJit(NativeGuestJit *runtime);

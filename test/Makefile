@@ -394,6 +394,7 @@ $(eval $(call lc32_test,lc32-jit26-pthread-pool,jit26_pthread_pool.c,))
 $(eval $(call lc32_test,lc32-semaphore-thread-state,semaphore_thread_state.c,))
 $(eval $(call lc32_test,lc32-page-size,page_size.c,))
 $(eval $(call lc32_test,lc32-psynch-cvwait-handoff,psynch_cvwait_handoff.c,))
+$(eval $(call lc32_test,lc32-pthread-kill-signal,pthread_kill_signal.c,))
 $(eval $(call lc32_test,lc32-recvfrom-abi,recvfrom_abi.c,))
 $(eval $(call lc32_test,lc32-setsockopt-abi,setsockopt_abi.c,))
 $(eval $(call lc32_test,lc32-socket-accept-abi,socket_accept_abi.c,))
@@ -628,6 +629,7 @@ lc32-dispatch-timers_CFLAGS := -fblocks -fno-objc-arc -Wall -Wextra -Werror
 lc32-thread-modes_CFLAGS := -fblocks
 lc32-thread-suspend-hostcall_CFLAGS := -fno-objc-arc
 lc32-thread-perform_CFLAGS := -fblocks
+lc32-pthread-kill-signal_CFLAGS := -O2 -Wall -Wextra -Werror
 
 lc32-corefoundation-attributed-string_CFLAGS := -fno-objc-arc
 lc32-corefoundation-bundle-url_CFLAGS := -fno-objc-arc
@@ -743,7 +745,7 @@ ABI_TESTS := \
 AUDIO_TESTS := $(filter lc32-audio-%,$(TOOL_NAME))
 COREFOUNDATION_TESTS := $(filter lc32-corefoundation-%,$(TOOL_NAME))
 GRAPHICS_TESTS := $(filter lc32-coregraphics-% lc32-quartzcore-% lc32-coretext-% lc32-corevideo-% lc32-openal-% lc32-opengles-%,$(TOOL_NAME))
-THREADING_TESTS := lc32-native-pthread-smoke lc32-semaphore-thread-state lc32-ownership-publication-race lc32-thread-modes lc32-thread-perform lc32-thread-suspend lc32-thread-suspend-hostcall lc32-corefoundation-runloop-suspend
+THREADING_TESTS := lc32-native-pthread-smoke lc32-pthread-kill-signal lc32-semaphore-thread-state lc32-ownership-publication-race lc32-thread-modes lc32-thread-perform lc32-thread-suspend lc32-thread-suspend-hostcall lc32-corefoundation-runloop-suspend
 UIKIT_TESTS := $(filter lc32-uikit-%,$(TOOL_NAME)) lc32-guest-fp-return lc32-guest-host-aggregate-arguments lc32-scalar-pointer-bridge lc32-text-input-traits
 
 include $(THEOS_MAKE_PATH)/tool.mk

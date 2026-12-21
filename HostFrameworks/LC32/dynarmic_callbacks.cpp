@@ -3120,15 +3120,14 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                 cpu->Regs()[0] =
                     return_with_carry_direct(0, false);
                 break;
-            case SYS___pthread_kill:
-                printf("pthread_kill called with signal %u\n", cpu->Regs()[1]);
-                if (cpu->Regs()[1] == 0) {
-                    // Signal zero only probes whether the target thread exists.
-                    cpu->Regs()[0] = 0;
-                } else if (cpu->Regs()[1] >= NSIG) {
-                    cpu->Regs()[0] =
-                        return_with_carry_direct(EINVAL, true);
-                } else {
+            case SYS___pthread_kill: {
+                bool shouldCrash = false;
+                const int result = guest_pthread_kill(
+                    static_cast<mach_port_t>(cpu->Regs()[0]),
+                    cpu->Regs()[1], &shouldCrash);
+                if (shouldCrash) {
+                    printf("pthread_kill called with signal %u\n",
+                        cpu->Regs()[1]);
                     cpu->Regs()[0] = 0;
                     SetPendingGuestCrashMessage(
                         "Guest pthread_kill requested signal %u",
@@ -3136,7 +3135,9 @@ BE CAREFUL WHEN MOVING SYSCALL. Checklist:
                     DumpCrashReport(static_cast<int>(cpu->Regs()[1]));
                     return;
                 }
+                cpu->Regs()[0] = static_cast<u32>(result);
                 break;
+            }
             case SYS___pthread_sigmask:
                 cpu->Regs()[0] = guest_pthread_sigmask(cpu->Regs()[0], cpu->Regs()[1], cpu->Regs()[2]);
                 break;

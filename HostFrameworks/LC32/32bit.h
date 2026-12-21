@@ -64,15 +64,16 @@ struct objc_method_32 {
 };
 
 struct sigaction_32 {
-#if 0
-  union {
-    void    (*__sa_handler)(int);
-    void    (*__sa_sigaction)(int, struct __siginfo *, void *);
-  } __sigaction_u;                /* signal handler */
-#endif
   uint32_t _sa_handler;
-  int     sa_flags;               /* see signal options below */
   sigset_t sa_mask;               /* signal mask to apply */
+  int32_t sa_flags;               /* see signal options below */
+};
+
+struct __sigaction_32 {
+  uint32_t _sa_handler;
+  uint32_t sa_tramp;
+  sigset_t sa_mask;
+  int32_t sa_flags;
 };
 
 struct timespec_32 {
