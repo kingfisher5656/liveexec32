@@ -7102,6 +7102,8 @@ id LC32ObjectProperty(id object, const char *name) {
 /* Set while the launch delegate runs and the adoption pass after it is still
  * to come. */
 bool LC32LaunchAdoptionPending = false;
+static char LC32AdoptedMovieRootKey;
+static char LC32AdoptedMovieReleasePendingKey;
 
 bool LC32InstallLegacyDirectSubviewRoot(UIWindow *window) {
     if(!window || LC32NativeWindowRootViewController(window)) return false;
@@ -7221,6 +7223,11 @@ void LC32AdoptLegacyRootViewController(UIWindow *window) {
             needsPhoneCanvas
                 ? LC32LegacyPhoneCanvasGeometryMode(controller)
                 : LC32LegacyIPadGeometryModePreservePortraitCanvas);
+        if(LC32ControllerIsMoviePlayer(controller) &&
+                LC32GuestWindowRootViewController(window) == controller) {
+            objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, @YES,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         fprintf(stderr, "LC32: adopted legacy root view controller %s\n",
                 object_getClassName(controller));
     }
@@ -8132,10 +8139,171 @@ static bool LC32CoverWindowWithTurnedCanvasRoot(UIView *rootView) {
     return true;
 }
 
+/* Pre-iOS-6 games without a rootViewController can launch straight into an
+ * intro MPMoviePlayerViewController added via -addSubview:, then remove the
+ * movie view and add their EAGLView / menu controller straight to the window
+ * (Zombie Farm).  Once the adopted movie view leaves the window, release the
+ * empty movie root so re-adoption installs the real game hierarchy instead of
+ * stranding its views unscaled in the window corner. */
+static void LC32MaybeReleaseAdoptedMovieRoot(UIWindow *window,
+                                             UIView *subview) {
+    if(!pthread_main_np() || !window || !subview || !window.guest_selfOrNull ||
+            !objc_getAssociatedObject(window, &LC32AdoptedMovieRootKey)) {
+        return;
+    }
+    UIViewController *movieRoot = LC32GuestWindowRootViewController(window);
+    if(!LC32ControllerIsMoviePlayer(movieRoot)) {
+        objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    UIView *movieView = nil;
+    if(!LC32NativeViewIfLoaded(movieRoot, &movieView) || movieView != subview) {
+        return;
+    }
+    static SEL allowsWeak = sel_registerName("allowsWeakReference");
+    if(!((BOOL (*)(id, SEL))objc_msgSend)(window, allowsWeak) ||
+            !((BOOL (*)(id, SEL))objc_msgSend)(movieRoot, allowsWeak)) {
+        return;
+    }
+    if(objc_getAssociatedObject(window, &LC32AdoptedMovieReleasePendingKey)) {
+        return;
+    }
+    objc_setAssociatedObject(window, &LC32AdoptedMovieReleasePendingKey, @YES,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        objc_setAssociatedObject(window, &LC32AdoptedMovieReleasePendingKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if(!objc_getAssociatedObject(window, &LC32AdoptedMovieRootKey)) return;
+        UIViewController *current = LC32GuestWindowRootViewController(window);
+        if(current != movieRoot || !LC32ControllerIsMoviePlayer(current)) {
+            objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, nil,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+        UIView *currentView = nil;
+        if(LC32NativeViewIfLoaded(current, &currentView) && currentView &&
+                LC32NativeViewWindow(currentView) == window) {
+            return;
+        }
+        if(current.presentedViewController) return;
+        objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        /* Inspect remaining direct subviews before clearing rootViewController:
+         * UIKit's -[UIWindow setRootViewController:] removes every direct
+         * subview owned by a UIViewController (such as Zombie Farm's
+         * MainMenu.view and any StatusBar overlay above it).  Walk forward so
+         * the base full-screen controller wins over transient overlays added
+         * above it, and restore any other evicted direct views afterwards. */
+        LC32LegacyIPadContainerController *container =
+            LC32LegacyContainerForWindow(window);
+        UIView *containerView = container ? container.viewIfLoaded : nil;
+        NSArray<UIView *> *existingSubviews =
+            [LC32NativeViewSubviews(window) copy];
+        UIViewController *nextController = nil;
+        UIView *nextView = nil;
+        for(UIView *view in existingSubviews) {
+            if(view == containerView || view == currentView) continue;
+            UIResponder *next = view.nextResponder;
+            if([next isKindOfClass:UIViewController.class]) {
+                UIViewController *owner = (UIViewController *)next;
+                if(owner != current && owner != container) {
+                    nextController = owner;
+                    nextView = view;
+                    break;
+                }
+            }
+        }
+        if(!nextController) {
+            for(UIView *view in existingSubviews) {
+                if(view == containerView || view == currentView) continue;
+                UIViewController *owner = LC32OwningViewController(view);
+                if(owner && owner != current && owner != container) {
+                    nextController = owner;
+                    nextView = view;
+                    break;
+                }
+            }
+        }
+        NSMutableArray<UIView *> *preservedAbove = [NSMutableArray array];
+        NSMutableArray<UIView *> *preservedBelow = [NSMutableArray array];
+        bool seenNext = false;
+        for(UIView *view in existingSubviews) {
+            if(view == containerView || view == currentView) continue;
+            if(view == nextView) {
+                seenNext = true;
+                continue;
+            }
+            if(seenNext) [preservedAbove addObject:view];
+            else [preservedBelow addObject:view];
+        }
+#if !__has_feature(objc_arc)
+        [nextController retain];
+        [existingSubviews release];
+#endif
+        fprintf(stderr, "LC32: adopted movie root %s view removed; "
+            "re-adopting window%s%s\n", object_getClassName(current),
+            nextController ? " with " : "",
+            nextController ? object_getClassName(nextController) : "");
+        if(container) {
+            [container setGuestContentController:nil
+                                     geometryMode:container.geometryMode];
+            LC32RestoreLegacyCanvasSiblingViews(window);
+        }
+        LC32NativeSetWindowRootViewController(window, nil);
+        if(nextController) {
+            const bool needsPhoneCanvas =
+                LC32WindowNeedsImmediateLegacyPhoneCanvas(window, nextController);
+            LC32InstallGuestWindowRootViewController(window, nextController,
+                needsPhoneCanvas
+                    ? LC32LegacyPhoneCanvasGeometryMode(nextController)
+                    : LC32LegacyIPadGeometryModePreservePortraitCanvas);
+            if(LC32ControllerIsMoviePlayer(nextController) &&
+                    LC32GuestWindowRootViewController(window) == nextController) {
+                objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, @YES,
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            UIView *newRootView =
+                LC32NativeWindowRootViewController(window).viewIfLoaded;
+            for(UIView *view in preservedBelow) {
+                if(!LC32NativeViewSuperview(view)) {
+                    if(newRootView && LC32NativeViewSuperview(newRootView) == window) {
+                        [window insertSubview:view belowSubview:newRootView];
+                    } else {
+                        [window insertSubview:view atIndex:0];
+                    }
+                }
+            }
+            for(UIView *view in preservedAbove) {
+                UIView *superview = LC32NativeViewSuperview(view);
+                if(!superview) {
+                    [window addSubview:view];
+                } else if(superview == window) {
+                    [window bringSubviewToFront:view];
+                }
+            }
+            LC32ApplyLegacyWindowPolicy(window);
+            LC32ScaleLegacyIPadWindow(window);
+        } else {
+            LC32InstallLegacyDirectSubviewRoot(window);
+            LC32ApplyLegacyWindowPolicy(window);
+            LC32ScaleLegacyIPadWindow(window);
+        }
+#if !__has_feature(objc_arc)
+        [nextController release];
+#endif
+    });
+}
+
 @implementation LC32LegacyCanvasWrapperView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
     return self.passesTouchesThrough && hit == self ? nil : hit;
+}
+
+- (void)willRemoveSubview:(UIView *)subview {
+    [super willRemoveSubview:subview];
+    LC32MaybeReleaseAdoptedMovieRoot(LC32NativeViewWindow(self), subview);
 }
 
 - (void)_resizeWithOldSuperviewSize:(CGSize)oldSize {
@@ -9871,6 +10039,12 @@ extern "C" void LC32UIKitDidSetGuestTransform(id object) {
 }
 
 static void (*LC32OriginalWindowAddSubview)(id, SEL, UIView *);
+static void (*LC32OriginalWindowWillRemoveSubview)(id, SEL, UIView *);
+
+static void LC32WindowWillRemoveSubview(id self, SEL _cmd, UIView *subview) {
+    LC32OriginalWindowWillRemoveSubview(self, _cmd, subview);
+    LC32MaybeReleaseAdoptedMovieRoot((UIWindow *)self, subview);
+}
 
 /* DOOM Resurrection's MainWindow.nib has a visible window and, apart from it,
  * a controller whose view is the GL view. Its launch method adds that view to
@@ -10018,6 +10192,11 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
             self, @selector(addSubview:)));
     class_replaceMethod(self, @selector(addSubview:),
         (IMP)LC32WindowAddSubview, "v@:@");
+    LC32OriginalWindowWillRemoveSubview = (void (*)(id, SEL, UIView *))
+        method_getImplementation(class_getInstanceMethod(
+            self, @selector(willRemoveSubview:)));
+    class_replaceMethod(self, @selector(willRemoveSubview:),
+        (IMP)LC32WindowWillRemoveSubview, "v@:@");
     Method viewSetFrame = class_getInstanceMethod(UIView.class,
                                                   @selector(setFrame:));
     if(viewSetFrame) {
@@ -10625,6 +10804,8 @@ void LC32_UIKit_SetWindowRootViewController(
 
     const bool suppressGuestCallbacks = !pthread_main_np();
     dispatch_block_t setRoot = ^{
+        objc_setAssociatedObject(window, &LC32AdoptedMovieRootKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         const bool previous = LC32SuppressGuestOrientationQuery;
         NSNumber *legacyDirectRootState =
             LC32LegacyDirectGuestRootStateForAssignment(window, controller);
