@@ -19,6 +19,7 @@ enum class InitialBacking { Unseen, Provisional, Ready };
 @property(nonatomic) BOOL sideResyncPending;
 @property(nonatomic) BOOL classicLaunchTurnPending;
 @property(nonatomic, weak) UIViewController *classicLaunchTurnController;
+@property(nonatomic, weak) UIViewController *directBackingController;
 @end
 @implementation LC32LegacyRotationState
 @end
@@ -270,6 +271,37 @@ UIViewController *ControllerForWindow(UIWindow *window, bool forBacking = false)
         }
     }
     return candidate;
+}
+
+// On iPad, UIWindowController temporarily moves a rootless guest controller's
+// view out of the window during full-screen modal presentation (e.g. Air Mail's
+// UnityViewController presenting MPMoviePlayerViewControllerAutorotate). If
+// _configureRootLayer: runs while that modal occupies the window, keep the
+// legacy backing coordinate system that the window already established for that
+// controller so the +90° presented view stays counter-rotated by the window's
+// transform layer instead of appearing sideways on one side of the screen.
+UIViewController *RootlessPresentingBackingController(UIWindow *window) {
+    if(!window || NativeRoot(window) ||
+            UIDevice.currentDevice.userInterfaceIdiom !=
+                UIUserInterfaceIdiomPad) {
+        return nil;
+    }
+    UIViewController *controller = WindowState(window).directBackingController;
+    if(!controller || !RegisteredClass(object_getClass(controller)) ||
+            NativeParent(controller) || NativePresenting(controller)) {
+        return nil;
+    }
+    UIViewController *presented = NativePresented(controller);
+    if(!presented) return nil;
+    UIView *ownView = NativeView(controller);
+    if(ownView && NativeWindow(ownView) == window) return controller;
+    unsigned depth = 0;
+    for(UIViewController *cursor = presented; cursor && depth < 16;
+            cursor = NativePresented(cursor), ++depth) {
+        UIView *view = NativeView(cursor);
+        if(view && NativeWindow(view) == window) return controller;
+    }
+    return nil;
 }
 
 UIInterfaceOrientation OrientationNamed(id name) {
@@ -1538,7 +1570,14 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
     // backing coordinate system of the window beneath it.
     // A fixed portrait phone canvas must keep its 320x480 window afterwards.
     LC32RefitPortraitPhoneCanvasWindowLater(self);
-    if(!ControllerForWindow(self, true)) {
+    UIViewController *backingController = ControllerForWindow(self, true);
+    if(backingController && !NativeRoot(self)) {
+        WindowState(self).directBackingController = backingController;
+    }
+    if(!backingController) {
+        backingController = RootlessPresentingBackingController(self);
+    }
+    if(!backingController) {
         // A rootless classic-iPad window owns its orientation (UIKit.mm).
         UIWindow *previous = configuringLegacyWindow;
         if(LC32UIKitClassicIPadWindowOwnsOrientation(self))

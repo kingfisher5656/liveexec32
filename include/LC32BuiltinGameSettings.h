@@ -24,8 +24,11 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * (its Burstly ad controller is made the window root, then its view is
      * moved under a view no controller owns). */
     {"com.ea.deadspace.bv", "LC32_ASPECT", "auto"},
-    /* Air Mail (Unity): full-screen 3D with the 3:2 menu patch. */
+    /* Air Mail (Unity): full-screen 3D with the 3:2 menu patch. It scales to
+     * any iPad screen; forcing the classic 768x1024 iPad screen crops the
+     * title and drops START touches. */
     {"com.chillingo.airmail", "LC32_ASPECT", "auto"},
+    {"com.chillingo.airmail", "LC32_IPAD_CLASSIC_SCREEN", "0"},
     /* Galaxy on Fire 2 HD: full screen, with its phone UI patch keeping the
      * HUD in a centred 16:9 box. */
     {"www.fishlabs.net.gof2hd", "LC32_ASPECT", "auto"},
@@ -45,6 +48,10 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * the Terms of Use fits on a page that its glyphs overflow the game's
      * 64K-word display list (assert in setPacketBufferPtr, ge.cpp:813). */
     {"jp.co.capcom.mhp2gwd", "LC32_CANVAS_SCALE", "2"},
+    /* N.O.V.A. 2 HD 1.4.9 (SDK 5.0, iPad-only) draws at fixed 768x1024 pixel
+     * coordinates even when its EAGL layer allocates a 2x (1536x2048) backing
+     * store, leaving menus and gameplay in the bottom-left quarter. */
+    {"com.gameloft.nova2ipad", "LC32_CANVAS_SCALE", "1"},
     /* Epic Zen Garden (Unreal Engine 4, 30 MB executable): startup code
      * alone overflows the default 32 MiB JIT cache several times. */
     {"com.epicgames.ZenGarden", "LC32_JIT_CACHE_MB", "64"},

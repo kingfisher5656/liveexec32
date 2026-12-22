@@ -101,8 +101,8 @@ static LC32Setting *LC32ClassicIPadSetting(void) {
             "Zombie Highway, Zuma's Revenge HD, and Zen Garden on smaller "
             "iPads"),
         LC32Point(@"Can break with it",
-            @"games that scale to any screen size (Unity games such as Air "
-            "Mail)"),
+            @"games that scale to any screen size (Unity games; Air Mail is "
+            "excluded automatically)"),
         LC32Point(@"For one game",
             @"Per-Game Settings > Screen Shape: 4:3 for the 1024×768 screen, "
             "Full Screen for this iPad's own"),
@@ -697,6 +697,9 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
             @"fill": @"Full screen", @"native": @"Full screen"};
         return names[value] ?: [@"Shape " stringByAppendingString:value];
     }
+    if([key isEqualToString:@"LC32_IPAD_CLASSIC_SCREEN"])
+        return [value hasPrefix:@"0"] ? @"Classic iPad screen off"
+            : @"Classic iPad screen on";
     if([key isEqualToString:@"LC32_CANVAS_SCALE"])
         return [NSString stringWithFormat:@"Render %@×", value];
     if([key isEqualToString:@"LC32_MAX_FPS"])
@@ -1409,6 +1412,11 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
             sizeof(LC32BuiltinGameSettings[0]); i++) {
         const LC32BuiltinGameSetting *builtin = &LC32BuiltinGameSettings[i];
         NSString *key = @(builtin->key);
+        if([key isEqualToString:@"LC32_IPAD_CLASSIC_SCREEN"] &&
+                UIDevice.currentDevice.userInterfaceIdiom !=
+                    UIUserInterfaceIdiomPad) {
+            continue;
+        }
         if(![game.bundleIdentifier isEqualToString:@(builtin->bundleIdentifier)] ||
                 [file isEnabled:key] || game.bundleEnvironment[key]) continue;
         [parts addObject:[NSString stringWithFormat:@"Built-in: %@",
