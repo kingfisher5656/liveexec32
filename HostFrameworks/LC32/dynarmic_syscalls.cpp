@@ -241,6 +241,14 @@ static const char *GuestMachineOverride() {
              * re-reads hw.machine and logs it (every frame; 200k lines),
              * and it gets no quality tier. */
             { "com.2k.bioshock", "bioshock", "iPhone7,2", nullptr },
+            /* Dead Space 1.3.34 (-[PlatformImpl getDeviceType]) maps only up
+             * to "iPhone5," (11). Newer models like "iPhone15,2" fall through
+             * to unknown (0), dropping Application::IsTierIPad2()/GetTierFlags
+             * to the legacy OpenGL ES 1.1 fallback (RGB565 + HemisphereMap
+             * whose tiny specular dots flash on moving armor) instead of the
+             * OpenGL ES 2.0 shader + published_ipad2 specular-cubemap tier. */
+            { "com.ea.deadspace.bv", nullptr, "iPhone5,1", nullptr },
+            { "com.ea.deadspace.inc", nullptr, "iPhone5,1", nullptr },
             /* Horn (UE3, SDK 6.0) inspects only [machine characterAtIndex:6]
              * for "iPhone" models and treats < '5' as unsupported, so two-digit
              * models like "iPhone15,2" read '1' and fall into IOS_Unknown (11).
