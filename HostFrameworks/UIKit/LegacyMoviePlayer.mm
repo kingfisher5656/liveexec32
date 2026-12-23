@@ -1722,6 +1722,10 @@ void LC32FitMovieProxyPlaybackView(UIView *self, id player) {
         } else if(self.subviews.firstObject != playbackView) {
             [self sendSubviewToBack:playbackView];
         }
+        if(objc_getAssociatedObject(self, LC32MovieSkipTargetKey) &&
+                playbackView.userInteractionEnabled) {
+            playbackView.userInteractionEnabled = NO;
+        }
     }
 }
 
@@ -2598,6 +2602,55 @@ extern "C" bool LC32RestoreMoviePresenterAfterTransition(UIView *view) {
     }
     LC32RestoreEmbeddedPresenterGeometry(view, true);
     return true;
+}
+
+/* A presented MPMoviePlayerViewController fitted onto a rootless classic iPad
+ * window (e.g. N.O.V.A. HD, SDK 5.0) runs AVPlayerViewController inline inside
+ * a counter-rotated proxy view, where AVKit shows no Done button or playback
+ * controls yet still pauses the player on center tap
+ * (_togglePlaybackForCenterTapGesture:). When the app left user controls
+ * enabled (controlStyle != None), drop AVKit's hidden controls and let a tap
+ * skip the movie the same way LC32TurnMovieInGameCanvas does. */
+extern "C" void LC32UIKitAttachRootlessIPadMovieTapSkip(UIView *view) {
+    if(!view || LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            objc_getAssociatedObject(view, LC32MovieSkipTargetKey)) return;
+    UIResponder *next = view.nextResponder;
+    Class movieController = NSClassFromString(@"MPMoviePlayerViewController");
+    if(!movieController || ![next isKindOfClass:movieController]) return;
+    UIViewController *controller = (UIViewController *)next;
+    if(!controller.presentingViewController) return;
+    id player = LC32MoviePlayerOfController(controller);
+    if(!player || LC32MoviePlayerWasStopped(player)) return;
+    const bool userCanExit =
+        [player respondsToSelector:@selector(controlStyle)] &&
+        ((NSInteger (*)(id, SEL))objc_msgSend)(
+            player, @selector(controlStyle)) != 0 /* None */;
+    if(!userCanExit) return;
+    if([player respondsToSelector:@selector(setControlStyle:)]) {
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            player, @selector(setControlStyle:), 0 /* None */);
+    }
+    LC32LegacyMovieSkipTarget *target = [LC32LegacyMovieSkipTarget new];
+    target.lc32_player = player;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:target action:@selector(lc32_skip:)];
+    tap.delegate = target;
+    tap.cancelsTouchesInView = NO;
+    view.userInteractionEnabled = YES;
+    [view addGestureRecognizer:tap];
+    objc_setAssociatedObject(view, LC32MovieSkipTargetKey, target,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIViewController *playback =
+        [player respondsToSelector:@selector(playerViewController)]
+        ? ((UIViewController *(*)(id, SEL))objc_msgSend)(
+            player, @selector(playerViewController)) : nil;
+    UIView *playbackView = playback.viewIfLoaded;
+    if(playbackView && [playbackView isDescendantOfView:view] &&
+            playbackView.userInteractionEnabled) {
+        playbackView.userInteractionEnabled = NO;
+    }
+    fprintf(stderr, "LC32: presented %s in rootless iPad window, tap skips\n",
+        object_getClassName(controller));
 }
 
 __attribute__((constructor)) static void LC32RegisterLegacyMoviePlayerHook() {

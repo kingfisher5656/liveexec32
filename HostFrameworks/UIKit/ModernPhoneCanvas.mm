@@ -262,12 +262,51 @@ extern "C" void LC32UIKitModernCanvasNoteStatusBarHidden(bool hidden);
         }
     });
 }
+
+/* Leaving the app on iPad, iPadOS transiently shrinks the scene for the app
+ * switcher snapshot (e.g. 678x1024 on a 12.9-inch iPad held sideways), scaling
+ * the canvas window down. On return, scene.coordinateSpace.bounds is restored
+ * without re-triggering effectiveGeometry KVO or layoutSubviews on an already
+ * canvas-sized window, so refit all connected scenes when returning active. */
+- (void)lc32_refitConnectedScenes:(NSNotification *)notification {
+    (void)notification;
+    if(!CanvasActive()) return;
+    void (^refit)(void) = ^{
+        for(UIScene *scene in
+                UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+                LC32UIKitFitModernCanvasWindow(window);
+            }
+        }
+    };
+    if(NSThread.isMainThread) refit();
+    dispatch_async(dispatch_get_main_queue(), refit);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+        dispatch_get_main_queue(), refit);
+}
 @end
 
 static void LC32ObserveModernCanvasScene(UIWindowScene *scene) {
     if(!scene || objc_getAssociatedObject(scene, ObservedSceneKey)) return;
-    static LC32ModernCanvasSceneObserver *observer =
-        [LC32ModernCanvasSceneObserver new];
+    static LC32ModernCanvasSceneObserver *observer = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        observer = [LC32ModernCanvasSceneObserver new];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:observer
+                   selector:@selector(lc32_refitConnectedScenes:)
+                       name:UIApplicationDidBecomeActiveNotification
+                     object:nil];
+        [center addObserver:observer
+                   selector:@selector(lc32_refitConnectedScenes:)
+                       name:UISceneWillEnterForegroundNotification
+                     object:nil];
+        [center addObserver:observer
+                   selector:@selector(lc32_refitConnectedScenes:)
+                       name:UISceneDidActivateNotification
+                     object:nil];
+    });
     objc_setAssociatedObject(scene, ObservedSceneKey, @YES,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [scene addObserver:observer forKeyPath:@"effectiveGeometry" options:0

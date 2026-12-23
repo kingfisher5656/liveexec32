@@ -275,6 +275,13 @@ void EnsureCalibratedOnMainThread(void) {
                     child.traitOverrides.horizontalSizeClass =
                         UIUserInterfaceSizeClassCompact;
                 }
+                // Run one layout pass on the probe view while traits are dirty
+                // so UIKit's theme-change setNeedsLayout call site during
+                // layoutSublayersOfLayer:
+                // (_effectiveThemeTraitCollectionDidChangeInternal: on iOS 18)
+                // is calibrated alongside invalidation-time call sites.
+                [NativeViewLayer(child) setNeedsLayout];
+                [child layoutIfNeeded];
 
                 size_t accepted = 0;
                 for(size_t i = 0; i < calibrationCandidateCount; ++i) {

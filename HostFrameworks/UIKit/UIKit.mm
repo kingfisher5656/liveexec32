@@ -2943,6 +2943,8 @@ extern "C" bool LC32UIKitClassicIPadWindowOwnsOrientation(UIWindow *window) {
  * covered only a 402x874 corner of the iPad window. iPhone OS 3.2 covered the
  * whole 768x1024 window, turned for the interface orientation; with the
  * window turned for the scene, that is the counter-turn of our turn. */
+extern "C" void LC32UIKitAttachRootlessIPadMovieTapSkip(UIView *view);
+
 void LC32FitPresentedViewInRootlessIPadWindow(UIView *view) {
     UIWindow *window = LC32NativeViewWindow(view);
     UIView *container = LC32NativeViewSuperview(view);
@@ -2960,6 +2962,7 @@ void LC32FitPresentedViewInRootlessIPadWindow(UIView *view) {
         if(!LC32TransformNearlyEquals(LC32NativeViewTransform(ancestor),
                 CGAffineTransformIdentity)) return;
     }
+    LC32UIKitAttachRootlessIPadMovieTapSkip(view);
     CATransform3D turn;
     [applied getValue:&turn size:sizeof(turn)];
     const CGFloat scale = hypot(turn.m11, turn.m12);
