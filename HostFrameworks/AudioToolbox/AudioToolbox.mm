@@ -1316,9 +1316,12 @@ OSStatus EnsureNativeAudioSessionInitialized() {
     return nativeAudioSessionInitializationStatus;
 }
 
+extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void);
+
 id SharedAVAudioSession();
 
 OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
+    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
     /* NotifyOthersOnDeactivation is the only legacy flag; it maps to
      * AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation (1). */
     const NSUInteger options =

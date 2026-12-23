@@ -207,8 +207,8 @@ static void LC32LogGuestAudio(const char *what, id object) {
     NSString *detail = @"";
     if([object respondsToSelector:@selector(url)]) {
         NSURL *url = ((id (*)(id, SEL))objc_msgSend)(object, @selector(url));
-        const BOOL playing = ((BOOL (*)(id, SEL))objc_msgSend)(
-            object, @selector(isPlaying));
+        const BOOL playing = ((BOOL (*)(id, SEL))LC32NativeHostMethod(
+            object, @selector(isPlaying)))(object, @selector(isPlaying));
         const float volume = ((float (*)(id, SEL))objc_msgSend)(
             object, @selector(volume));
         detail = [NSString stringWithFormat:@" %@ playing=%d vol=%.2f",
@@ -217,6 +217,117 @@ static void LC32LogGuestAudio(const char *what, id object) {
     fprintf(stderr, "LC32 audio: %s%s category=%s other=%d silenceHint=%d "
         "outVol=%.2f\n", what, detail.UTF8String, category.UTF8String,
         other, silenced, outputVolume);
+}
+
+/*
+ * Legacy games (e.g. Dungeon Defenders 2 / UDKGame) deactivate AVAudioSession
+ * in applicationWillResignActive: without pausing/stopping their AVAudioPlayer.
+ * On modern iOS/iPadOS, setActive:NO with an active AVAudioPlayer blocks ~500ms,
+ * forcibly stops the underlying AudioQueue, and fails with
+ * AVAudioSessionErrorCodeIsBusy while leaving AVAudioPlayerCpp::mPlaying == 1;
+ * subsequent -play calls on return then hit `if (mPlaying) return noErr` and
+ * leave music permanently silent. Calling -[AVAudioPlayer stop] right before
+ * session deactivation releases the AudioQueue while preserving currentTime
+ * (without firing audioPlayerDidFinishPlaying:successfully:), so setActive:NO
+ * succeeds cleanly and -play on return resumes from the same position.
+ */
+static std::mutex LC32GuestAudioPlayersMutex;
+static NSHashTable *LC32GuestAudioPlayers = nil;
+
+static BOOL LC32NativeAVAudioPlayerIsPlaying(id player) {
+    const SEL sel = @selector(isPlaying);
+    return ((BOOL (*)(id, SEL))LC32NativeHostMethod(player, sel))(player, sel);
+}
+
+static void LC32TrackGuestAudioPlayer(id player) {
+    if(!player || !LC32NativeAVAudioPlayerIsPlaying(player)) return;
+    std::lock_guard<std::mutex> lock(LC32GuestAudioPlayersMutex);
+    if(!LC32GuestAudioPlayers) {
+        LC32GuestAudioPlayers = [[NSHashTable alloc]
+            initWithOptions:NSPointerFunctionsWeakMemory |
+                            NSPointerFunctionsObjectPointerPersonality
+                   capacity:4];
+    }
+    [LC32GuestAudioPlayers addObject:player];
+}
+
+static void LC32UntrackGuestAudioPlayer(id player) {
+    if(!player) return;
+    std::lock_guard<std::mutex> lock(LC32GuestAudioPlayersMutex);
+    [LC32GuestAudioPlayers removeObject:player];
+}
+
+extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void) {
+    @autoreleasepool {
+        NSArray *players = nil;
+        {
+            std::lock_guard<std::mutex> lock(LC32GuestAudioPlayersMutex);
+            if(LC32GuestAudioPlayers) {
+                players = LC32GuestAudioPlayers.allObjects;
+                [LC32GuestAudioPlayers removeAllObjects];
+            }
+        }
+        const SEL stopSel = @selector(stop);
+        for(id player in players) {
+            if(!LC32NativeAVAudioPlayerIsPlaying(player)) continue;
+            LC32LogGuestAudio("stopping active player before setActive NO",
+                player);
+            ((void (*)(id, SEL))LC32NativeHostMethod(player, stopSel))(
+                player, stopSel);
+        }
+    }
+}
+
+static void LC32LogGuestAudioSessionActive(BOOL active, BOOL ok, NSError *error,
+        id session) {
+    char label[64];
+    if(ok) {
+        snprintf(label, sizeof(label), "setActive %s ok=1",
+            active ? "YES" : "NO");
+    } else {
+        snprintf(label, sizeof(label), "setActive %s ok=0 err=%ld",
+            active ? "YES" : "NO", (long)(error ? error.code : 0));
+    }
+    LC32LogGuestAudio(label, session);
+}
+
+static BOOL LC32GuestAudioSessionSetActive(id session, SEL, BOOL active,
+        NSError * __autoreleasing *error) {
+    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    const SEL original = @selector(setActive:error:);
+    NSError * __autoreleasing localError = nil;
+    const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSError * __autoreleasing *))
+        LC32NativeHostMethod(session, original))(
+            session, original, active, &localError);
+    if(error) *error = localError;
+    LC32LogGuestAudioSessionActive(active, ok, localError, session);
+    return ok;
+}
+
+static BOOL LC32GuestAudioSessionSetActiveWithOptions(id session, SEL,
+        BOOL active, NSUInteger options, NSError * __autoreleasing *error) {
+    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    const SEL original = sel_registerName("setActive:withOptions:error:");
+    NSError * __autoreleasing localError = nil;
+    const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger,
+        NSError * __autoreleasing *))LC32NativeHostMethod(session, original))(
+            session, original, active, options, &localError);
+    if(error) *error = localError;
+    LC32LogGuestAudioSessionActive(active, ok, localError, session);
+    return ok;
+}
+
+static BOOL LC32GuestAudioSessionSetActiveWithFlags(id session, SEL,
+        BOOL active, NSInteger flags, NSError * __autoreleasing *error) {
+    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    const SEL original = sel_registerName("setActive:withFlags:error:");
+    NSError * __autoreleasing localError = nil;
+    const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSInteger,
+        NSError * __autoreleasing *))LC32NativeHostMethod(session, original))(
+            session, original, active, flags, &localError);
+    if(error) *error = localError;
+    LC32LogGuestAudioSessionActive(active, ok, localError, session);
+    return ok;
 }
 
 extern "C" void LC32NoteHostTerminating(void);
@@ -248,9 +359,11 @@ extern "C" void LC32NoteHostTerminating(void);
 @end
 
 static std::atomic<bool> LC32MediaPlayerHookInstalled{false};
-static std::atomic<bool> LC32AVFAudioHookInstalled{false};
+static std::atomic<bool> LC32AVAudioPlayerHookInstalled{false};
+static std::atomic<bool> LC32AVAudioSessionHookInstalled{false};
 static std::once_flag LC32MediaPlayerHookOnce;
-static std::once_flag LC32AVFAudioHookOnce;
+static std::once_flag LC32AVAudioPlayerHookOnce;
+static std::once_flag LC32AVAudioSessionHookOnce;
 
 static void LC32InstallGuestMusicPlayerHooks(const struct mach_header *, intptr_t) {
     if(!LC32MediaPlayerHookInstalled.load(std::memory_order_acquire)) {
@@ -265,42 +378,72 @@ static void LC32InstallGuestMusicPlayerHooks(const struct mach_header *, intptr_
             });
         }
     }
-    if(!LC32AVFAudioHookInstalled.load(std::memory_order_acquire)) {
-        Class player = objc_getClass("AVAudioPlayer");
-        Class session = objc_getClass("AVAudioSession");
-        if(player || session) {
-            std::call_once(LC32AVFAudioHookOnce, [] {
-                if(Class p = objc_getClass("AVAudioPlayer")) {
-                    LC32RegisterHostSelectorHook(p, @selector(play), {nullptr,
-                        [](id obj, const uint64_t *) { LC32LogGuestAudio("play", obj); }});
-                    LC32RegisterHostSelectorHook(p, @selector(stop), {nullptr,
-                        [](id obj, const uint64_t *) { LC32LogGuestAudio("stop", obj); }});
-                    LC32RegisterHostSelectorHook(p, @selector(pause), {nullptr,
-                        [](id obj, const uint64_t *) { LC32LogGuestAudio("pause", obj); }});
+    if(!LC32AVAudioPlayerHookInstalled.load(std::memory_order_acquire)) {
+        if(Class p = objc_getClass("AVAudioPlayer")) {
+            std::call_once(LC32AVAudioPlayerHookOnce, [p] {
+                LC32RegisterHostSelectorHook(p, @selector(play), {nullptr,
+                    [](id obj, const uint64_t *) {
+                        LC32TrackGuestAudioPlayer(obj);
+                        LC32LogGuestAudio("play", obj);
+                    }});
+                LC32RegisterHostSelectorHook(p, sel_registerName("playAtTime:"),
+                    {nullptr, [](id obj, const uint64_t *) {
+                        LC32TrackGuestAudioPlayer(obj);
+                        LC32LogGuestAudio("playAtTime", obj);
+                    }});
+                LC32RegisterHostSelectorHook(p, @selector(stop), {nullptr,
+                    [](id obj, const uint64_t *) {
+                        LC32UntrackGuestAudioPlayer(obj);
+                        LC32LogGuestAudio("stop", obj);
+                    }});
+                LC32RegisterHostSelectorHook(p, @selector(pause), {nullptr,
+                    [](id obj, const uint64_t *) {
+                        LC32UntrackGuestAudioPlayer(obj);
+                        LC32LogGuestAudio("pause", obj);
+                    }});
+                LC32AVAudioPlayerHookInstalled.store(true, std::memory_order_release);
+            });
+        }
+    }
+    if(!LC32AVAudioSessionHookInstalled.load(std::memory_order_acquire)) {
+        if(Class s = objc_getClass("AVAudioSession")) {
+            std::call_once(LC32AVAudioSessionHookOnce, [s] {
+                const struct { SEL original; const char *name; IMP imp; } flags[] = {
+                    {@selector(isOtherAudioPlaying), "lc32_guestIsOtherAudioPlaying",
+                        (IMP)LC32GuestIsOtherAudioPlaying},
+                    {@selector(secondaryAudioShouldBeSilencedHint),
+                        "lc32_guestSecondaryAudioSilenced",
+                        (IMP)LC32GuestSecondaryAudioSilenced},
+                };
+                for(const auto &flag : flags) {
+                    const SEL replacement = sel_registerName(flag.name);
+                    class_addMethod(s, replacement, flag.imp, "B16@0:8");
+                    LC32RegisterHostSelectorHook(s, flag.original,
+                        {replacement, nullptr});
                 }
-                if(Class s = objc_getClass("AVAudioSession")) {
-                    const struct { SEL original; const char *name; IMP imp; } flags[] = {
-                        {@selector(isOtherAudioPlaying), "lc32_guestIsOtherAudioPlaying",
-                            (IMP)LC32GuestIsOtherAudioPlaying},
-                        {@selector(secondaryAudioShouldBeSilencedHint),
-                            "lc32_guestSecondaryAudioSilenced",
-                            (IMP)LC32GuestSecondaryAudioSilenced},
-                    };
-                    for(const auto &flag : flags) {
-                        const SEL replacement = sel_registerName(flag.name);
-                        class_addMethod(s, replacement, flag.imp, "B16@0:8");
-                        LC32RegisterHostSelectorHook(s, flag.original,
+                LC32RegisterHostSelectorHook(s, @selector(setCategory:error:),
+                    {nullptr, [](id obj, const uint64_t *) {
+                        LC32LogGuestAudio("setCategory", obj); }});
+                const struct { SEL original; const char *name; IMP imp; } activeHooks[] = {
+                    {@selector(setActive:error:), "lc32_guestSetActive:error:",
+                        (IMP)LC32GuestAudioSessionSetActive},
+                    {sel_registerName("setActive:withOptions:error:"),
+                        "lc32_guestSetActive:withOptions:error:",
+                        (IMP)LC32GuestAudioSessionSetActiveWithOptions},
+                    {sel_registerName("setActive:withFlags:error:"),
+                        "lc32_guestSetActive:withFlags:error:",
+                        (IMP)LC32GuestAudioSessionSetActiveWithFlags},
+                };
+                for(const auto &hook : activeHooks) {
+                    if(Method m = class_getInstanceMethod(s, hook.original)) {
+                        const SEL replacement = sel_registerName(hook.name);
+                        class_addMethod(s, replacement, hook.imp,
+                            method_getTypeEncoding(m));
+                        LC32RegisterHostSelectorHook(s, hook.original,
                             {replacement, nullptr});
                     }
-                    LC32RegisterHostSelectorHook(s, @selector(setCategory:error:),
-                        {nullptr, [](id obj, const uint64_t *) {
-                            LC32LogGuestAudio("setCategory", obj); }});
-                    LC32RegisterHostSelectorHook(s, @selector(setActive:error:),
-                        {nullptr, [](id obj, const uint64_t *a) {
-                            LC32LogGuestAudio(a[0] ? "setActive YES" : "setActive NO",
-                                obj); }});
                 }
-                LC32AVFAudioHookInstalled.store(true, std::memory_order_release);
+                LC32AVAudioSessionHookInstalled.store(true, std::memory_order_release);
             });
         }
     }
