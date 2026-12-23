@@ -7381,6 +7381,100 @@ void LC32WatchLegacyLandscapeSides(void) {
     }
 }
 
+/* State of an SDK 8+ phone guest's root controller when its Info.plist lists
+ * both portrait and landscape (e.g. Terraria, whose plist lists all four with
+ * LandscapeRight first while GLViewController -supportedInterfaceOrientations
+ * returns UIInterfaceOrientationMaskLandscape only):
+ *   -1 = no guest root controller assigned yet (pre-root launch window)
+ *    0 = guest root controller allows portrait (follow the scene)
+ *    1 = guest root controller is landscape-only (launch landscape) */
+std::atomic<int> LC32SDK8RootLandscapeOnlyState{-1};
+
+bool LC32HostIsPad(void) {
+    static const bool pad =
+        UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    return pad;
+}
+
+bool LC32NoteSDK8RootControllerOrientation(
+        UIWindow *window, UIViewController *controller) {
+#if LC32_UIKIT_COMPATIBILITY
+    if(LC32GetGuestExecutableSDKVersion() < 0x80000 ||
+            !window || !controller || !window.guest_selfOrNull ||
+            window.windowLevel != UIWindowLevelNormal || LC32HostIsPad()) {
+        return false;
+    }
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    constexpr UIInterfaceOrientationMask portraitMask =
+        UIInterfaceOrientationMaskPortrait |
+        UIInterfaceOrientationMaskPortraitUpsideDown;
+    if(!(declared & UIInterfaceOrientationMaskLandscape) ||
+            !(declared & portraitMask)) return false;
+    UIInterfaceOrientationMask mask = 0;
+    if(LC32ObjectUsesGuestClass(controller)) {
+        const SEL supported = @selector(supportedInterfaceOrientations);
+        const Class cls = object_getClass(controller);
+        if(LC32GuestClassHierarchyDefinesSelector(cls, supported)) {
+            u32 constant = 0;
+            if(LC32GuestMethodReturnsConstant(cls, supported, constant)) {
+                mask = constant;
+            } else if(pthread_main_np() && LC32CanQueryGuestOrientation()) {
+                static bool querying = false;
+                if(querying) return false;
+                querying = true;
+                @try {
+                    LC32GuestOrientationQueryScope queryScope;
+                    using Supported = UIInterfaceOrientationMask (*)(id, SEL);
+                    mask = reinterpret_cast<Supported>(objc_msgSend)(
+                        controller, supported);
+                } @finally {
+                    querying = false;
+                }
+            } else {
+                // Preserve provisional launch state until startup completes.
+                return false;
+            }
+        }
+    }
+    const bool landscapeOnly =
+        (mask & UIInterfaceOrientationMaskLandscape) && !(mask & portraitMask);
+    const int next = landscapeOnly ? 1 : 0;
+    const int previous = LC32SDK8RootLandscapeOnlyState.exchange(
+        next, std::memory_order_relaxed);
+    if(previous != next && landscapeOnly) {
+        fprintf(stderr, "LC32: SDK 8+ root %s supports landscape only (0x%lx) "
+            "despite mixed Info.plist; launching landscape\n",
+            object_getClassName(controller), (unsigned long)mask);
+    }
+    return previous != next;
+#else
+    (void)window;
+    (void)controller;
+    return false;
+#endif
+}
+
+extern "C" void LC32UIKitModernCanvasWindowSetRootViewController(
+    UIWindow *window);
+
+void LC32NoteSDK8RootControllersAfterStartup(void) {
+#if LC32_UIKIT_COMPATIBILITY
+    if(LC32GetGuestExecutableSDKVersion() < 0x80000 || LC32HostIsPad() ||
+            LC32SDK8RootLandscapeOnlyState.load(std::memory_order_relaxed) >= 0)
+        return;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+            UIViewController *root = LC32NativeWindowRootViewController(window);
+            if(LC32NoteSDK8RootControllerOrientation(window, root)) {
+                LC32UIKitModernCanvasWindowSetRootViewController(window);
+            }
+        }
+    }
+#endif
+}
+
 void LC32FinishGuestOrientationStartupAfterLaunch(void) {
     // FinishLaunching is posted after the launch delegate returns, but that
     // delegate may have queued the renderer's initialization on a zero-delay
@@ -7429,6 +7523,7 @@ void LC32FinishGuestOrientationStartupAfterLaunch(void) {
             }
             LC32RotatePortraitPhoneCanvasControllersAfterStartup();
             LC32TurnLandscapeOnlyRootCanvasesAfterStartup();
+            LC32NoteSDK8RootControllersAfterStartup();
         });
     if(observer) {
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
@@ -7820,13 +7915,42 @@ extern "C" bool LC32UIKitFixedLandscapePhoneScreen(
  * True when such a guest must see a portrait screen's landscape extent.
  * Pre-iOS-8 guests expect portrait bounds in every orientation.
  * LC32_LANDSCAPE_LAUNCH_BOUNDS=0 turns this off. */
-extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void) {
+/* Whether an SDK 8+ guest launches straight into landscape on iOS 8+:
+ * - strictly landscape-only Info.plist (all existing cases), or
+ * - on iPhone, a mixed portrait+landscape Info.plist whose root controller
+ *   supports landscape only (or, before any root controller is installed,
+ *   whose Info.plist starts in landscape per LC32BundleLaunchesLandscape).
+ * Disabled when LC32_LANDSCAPE_LAUNCH_BOUNDS=0. */
+extern "C" bool LC32UIKitSDK8GuestLaunchesLandscape(void) {
 #if LC32_UIKIT_COMPATIBILITY
     static const bool disabled = [] {
         const char *value = getenv("LC32_LANDSCAPE_LAUNCH_BOUNDS");
         return value && value[0] == '0';
     }();
-    if(disabled || LC32GetGuestExecutableSDKVersion() < 0x80000 ||
+    if(disabled || LC32GetGuestExecutableSDKVersion() < 0x80000) return false;
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    const bool landscape = declared & UIInterfaceOrientationMaskLandscape;
+    const bool portrait = declared &
+        (UIInterfaceOrientationMaskPortrait |
+         UIInterfaceOrientationMaskPortraitUpsideDown);
+    if(landscape && !portrait) return true;
+    if(!(landscape && portrait)) return false;
+    if(LC32HostIsPad()) return false;
+    const int rootState =
+        LC32SDK8RootLandscapeOnlyState.load(std::memory_order_relaxed);
+    if(rootState >= 0) return rootState == 1;
+    static const bool bundleLaunchesLandscape =
+        LC32BundleLaunchesLandscape(NSBundle.mainBundle);
+    return bundleLaunchesLandscape;
+#else
+    return false;
+#endif
+}
+
+extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void) {
+#if LC32_UIKIT_COMPATIBILITY
+    if(LC32GetGuestExecutableSDKVersion() < 0x80000 ||
             LC32NativeLegacyRotationEnabled() ||
             LC32GuestUsesFixedLandscapePhoneCanvas() ||
             LC32GuestUsesFixedPortraitPhoneCanvas() ||
@@ -7834,33 +7958,21 @@ extern "C" bool LC32UIKitGuestScreenIsLandscapeOnly(void) {
             LC32UIKitModernPhoneCanvasSize().width > 0) {
         return false;
     }
-    const UIInterfaceOrientationMask declared =
-        LC32GuestInterfacePolicy().declaredOrientations;
-    return (declared & UIInterfaceOrientationMaskLandscape) &&
-        !(declared & (UIInterfaceOrientationMaskPortrait |
-                      UIInterfaceOrientationMaskPortraitUpsideDown));
+    return LC32UIKitSDK8GuestLaunchesLandscape();
 #else
     return false;
 #endif
 }
 
 /* Whether the guest's screen is landscape from launch: the full-screen rule
- * above, or a landscape-only game on the SDK 8+ phone canvas, whose guest
+ * above, or a landscape-launching game on the SDK 8+ phone canvas, whose guest
  * bounds ModernPhoneCanvas.mm (CanvasLandscape) keeps landscape from launch
  * under the same LC32_LANDSCAPE_LAUNCH_BOUNDS switch. */
 static bool LC32GuestScreenLaunchesLandscape(void) {
 #if LC32_UIKIT_COMPATIBILITY
     if(LC32UIKitGuestScreenIsLandscapeOnly()) return true;
-    static const bool disabled = [] {
-        const char *value = getenv("LC32_LANDSCAPE_LAUNCH_BOUNDS");
-        return value && value[0] == '0';
-    }();
-    if(disabled || LC32UIKitModernPhoneCanvasSize().width <= 0) return false;
-    const UIInterfaceOrientationMask declared =
-        LC32GuestInterfacePolicy().declaredOrientations;
-    return (declared & UIInterfaceOrientationMaskLandscape) &&
-        !(declared & (UIInterfaceOrientationMaskPortrait |
-                      UIInterfaceOrientationMaskPortraitUpsideDown));
+    if(LC32UIKitModernPhoneCanvasSize().width <= 0) return false;
+    return LC32UIKitSDK8GuestLaunchesLandscape();
 #else
     return false;
 #endif
@@ -10797,6 +10909,7 @@ void LC32_UIKit_SetWindowRootViewController(
         static_cast<uintptr_t>(controllerAddress));
     if(!window) return;
 #if LC32_UIKIT_COMPATIBILITY
+    LC32NoteSDK8RootControllerOrientation(window, controller);
     if(!LC32UIKitLegacyCompatibilityEnabled() &&
             !LC32UIKitLegacyIPadCanvasEnabled() &&
             !LC32UIKitNativeFixedPhoneCanvasEnabled()) {

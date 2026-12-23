@@ -27,6 +27,7 @@
 
 extern "C" CGSize LC32UIKitModernPhoneCanvasSize(void);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
+extern "C" bool LC32UIKitSDK8GuestLaunchesLandscape(void);
 extern "C" bool LC32UIKitGuestStatusBarHiddenByDefault(void);
 extern "C" void LC32UIKitScheduleLegacyOverlayLayout(
     id object, id addedSubview);
@@ -74,6 +75,7 @@ bool HostIsPad() {
  * portrait, as iOS 8 launched it straight into landscape, unless
  * LC32_LANDSCAPE_LAUNCH_BOUNDS=0); others follow the scene. */
 bool CanvasLandscape() {
+    if(LC32UIKitSDK8GuestLaunchesLandscape()) return true;
     static const bool followsScene = [] {
         const char *value = getenv("LC32_LANDSCAPE_LAUNCH_BOUNDS");
         return value && value[0] == '0';
@@ -83,7 +85,7 @@ bool CanvasLandscape() {
     const bool landscape = declared & UIInterfaceOrientationMaskLandscape;
     const bool portrait = declared & (UIInterfaceOrientationMaskPortrait |
         UIInterfaceOrientationMaskPortraitUpsideDown);
-    if(landscape != portrait && !followsScene) return landscape;
+    if(!landscape && portrait && !followsScene) return false;
     const CGSize screen = NativeScreenSize();
     return screen.width > screen.height;
 }
