@@ -4002,14 +4002,35 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         }
         case LC32CoreFoundationOpUUIDGetBytes: {
             if(!RequireSlots(call, 2)) return 0;
-            CFUUIDRef uuid = SlotHostObject<CFUUIDRef>(call, 0);
-            return uuid && WriteGuestValue(SlotU32(call, 1), CFUUIDGetUUIDBytes(uuid));
+            CFTypeRef ref = SlotHostObject<CFTypeRef>(call, 0);
+            if(!ref) return 0;
+            CFUUIDBytes bytes = {};
+            if(CFGetTypeID(ref) == CFUUIDGetTypeID()) {
+                bytes = CFUUIDGetUUIDBytes(static_cast<CFUUIDRef>(ref));
+            } else if([(__bridge id)ref isKindOfClass:NSUUID.class]) {
+                uuid_t raw = {};
+                [(__bridge NSUUID *)ref getUUIDBytes:raw];
+                static_assert(sizeof(bytes) == sizeof(raw));
+                memcpy(&bytes, raw, sizeof(bytes));
+            } else {
+                return 0;
+            }
+            return WriteGuestValue(SlotU32(call, 1), bytes);
         }
         case LC32CoreFoundationOpUUIDCreateString: {
             if(!RequireSlots(call, 1)) return 0;
-            CFUUIDRef uuid = SlotHostObject<CFUUIDRef>(call, 0);
-            return uuid ? GuestForCreatedObject(CFUUIDCreateString(
-                kCFAllocatorDefault, uuid)) : 0;
+            CFTypeRef ref = SlotHostObject<CFTypeRef>(call, 0);
+            if(!ref) return 0;
+            if(CFGetTypeID(ref) == CFUUIDGetTypeID()) {
+                return GuestForCreatedObject(CFUUIDCreateString(
+                    kCFAllocatorDefault, static_cast<CFUUIDRef>(ref)));
+            }
+            if([(__bridge id)ref isKindOfClass:NSUUID.class]) {
+                NSString *str = [(__bridge NSUUID *)ref UUIDString];
+                return str ? GuestForCreatedObject(CFStringCreateCopy(
+                    kCFAllocatorDefault, (__bridge CFStringRef)str)) : 0;
+            }
+            return 0;
         }
         case LC32CoreFoundationOpGetTypeID: {
             if(!RequireSlots(call, 1)) return 0;

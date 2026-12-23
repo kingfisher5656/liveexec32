@@ -19,6 +19,7 @@ static const LC32CFAllocatorIdentity LC32SystemAllocator = { 1 };
 static const LC32CFAllocatorIdentity LC32MallocAllocator = { 2 };
 static const LC32CFAllocatorIdentity LC32MallocZoneAllocator = { 3 };
 static const LC32CFAllocatorIdentity LC32NullAllocator = { 4 };
+static const LC32CFAllocatorIdentity LC32UseContextAllocator = { 5 };
 
 const CFAllocatorRef kCFAllocatorSystemDefault =
     (CFAllocatorRef)&LC32SystemAllocator;
@@ -28,6 +29,8 @@ const CFAllocatorRef kCFAllocatorMallocZone =
     (CFAllocatorRef)&LC32MallocZoneAllocator;
 const CFAllocatorRef kCFAllocatorNull =
     (CFAllocatorRef)&LC32NullAllocator;
+const CFAllocatorRef kCFAllocatorUseContext =
+    (CFAllocatorRef)&LC32UseContextAllocator;
 
 const CFTimeInterval kCFAbsoluteTimeIntervalSince1970 = 978307200.0;
 

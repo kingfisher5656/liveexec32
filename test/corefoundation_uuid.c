@@ -1,4 +1,6 @@
 #include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -153,5 +155,32 @@ int main(void) {
     if(constant1) constantBytes = CFUUIDGetUUIDBytes(constant1);
     check("uuid-constant-outlives-created-values", constant1 &&
         !memcmp(&constantBytes, &expected.bytes, sizeof(constantBytes)));
+
+    Class nsuuidClass = objc_getClass("NSUUID");
+    id nsuuid = nsuuidClass
+        ? ((id (*)(id, SEL, CFStringRef))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)nsuuidClass, sel_registerName("alloc")),
+            sel_registerName("initWithUUIDString:"),
+            CFSTR("00112233-4455-6677-8899-AABBCCDDEEFF"))
+        : nil;
+    CFUUIDBytes nsBytes = {0};
+    if(nsuuid) nsBytes = CFUUIDGetUUIDBytes((CFUUIDRef)nsuuid);
+    check("uuid-get-bytes-accepts-nsuuid", nsuuid &&
+        memcmp(&nsBytes, &expected.bytes, sizeof(nsBytes)) == 0);
+    CFStringRef nsStr = nsuuid ? CFUUIDCreateString(NULL, (CFUUIDRef)nsuuid) : NULL;
+    char nsText[37] = {0};
+    const Boolean nsCopied = nsStr && CFStringGetCString(
+        nsStr, nsText, sizeof(nsText), kCFStringEncodingASCII);
+    check("uuid-create-string-accepts-nsuuid", nsCopied && strcasecmp(
+        nsText, "00112233-4455-6677-8899-AABBCCDDEEFF") == 0);
+    if(nsStr) CFRelease(nsStr);
+    if(nsuuid) ((void (*)(id, SEL))objc_msgSend)(nsuuid, sel_registerName("release"));
+
+    CFUUIDBytes badBytes = CFUUIDGetUUIDBytes((CFUUIDRef)CFSTR("not-a-uuid"));
+    CFUUIDBytes zeroBytes = {0};
+    check("uuid-get-bytes-rejects-other-cf-type",
+        memcmp(&badBytes, &zeroBytes, sizeof(badBytes)) == 0);
+    check("uuid-create-string-rejects-other-cf-type",
+        CFUUIDCreateString(NULL, (CFUUIDRef)CFSTR("not-a-uuid")) == NULL);
     return failures != 0;
 }

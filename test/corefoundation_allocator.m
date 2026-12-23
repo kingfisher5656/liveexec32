@@ -84,6 +84,29 @@ int main(void) {
         check("null-deallocator", data && CFDataGetLength(data) == 3);
         if(data) CFRelease(data);
         check("null-allocator", CFAllocatorAllocate(kCFAllocatorNull, 4, 0) == NULL);
+        check("use-context-sentinel-type",
+            CFGetTypeID(kCFAllocatorUseContext) == CFAllocatorGetTypeID() &&
+            CFRetain(kCFAllocatorUseContext) == kCFAllocatorUseContext);
+        CFRelease(kCFAllocatorUseContext);
+        check("use-context-cannot-allocate-directly",
+            CFAllocatorAllocate(kCFAllocatorUseContext, 4, 0) == NULL);
+        Counts useContextCounts = {};
+        CFAllocatorContext useContext = {0, &useContextCounts, retainInfo, releaseInfo, NULL,
+            allocateBytes, reallocateBytes, freeBytes, preferredSize};
+        CFAllocatorRef useContextAllocator = CFAllocatorCreate(kCFAllocatorUseContext, &useContext);
+        check("use-context-create", useContextAllocator != NULL && useContextCounts.retains == 1 &&
+            CFGetTypeID(useContextAllocator) == CFAllocatorGetTypeID());
+        if(useContextAllocator) {
+            char *ucBytes = CFAllocatorAllocate(useContextAllocator, 8, 0);
+            if(ucBytes) CFAllocatorDeallocate(useContextAllocator, ucBytes);
+            CFRelease(useContextAllocator);
+            check("use-context-callbacks", ucBytes != NULL &&
+                useContextCounts.allocations == 1 && useContextCounts.frees == 1 &&
+                useContextCounts.releases == 1);
+        }
+        CFAllocatorContext noAllocContext = {0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        check("use-context-requires-allocate",
+            CFAllocatorCreate(kCFAllocatorUseContext, &noAllocContext) == NULL);
         void *defaultBytes = CFAllocatorAllocate(NULL, 4, 0);
         check("default-allocator", defaultBytes != NULL);
         CFAllocatorDeallocate(NULL, defaultBytes);

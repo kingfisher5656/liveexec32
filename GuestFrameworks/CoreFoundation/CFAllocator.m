@@ -13,10 +13,12 @@ CFTypeID CFAllocatorGetTypeID(void) {
 
 CFAllocatorRef CFAllocatorCreate(CFAllocatorRef allocator,
                                   CFAllocatorContext *context) {
-    /* Custom allocation of the allocator object itself (including
-     * kCFAllocatorUseContext) is not supported by the native-object bridge. */
+    /* Custom allocation of the native allocator wrapper itself is backed by the
+     * host bridge, so kCFAllocatorUseContext validates context->allocate and
+     * creates the bridged allocator with the caller's context callbacks. */
     if(!LC32CFAllocatorIsBuiltin(allocator) || allocator == kCFAllocatorNull ||
        !context || context->version != 0) return NULL;
+    if(allocator == kCFAllocatorUseContext && !context->allocate) return NULL;
     CFAllocatorContext snapshot = *context;
     if(snapshot.retain) snapshot.info = (void *)snapshot.retain(snapshot.info);
     CFAllocatorRef result = (CFAllocatorRef)LC32_CF_CALL(
@@ -44,7 +46,8 @@ void CFAllocatorGetContext(CFAllocatorRef allocator, CFAllocatorContext *context
     if(!context) return;
     memset(context, 0, sizeof(*context));
     if(LC32CFAllocatorIsBuiltin(allocator)) {
-        if(allocator != kCFAllocatorNull) {
+        if(allocator != kCFAllocatorNull &&
+           allocator != kCFAllocatorUseContext) {
             context->allocate = LC32DefaultAllocate;
             context->reallocate = LC32DefaultReallocate;
             context->deallocate = LC32DefaultDeallocate;
