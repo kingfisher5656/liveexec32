@@ -182,6 +182,27 @@ UIView *NativeSuperview(UIView *view) {
     return getter(view, @selector(superview));
 }
 
+NSArray<UIView *> *NativeSubviews(UIView *view) {
+    using Getter = NSArray<UIView *> *(*)(id, SEL);
+    static Getter getter = (Getter)class_getMethodImplementation(
+        UIView.class, @selector(subviews));
+    return getter(view, @selector(subviews));
+}
+
+UIResponder *NativeNextResponder(UIView *view) {
+    using Getter = UIResponder *(*)(id, SEL);
+    static Getter getter = (Getter)class_getMethodImplementation(
+        UIView.class, @selector(nextResponder));
+    return getter(view, @selector(nextResponder));
+}
+
+BOOL NativeHidden(UIView *view) {
+    using Getter = BOOL (*)(id, SEL);
+    static Getter getter = (Getter)class_getMethodImplementation(
+        UIView.class, @selector(isHidden));
+    return getter(view, @selector(isHidden));
+}
+
 UIWindow *NativeWindow(UIView *view) {
     using Getter = UIWindow *(*)(id, SEL);
     static Getter getter = (Getter)class_getMethodImplementation(
@@ -253,24 +274,33 @@ UIViewController *ControllerForWindow(UIWindow *window, bool forBacking = false)
         return forBacking ? (BackingContentController(root) ? root : nil) :
             (!NativePresented(root) && UsesLegacyRotationPolicy(cls) ? root : nil);
     }
-    UIViewController *candidate = nil;
-    for(UIViewController *controller in Controllers().allObjects) {
-        // A renderer-owned controller can omit every rotation-policy method.
-        // It still needs portrait backing coordinates, without old queries.
+    // On iOS 3.2-5.x, a rootless UIWindow with sibling direct controller views
+    // (e.g. ad controllers added alongside a game's primary controller in
+    // Mirror's Edge for iPad) rotates its primary direct controller in
+    // window.subviews order rather than failing ambiguously. Prefer the first
+    // visible direct guest controller and fall back to the first hidden one.
+    UIViewController *primary = nil;
+    UIViewController *firstHidden = nil;
+    for(UIView *subview in NativeSubviews(window)) {
+        UIResponder *next = NativeNextResponder(subview);
+        if(![next isKindOfClass:UIViewController.class]) continue;
+        UIViewController *controller = (UIViewController *)next;
         Class cls = object_getClass(controller);
-        if(!(forBacking ? RegisteredClass(cls) : UsesLegacyRotationPolicy(cls))) continue;
-        UIView *view = NativeView(controller);
-        if(view && NativeSuperview(view) == window &&
-                !NativeParent(controller) &&
-                !NativePresenting(controller) &&
-                (forBacking || !NativePresented(controller))) {
-            // Two independent direct children do not establish one rotation
-            // owner. Do not pick one based on weak-table enumeration order.
-            if(candidate) return nil;
-            candidate = controller;
+        if(!RegisteredClass(cls)) continue;
+        if(NativeView(controller) != subview ||
+                NativeParent(controller) ||
+                NativePresenting(controller)) continue;
+        if(!NativeHidden(subview)) {
+            primary = controller;
+            break;
         }
+        if(!firstHidden) firstHidden = controller;
     }
-    return candidate;
+    if(!primary) primary = firstHidden;
+    if(!primary) return nil;
+    if(!forBacking && (NativePresented(primary) ||
+            !UsesLegacyRotationPolicy(object_getClass(primary)))) return nil;
+    return primary;
 }
 
 // On iPad, UIWindowController temporarily moves a rootless guest controller's
