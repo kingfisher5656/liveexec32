@@ -1113,6 +1113,22 @@ public:
              "Spore Origins skips dead-server EAMTX getMessage popups"},
             {0x0008bdac, 0x0001a066, 0xaf02b5b0, 0x49114c10, 0xaf024770,
              "Spore Origins skips dead-server EAMTX showMessages alerts"},
+            /*
+             * ZombieSmash 2.2 (armv7 Thumb, PIE at 0x11001000):
+             * -[ZMTransactionManager flushQueue:] checks
+             *   elapsed >= minIntervalBetweenComms && [force boolValue] && !isPaused
+             * before calling -flushQueueImp, and otherwise reschedules itself
+             * with force=nil and delay=max(0.0, minIntervalBetweenComms - elapsed).
+             * Once 60s elapse (or a dead-server failure sets lastFlushDate to
+             * +distantPast), scheduled flushQueue:nil callbacks fail the
+             * [force boolValue] check at 0xbcc12 ("beq 0xbcc30") and reschedule
+             * with delay=0.0 in an infinite main-runloop timer storm. Replacing
+             * "beq 0xbcc30" (0xd00d) with "nop" (0xbf00) lets elapsed
+             * non-forced flushes enter -flushQueueImp (which updates
+             * lastFlushDate and backs off/stops cleanly).
+             */
+            {0x110bcc10, 0xf010e924, 0xd00d0fff, 0x20b6f242, 0xbf000fff,
+             "ZombieSmash flushQueue:nil stops spinning at delay 0.0"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

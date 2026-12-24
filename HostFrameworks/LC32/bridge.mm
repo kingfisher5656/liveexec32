@@ -137,6 +137,18 @@ static void LC32ObjCRetainWithoutARC(id object) {
        guestMetaClass:(u32)guestMetaClass;
 @end
 
+static bool LC32HostObjectIsTaggedPointer(id object) {
+#if defined(__arm64__)
+    // ARM64 Darwin marks Objective-C tagged pointers in bit 63 (_OBJC_TAG_MASK).
+    return (reinterpret_cast<uintptr_t>(object) & (uintptr_t(1) << 63)) != 0;
+#elif defined(__x86_64__)
+    return (reinterpret_cast<uintptr_t>(object) & uintptr_t(1)) != 0;
+#else
+    (void)object;
+    return false;
+#endif
+}
+
 static void LC32PinGuestObjectToHost(id hostObject, u32 guestObject,
                                      bool retainGuestObject);
 static void LC32DrainDeferredGuestPinReleases();
@@ -1225,8 +1237,9 @@ static u32 LC32ClearHostMappingIfEqual(
         u32 guestObject, u64 expectedHostAddress) {
     if(!guestObject || !expectedHostAddress) return 0;
 
+    id expectedHostObject = (id)(uintptr_t)expectedHostAddress;
     std::shared_ptr<LC32HostWeakMappingEntry> removed;
-    {
+    const auto eraseLocked = [&]() -> u32 {
         LC32HostWeakRegistry &registry = LC32HostWeakMappings();
         std::lock_guard<std::mutex> lock(registry.mutex);
         auto iterator = registry.entries.find(guestObject);
@@ -1244,9 +1257,20 @@ static u32 LC32ClearHostMappingIfEqual(
         LC32UnindexHostMappingLocked(registry, iterator->second);
         removed = std::move(iterator->second);
         registry.entries.erase(iterator);
+        return 1;
+    };
+    u32 result = 0;
+    if(LC32HostObjectIsTaggedPointer(expectedHostObject)) {
+        // Tagged pointers are looked up in the registry under @synchronized(host)
+        // before guest _objc_rootTryRetain; keep erase serialized with that path.
+        @synchronized(expectedHostObject) {
+            result = eraseLocked();
+        }
+    } else {
+        result = eraseLocked();
     }
     LC32DeferHostWeakEntryRelease(std::move(removed));
-    return 1;
+    return result;
 }
 
 struct LC32PendingGuestMappingTeardown {
@@ -7247,6 +7271,7 @@ extern "C" u32 LC32ScheduleGuestAutorelease(
 static void LC32PinGuestObjectToHost(id hostObject, u32 guestObject,
                                      bool retainGuestObject) {
     if(!hostObject || !guestObject) return;
+    if(LC32HostObjectIsTaggedPointer(hostObject)) return;
 
     @synchronized(hostObject) {
         LC32GuestLifetimePin *existing = objc_getAssociatedObject(
@@ -7479,6 +7504,7 @@ static bool LC32DetachGuestMirrorPin(
 
 static void LC32ClearGuestSelfIfEqualWhileSynchronized(
         id hostObject, u32 expectedGuestObject) {
+    if(!hostObject || LC32HostObjectIsTaggedPointer(hostObject)) return;
     NSNumber *mappedGuestSelf =
         objc_getAssociatedObject(hostObject, kGuestSelf);
     if(mappedGuestSelf.unsignedLongLongValue != expectedGuestObject) {
@@ -7492,6 +7518,7 @@ static void LC32ClearGuestSelfIfEqualWhileSynchronized(
 
 static void LC32ClearGuestSelfIfEqual(id hostObject,
                                       u32 expectedGuestObject) {
+    if(!hostObject || LC32HostObjectIsTaggedPointer(hostObject)) return;
     @synchronized(hostObject) {
         LC32ClearGuestSelfIfEqualWhileSynchronized(
             hostObject, expectedGuestObject);
@@ -8007,6 +8034,148 @@ static void LC32PromoteImmortalOpaqueCFMapping(id hostObject, u32 guestObject) {
     }
 }
 
+// Caller holds @synchronized(hostObject) on a tagged pointer hostObject.
+// Tagged pointers never deallocate natively, so they do not carry a host
+// lifetime pin or kGuestSelf association. Reuse any still-live guest proxy
+// atomically via _objc_rootTryRetain, returning a +1 guest reference or 0.
+static u32 LC32TryRetainExistingTaggedGuestProxy(id hostObject) {
+    if(!hostObject || !LC32HostObjectIsTaggedPointer(hostObject)) return 0;
+    const u64 hostAddress = (u64)hostObject;
+
+    struct Candidate {
+        u32 guestObject;
+        u64 generation;
+    };
+    std::vector<Candidate> candidates;
+    {
+        LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto consider = [&](u32 guestObject) {
+            auto iterator = registry.entries.find(guestObject);
+            if(iterator == registry.entries.end()) return;
+            const auto &entry = iterator->second;
+            if(entry->expectedHostAddress != hostAddress ||
+               entry->state != LC32HostWeakMappingState::Live ||
+               entry->lifetime != LC32HostMappingLifetime::Provisional) {
+                return;
+            }
+            candidates.push_back({guestObject, entry->generation});
+        };
+        if(registry.hostAddressIndexUsable) {
+            auto range = registry.guestObjectsByHostAddress.equal_range(
+                hostAddress);
+            for(auto it = range.first; it != range.second; ++it) {
+                consider(it->second);
+            }
+        } else {
+            for(const auto &mapping : registry.entries) {
+                consider(mapping.first);
+            }
+        }
+    }
+    if(candidates.empty()) return 0;
+
+    if(candidates.size() > 1) {
+        std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &a, const Candidate &b) {
+                return a.generation > b.generation;
+            });
+    }
+
+    static std::atomic<u32> tryRetainPrimitive{0};
+    const u32 guestTryRetain = LC32CachedGuestSymbol(
+        tryRetainPrimitive, "LC32TryRetainGuestObject");
+    if(!guestTryRetain) return 0;
+
+    for(const Candidate &candidate : candidates) {
+        u32 args[] = {candidate.guestObject};
+        const bool retained =
+            LC32InvokeGuestC(guestTryRetain, false, 1, args) != 0;
+        if(!retained) continue;
+
+        bool stillMatches = false;
+        {
+            LC32HostWeakRegistry &registry = LC32HostWeakMappings();
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            auto iterator = registry.entries.find(candidate.guestObject);
+            stillMatches = iterator != registry.entries.end() &&
+                iterator->second->generation == candidate.generation &&
+                iterator->second->expectedHostAddress == hostAddress &&
+                iterator->second->state == LC32HostWeakMappingState::Live;
+        }
+        if(stillMatches) {
+            return candidate.guestObject;
+        }
+        static std::atomic<u32> rootReleasePrimitive{0};
+        const u32 guestRootRelease = LC32CachedGuestSymbol(
+            rootReleasePrimitive, "_objc_rootRelease");
+        if(guestRootRelease) {
+            (void)LC32InvokeGuestC(guestRootRelease, false, 1, args);
+        }
+    }
+    return 0;
+}
+
+static u32 LC32ResolveGuestClassForHostObject(id hostObject,
+                                              Class *outProxyClass = nullptr) {
+    /* NSProxy may forward -class to its target. Bridge bookkeeping must pair
+     * the proxy itself, without invoking its application forwarding path. */
+    Class proxyClass = LC32NativeProxyPhysicalClass(hostObject);
+    if(outProxyClass) *outProxyClass = proxyClass;
+    Class hostClass = proxyClass ?: [hostObject class];
+    const char *className = class_getName(hostClass);
+    Class matchedHostClass = hostClass;
+    u32 ptr = 0;
+    if(LC32HostObjectIsDispatchData(hostObject)) {
+        /*
+         * OS_dispatch_data stores its state in a private allocation made by
+         * libdispatch's +allocWithZone:.  A normal bridge proxy created with
+         * class_createInstance has none of that state, so guest -length and
+         * -bytes read beyond the object.  Treat native dispatch data as an
+         * immutable NSData peer; LC32CopyHostDataBytes flattens it natively.
+         */
+        matchedHostClass = [NSData class];
+        ptr = guest_objc_getClass("NSData");
+    } else {
+        while(matchedHostClass != Nil) {
+            const char *matchedName = class_getName(matchedHostClass);
+            /* An aliased app class is not registered in the guest under
+             * its native name; its mirror holds the guest class itself. */
+            if(strncmp(matchedName, LC32GuestAppClassAliasPrefix,
+                    sizeof(LC32GuestAppClassAliasPrefix) - 1) == 0 &&
+                    [(id)matchedHostClass isGuestClass]) {
+                ptr = [(id)matchedHostClass guest_selfOrNull];
+                if(ptr) break;
+            }
+            ptr = guest_objc_getClass(matchedName);
+            /* An app class that only shares the native class's name is not
+             * its guest counterpart; keep looking at the superclasses. */
+            if(ptr && LC32HostClassForGuestNamedClass(
+                    matchedHostClass, matchedName, ptr) != matchedHostClass)
+                ptr = 0;
+            if(ptr) break;
+            matchedHostClass = class_getSuperclass(matchedHostClass);
+        }
+        /* Native Metal objects have private classes; give them the guest
+         * proxy class of the Metal protocol they implement. */
+        if(ptr && matchedHostClass == [NSObject class] &&
+                !object_isClass(hostObject)) {
+            if(const u32 metalClass = LC32MetalGuestProxyClass(hostObject)) {
+                ptr = metalClass;
+            }
+        }
+    }
+    if(!ptr) {
+        printf("LC32: Error: Host required missing guest class %s\n", className);
+        return 0;
+    }
+    if(matchedHostClass != hostClass) {
+        LC32_DEBUG_PRINTF("LC32: mapping host class %s through guest superclass %s\n",
+            className, class_getName(matchedHostClass));
+    }
+    return ptr;
+}
+
 // Caller holds the peer's monitor and guarantees its native lifetime.
 // Publication remains provisional unless a lifetime pin is installed or the
 // peer is an immortal opaque CF singleton promoted before reverse publication.
@@ -8024,7 +8193,9 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
         if(immortalOpaqueCF) {
             LC32PromoteImmortalOpaqueCFMapping(hostObject, ptr);
         }
-        [hostObject setGuest_self:ptr];
+        if(!LC32HostObjectIsTaggedPointer(hostObject)) {
+            [hostObject setGuest_self:ptr];
+        }
     }
     return ptr;
 }
@@ -8089,6 +8260,7 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
 // Called from guest_self if the object has not been known by guest before (eg passing UIApplication object to guest)
 // Called from guest's setHost_self if the object is created by guest code (eg creating AppDelegate, UIWindow, etc)
 - (void)setGuest_self:(u32)ptr {
+    if(LC32HostObjectIsTaggedPointer(self)) return;
     //assert(!self.guest_selfOrNull);
     @synchronized(self) {
         objc_setAssociatedObject(self, kGuestSelf, @(ptr),
@@ -8098,10 +8270,26 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
 }
 
 - (u32)guest_selfOrNull {
+    if(LC32HostObjectIsTaggedPointer(self)) return 0;
     return ((NSNumber *)objc_getAssociatedObject(self, kGuestSelf)).unsignedLongValue;
 }
 
 - (u32)LC32_bindGuestSelfIfAbsent:(u32)ptr {
+    if(LC32HostObjectIsTaggedPointer(self)) {
+        // Tagged pointers never deallocate natively; keep guest proxies on
+        // guest-owned provisional lifetime without kGuestSelf or a pin.
+        // Preserve canonical initializer adoption if a live proxy already
+        // exists, autoreleasing our temporary +1 so the caller's adoption
+        // retain remains balanced.
+        @synchronized(self) {
+            const u32 existing = LC32TryRetainExistingTaggedGuestProxy(self);
+            if(existing) {
+                LC32ScheduleGuestAutoreleaseNow(nil, existing);
+                return existing;
+            }
+            return ptr;
+        }
+    }
     u32 boundGuestObject;
     @synchronized(self) {
         const u32 existing = self.guest_selfOrNull;
@@ -8135,6 +8323,31 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
 }
 
 - (u32)guest_self {
+    if(LC32HostObjectIsTaggedPointer(self)) {
+        // Tagged pointers (__NSTaggedDate, NSTaggedPointerString, NSNumber,
+        // etc.) never deallocate in libobjc, so an associated kGuestSelf or
+        // LC32GuestLifetimePin would leak permanently in AssociationsHashMap
+        // and the weak registry. Reuse any live provisional guest proxy via
+        // _objc_rootTryRetain, or create a fresh one, and supply +0 lifetime
+        // via a guest-owned autorelease token.
+        @synchronized(self) {
+            u32 ptr = LC32TryRetainExistingTaggedGuestProxy(self);
+            if(ptr) {
+                LC32ScheduleGuestAutoreleaseNow(nil, ptr);
+                LC32OperationTraceLiveObject(
+                    "guest-self-existing-tagged", self, ptr);
+                return ptr;
+            }
+            const u32 guestClass = LC32ResolveGuestClassForHostObject(self);
+            if(!guestClass) return 0;
+            ptr = LC32CreateGuestProxy(self, guestClass, false);
+            if(!ptr) return 0;
+            LC32ScheduleGuestAutoreleaseNow(nil, ptr);
+            LC32OperationTraceLiveObject("guest-self-created", self, ptr);
+            return ptr;
+        }
+    }
+
     u32 ptr = self.guest_selfOrNull;
     if(ptr) {
         LC32OperationTraceLiveObject("guest-self-existing", self, ptr);
@@ -8151,59 +8364,9 @@ static u32 LC32CreateGuestProxy(id hostObject, u32 guestClass,
     }
     if(LC32GuestMirrorIsRetiring(self)) return 0;
 
-    /* NSProxy may forward -class to its target. Bridge bookkeeping must pair
-     * the proxy itself, without invoking its application forwarding path. */
-    Class proxyClass = LC32NativeProxyPhysicalClass(self);
-    Class hostClass = proxyClass ?: self.class;
-    const char *className = class_getName(hostClass);
-    Class matchedHostClass = hostClass;
-    if(LC32HostObjectIsDispatchData(self)) {
-        /*
-         * OS_dispatch_data stores its state in a private allocation made by
-         * libdispatch's +allocWithZone:.  A normal bridge proxy created with
-         * class_createInstance has none of that state, so guest -length and
-         * -bytes read beyond the object.  Treat native dispatch data as an
-         * immutable NSData peer; LC32CopyHostDataBytes flattens it natively.
-         */
-        matchedHostClass = [NSData class];
-        ptr = guest_objc_getClass("NSData");
-    } else {
-        while(matchedHostClass != Nil) {
-            const char *matchedName = class_getName(matchedHostClass);
-            /* An aliased app class is not registered in the guest under
-             * its native name; its mirror holds the guest class itself. */
-            if(strncmp(matchedName, LC32GuestAppClassAliasPrefix,
-                    sizeof(LC32GuestAppClassAliasPrefix) - 1) == 0 &&
-                    [(id)matchedHostClass isGuestClass]) {
-                ptr = [(id)matchedHostClass guest_selfOrNull];
-                if(ptr) break;
-            }
-            ptr = guest_objc_getClass(matchedName);
-            /* An app class that only shares the native class's name is not
-             * its guest counterpart; keep looking at the superclasses. */
-            if(ptr && LC32HostClassForGuestNamedClass(
-                    matchedHostClass, matchedName, ptr) != matchedHostClass)
-                ptr = 0;
-            if(ptr) break;
-            matchedHostClass = class_getSuperclass(matchedHostClass);
-        }
-        /* Native Metal objects have private classes; give them the guest
-         * proxy class of the Metal protocol they implement. */
-        if(ptr && matchedHostClass == [NSObject class] &&
-                !object_isClass(self)) {
-            if(const u32 metalClass = LC32MetalGuestProxyClass(self)) {
-                ptr = metalClass;
-            }
-        }
-    }
-    if(!ptr) {
-        printf("LC32: Error: Host required missing guest class %s\n", className);
-        return 0;
-    }
-    if(matchedHostClass != hostClass) {
-        LC32_DEBUG_PRINTF("LC32: mapping host class %s through guest superclass %s\n",
-            className, class_getName(matchedHostClass));
-    }
+    Class proxyClass = Nil;
+    ptr = LC32ResolveGuestClassForHostObject(self, &proxyClass);
+    if(!ptr) return 0;
     if(object_isClass(self)) {
         if(proxyClass && class_isMetaClass(proxyClass)) {
             ptr = guest_object_getClass(ptr);
@@ -8264,7 +8427,17 @@ extern "C" u32 LC32GuestObjectForOwnedHostObject(CFTypeRef object) {
     id hostObject = (id)object;
     u32 guestObject = 0;
     @synchronized(hostObject) {
-        if(LC32HostObjectIsImmortalOpaqueCF(hostObject)) {
+        if(LC32HostObjectIsTaggedPointer(hostObject)) {
+            guestObject = LC32TryRetainExistingTaggedGuestProxy(hostObject);
+            if(!guestObject) {
+                const u32 guestClass =
+                    LC32ResolveGuestClassForHostObject(hostObject);
+                if(guestClass) {
+                    guestObject =
+                        LC32CreateGuestProxy(hostObject, guestClass, false);
+                }
+            }
+        } else if(LC32HostObjectIsImmortalOpaqueCF(hostObject)) {
             guestObject = [hostObject guest_selfOrNull];
             if(!guestObject) {
                 const u32 guestClass = guest_objc_getClass("__NSCFType");

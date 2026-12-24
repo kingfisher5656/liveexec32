@@ -505,6 +505,7 @@ $(eval $(call lc32_guest_test,lc32-filesystem-capacity,filesystem_capacity.m,Fou
 $(eval $(call lc32_guest_test,lc32-gamecontroller-snapshot,gamecontroller_snapshot.m,GameController Foundation CoreFoundation))
 $(eval $(call lc32_guest_test,lc32-gamekit-achievement-properties,gamekit_achievement_properties.m,GameKit Foundation LC32))
 $(eval $(call lc32_guest_test,lc32-gamekit-properties,gamekit_properties.m,GameKit Foundation LC32))
+$(eval $(call lc32_guest_test,lc32-gamekit-unauthenticated-report,gamekit_unauthenticated_report.m,GameKit Foundation))
 $(eval $(call lc32_test,lc32-foundation-null-utf8,foundation_null_utf8.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-foundation-constants,foundation_constants.m,Foundation CoreFoundation))
 $(eval $(call lc32_guest_test,lc32-foundation-zone,foundation_zone.m,Foundation))
@@ -547,6 +548,7 @@ $(eval $(call lc32_guest_test,lc32-string-bytes,string_bytes.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-string-characters,string_characters.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-string-format,string_format.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-string-format-lifetime,string_format_lifetime.m,Foundation))
+$(eval $(call lc32_guest_test,lc32-tagged-pointer-lifetime,tagged_pointer_lifetime.m,Foundation CoreFoundation))
 $(eval $(call lc32_guest_test,lc32-context-data-lifetime,context_data_lifetime.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-vm-protect,vm_protect.c,))
 $(eval $(call lc32_guest_test,lc32-foundation-ports,foundation_ports.m,Foundation))
@@ -661,6 +663,9 @@ lc32-gamekit-achievement-properties_CFLAGS := -fno-objc-arc \
 lc32-gamekit-properties_USE_MODULES := 1
 lc32-gamekit-properties_CFLAGS := -fno-objc-arc \
 	-I$(abspath ../GuestFrameworks) -I$(abspath ../include)
+lc32-gamekit-unauthenticated-report_USE_MODULES := 1
+lc32-gamekit-unauthenticated-report_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror -Wno-deprecated-declarations
+lc32-tagged-pointer-lifetime_CFLAGS := -O1 -fno-objc-arc -Wall -Wextra -Werror
 lc32-object-out-parameters_CFLAGS := -fno-objc-arc
 lc32-property-list-serialization_CFLAGS := -fno-objc-arc -Wno-deprecated-declarations
 lc32-uikit-legacy-window-root_CFLAGS := -fno-objc-arc -Wall -Wextra -Werror

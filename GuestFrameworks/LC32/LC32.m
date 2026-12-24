@@ -492,6 +492,25 @@ uint32_t LC32ReleaseGuestLifetimePin(id object) {
     return releasedToZero;
 }
 
+extern id objc_initWeakOrNil(id *location, id obj);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_destroyWeak(id *location);
+
+uint32_t LC32TryRetainGuestObject(id object) {
+    /* _objc_rootTryRetain mutates the guest SideTable refcount map without
+     * taking its lock (it assumes objc_loadWeakRetained already holds it).
+     * Route through the runtime's weak-slot primitives so the deallocating
+     * check and retain-count increment stay serialized under the SideTable
+     * stripe lock. Caller holds the host peer monitor so object cannot be
+     * freed until this returns. */
+    if(!object) return 0;
+    id weakSlot = nil;
+    if(!objc_initWeakOrNil(&weakSlot, object)) return 0;
+    id retained = objc_loadWeakRetained(&weakSlot);
+    objc_destroyWeak(&weakSlot);
+    return retained == object ? 1 : 0;
+}
+
 uint32_t LC32ReleaseGuestNativeProxyOwnership(id object) {
     /* The host holds native/pin leases and the mapping's private release gate.
      * Every ordinary/logical decrement for this native proxy uses that same

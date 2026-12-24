@@ -106,6 +106,7 @@ uint32_t LC32UpdateHostMapping(uint32_t guest_object,
 // Host lifetime pins call this guest-only root release and use the return
 // value to decide whether a retiring weak-registry tombstone can be removed.
 uint32_t LC32ReleaseGuestLifetimePin(id guest_object);
+uint32_t LC32TryRetainGuestObject(id guest_object);
 
 // Returns an address pointing to either direct memory mapped to the guest, or copied in case its boundary exceeds a guest page
 // TODO: For now, this should be read-only. There is currently no mechanism to flush the copied buffer back

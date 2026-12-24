@@ -1,5 +1,19 @@
 #import <GameKit/GameKit.h>
 #import <LC32/LC32.h>
+#import <dispatch/dispatch.h>
+
+static void LC32GKDeliverUnauthenticatedError(
+        void (^completionHandler)(NSError *error)) {
+    if(!completionHandler) return;
+    void (^copiedHandler)(NSError *) = [completionHandler copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSError *error = [NSError errorWithDomain:GKErrorDomain
+                                             code:GKErrorNotAuthenticated
+                                         userInfo:nil];
+        copiedHandler(error);
+        [copiedHandler release];
+    });
+}
 
 /*
  * Some games built with early Apple LLVM versions set BLOCK_HAS_SIGNATURE on
@@ -12,19 +26,71 @@
 
 @implementation GKAchievement (LC32LegacyBlockCompatibility)
 
-- (void)reportAchievementWithCompletionHandler:
-        (void (^)(NSError *error))completionHandler {
-    void (^typedHandler)(NSError *) = nil;
-    if(completionHandler) {
-        typedHandler = ^(NSError *error) {
-            completionHandler(error);
-        };
++ (void)reportAchievements:(NSArray *)achievements
+     withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    /*
+     * Guest GKLocalPlayer currently reports isAuthenticated == NO, so games
+     * skip loading achievement metadata. Modern host GameKit can still invoke
+     * reportAchievements:withCompletionHandler: with a nil error, which breaks
+     * games (e.g. ZombieSmash) that only look up loaded metadata on a
+     * successful report. Fail locally with GKErrorNotAuthenticated while
+     * unauthenticated, matching the legacy iOS GameKit contract.
+     */
+    if(![[GKLocalPlayer localPlayer] isAuthenticated]) {
+        LC32GKDeliverUnauthenticatedError(completionHandler);
+        return;
     }
 
+    void (^typedHandler)(NSError *) = nil;
+    if(completionHandler) {
+        typedHandler = [^(NSError *error) {
+            completionHandler(error);
+        } copy];
+    }
+
+    static uint64_t hostCommand __attribute__((aligned(8)));
+    LC32InvokeHostSelector(
+        self.host_self, LC32CachedHostSelector(&hostCommand, _cmd, NO),
+        [achievements host_self], [typedHandler host_self], (uint64_t)0);
+    [typedHandler release];
+}
+
+- (void)reportAchievementWithCompletionHandler:
+        (void (^)(NSError *error))completionHandler {
     /* Modern GameKit replaces the deprecated instance API with this batch
      * class method.  Preserve the legacy one-achievement behavior. */
     [GKAchievement reportAchievements:@[self]
-                 withCompletionHandler:typedHandler];
+                 withCompletionHandler:completionHandler];
+}
+
+@end
+
+@implementation GKScore (LC32LegacyBlockCompatibility)
+
++ (void)reportScores:(NSArray *)scores
+withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    if(![[GKLocalPlayer localPlayer] isAuthenticated]) {
+        LC32GKDeliverUnauthenticatedError(completionHandler);
+        return;
+    }
+
+    void (^typedHandler)(NSError *) = nil;
+    if(completionHandler) {
+        typedHandler = [^(NSError *error) {
+            completionHandler(error);
+        } copy];
+    }
+
+    static uint64_t hostCommand __attribute__((aligned(8)));
+    LC32InvokeHostSelector(
+        self.host_self, LC32CachedHostSelector(&hostCommand, _cmd, NO),
+        [scores host_self], [typedHandler host_self], (uint64_t)0);
+    [typedHandler release];
+}
+
+- (void)reportScoreWithCompletionHandler:
+        (void (^)(NSError *error))completionHandler {
+    [GKScore reportScores:@[self] withCompletionHandler:completionHandler];
 }
 
 @end
