@@ -5747,9 +5747,23 @@ static bool LC32IsUnityViewController(UIViewController *controller) {
     return false;
 }
 
-/* Unity's own launch turn must be replaced (see unityViewTurn in
- * LC32GameProfile.h): by its profile, or automatically while a
- * UnityViewController owns a fixed landscape phone canvas. */
+/* Unity 4+'s controller base (e.g. UnityDefaultViewController). Its
+ * onForcedOrientation: calls OrientView(_rootView, orient), setting a ±90°
+ * transform on UnityView for pre-iOS-8 portrait window coordinates. */
+static bool LC32IsUnityViewControllerBase(UIViewController *controller) {
+    for(Class cls = object_getClass(controller);
+            cls && cls != UIViewController.class;
+            cls = class_getSuperclass(cls)) {
+        if(strcmp(class_getName(cls), "UnityViewControllerBase") == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Unity's own launch/forced view turn must be replaced (see unityViewTurn in
+ * LC32GameProfile.h): by its profile, or automatically while a Unity 3
+ * (UnityViewController) or Unity 4+ (UnityViewControllerBase) controller owns
+ * a fixed landscape phone canvas. */
 static bool LC32UIKitReplacesUnityViewTurn(
         LC32LegacyIPadContainerController *container) {
     if(LC32GameProfileUnityViewTurn()) return true;
@@ -5758,7 +5772,8 @@ static bool LC32UIKitReplacesUnityViewTurn(
         LC32GuestUsesFixedLandscapePhoneCanvas() &&
         container.geometryMode ==
             LC32LegacyIPadGeometryModePreservePhoneLandscapeCanvas &&
-        LC32IsUnityViewController(container.guestContentController);
+        (LC32IsUnityViewController(container.guestContentController) ||
+         LC32IsUnityViewControllerBase(container.guestContentController));
 }
 
 /* Before iOS 6, UIKit asked the root's controller which sides it accepts as
