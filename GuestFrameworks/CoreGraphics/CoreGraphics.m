@@ -658,7 +658,9 @@ void CGGradientRelease(CGGradientRef gradient) {
 }
 
 CGDataProviderRef CGDataProviderCreateWithURL(CFURLRef url) {
-    return nil;
+    return url ? (CGDataProviderRef)LC32_CG_CALL(
+        LC32CoreGraphicsOpDataProviderCreateWithURL,
+        LC32_CG_HOST(url)) : NULL;
 }
 
 CGDataProviderRef CGDataProviderCreateWithFilename(const char *filename) {

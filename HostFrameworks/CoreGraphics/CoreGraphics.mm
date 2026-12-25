@@ -989,6 +989,14 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             if(!provider) return 0;
             return LC32GuestObjectForOwnedHostObject(provider);
         }
+        case LC32CoreGraphicsOpDataProviderCreateWithURL: {
+            if(!RequireCoreGraphicsSlots(call, 1)) return 0;
+            CFURLRef url = SlotHostObject<CFURLRef>(call, 0);
+            if(!url || CFGetTypeID(url) != CFURLGetTypeID()) return 0;
+            CGDataProviderRef provider = CGDataProviderCreateWithURL(url);
+            return provider
+                ? LC32GuestObjectForOwnedHostObject(provider) : 0;
+        }
         case LC32CoreGraphicsOpDataProviderCreateWithCFData: {
             if(!RequireCoreGraphicsSlots(call, 1)) return 0;
             CFDataRef data = SlotHostObject<CFDataRef>(call, 0);

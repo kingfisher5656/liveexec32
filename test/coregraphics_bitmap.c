@@ -3,7 +3,9 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int report(const char *name, int passed) {
     printf("%s: %s\n", name, passed ? "PASS" : "FAIL");
@@ -79,8 +81,63 @@ static int test_antialiasing(CGColorSpaceRef rgb) {
     return failures;
 }
 
+static int test_data_provider_create_with_url(void) {
+    int failures = report("data-provider-url-null",
+        CGDataProviderCreateWithURL(NULL) == NULL);
+
+    CFURLRef missingURL = CFURLCreateWithFileSystemPath(
+        kCFAllocatorDefault, CFSTR("/tmp/lc32-cg-provider-missing-file.bin"),
+        kCFURLPOSIXPathStyle, false);
+    CGDataProviderRef missingProvider = missingURL
+        ? CGDataProviderCreateWithURL(missingURL) : NULL;
+    failures += report("data-provider-url-missing",
+        missingURL != NULL && missingProvider == NULL);
+    if(missingProvider) CGDataProviderRelease(missingProvider);
+    if(missingURL) CFRelease(missingURL);
+
+    const char *tmpDir = getenv("TMPDIR");
+    char path[1024];
+    const uint8_t payload[] = {0x4c, 0x43, 0x33, 0x32, 0x55, 0x52, 0x4c, 0x21};
+    int fd = -1;
+    if(tmpDir && tmpDir[0]) {
+        int n = snprintf(path, sizeof(path), "%s/lc32-cg-provider-XXXXXX",
+            tmpDir);
+        if(n > 0 && (size_t)n < sizeof(path)) fd = mkstemp(path);
+    }
+    if(fd < 0) {
+        snprintf(path, sizeof(path), "/var/tmp/lc32-cg-provider-XXXXXX");
+        fd = mkstemp(path);
+    }
+    int wrote = 0;
+    if(fd >= 0) {
+        wrote = write(fd, payload, sizeof(payload)) == (ssize_t)sizeof(payload);
+        close(fd);
+    }
+    CFStringRef pathStr = wrote ? CFStringCreateWithCString(
+        kCFAllocatorDefault, path, kCFStringEncodingUTF8) : NULL;
+    CFURLRef fileURL = pathStr ? CFURLCreateWithFileSystemPath(
+        kCFAllocatorDefault, pathStr, kCFURLPOSIXPathStyle, false) : NULL;
+    CGDataProviderRef urlProvider = fileURL
+        ? CGDataProviderCreateWithURL(fileURL) : NULL;
+    if(fileURL) CFRelease(fileURL);
+    if(pathStr) CFRelease(pathStr);
+    CFDataRef urlData = urlProvider
+        ? CGDataProviderCopyData(urlProvider) : NULL;
+    failures += report("data-provider-url-read",
+        wrote && urlProvider != NULL &&
+        CFGetTypeID(urlProvider) == CGDataProviderGetTypeID() &&
+        urlData != NULL &&
+        CFDataGetLength(urlData) == (CFIndex)sizeof(payload) &&
+        memcmp(CFDataGetBytePtr(urlData), payload, sizeof(payload)) == 0);
+    if(urlData) CFRelease(urlData);
+    if(urlProvider) CGDataProviderRelease(urlProvider);
+    if(fd >= 0) unlink(path);
+    return failures;
+}
+
 int main(void) {
-    int failures = test_named_color_spaces();
+    int failures = test_named_color_spaces() +
+        test_data_provider_create_with_url();
     uint8_t pixels[4 * 4 * 4] = {};
     uint8_t maskPixels[4 * 4] = {};
 
