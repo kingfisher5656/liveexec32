@@ -243,12 +243,33 @@ const void *DictionaryOperand(
     return SlotHostObject<const void *>(call, valueIndex);
 }
 
+bool CallbackModeRetainsObjects(uint32_t mode) {
+    switch(static_cast<LC32CoreFoundationCallbacksMode>(mode)) {
+        case LC32CoreFoundationCallbacksCFType:
+        case LC32CoreFoundationCallbacksCopyString:
+        case LC32CoreFoundationCallbacksRetainedObjectNoDescriptionOrEqual:
+            return true;
+        case LC32CoreFoundationCallbacksNull:
+        case LC32CoreFoundationCallbacksWeakCFType:
+        case LC32CoreFoundationCallbacksWeakCFTypeNoDescription:
+        case LC32CoreFoundationCallbacksInvalid:
+            return false;
+    }
+    return false;
+}
+
 u32 GuestCollectionOperand(
-        const void *value, uint32_t mode) {
+        id owner, const void *value, uint32_t mode, bool forKeys = false) {
     if(!value || !DictionaryCallbacksModeIsValid(mode)) return 0;
     if(mode == LC32CoreFoundationCallbacksNull) {
         const uintptr_t raw = reinterpret_cast<uintptr_t>(value);
         return raw <= UINT32_MAX ? static_cast<u32>(raw) : 0;
+    }
+    const bool ownerRetains = owner &&
+        (forKeys ? LC32HostCollectionRetainsKeys(owner)
+                 : LC32HostCollectionRetainsValues(owner));
+    if(ownerRetains && CallbackModeRetainsObjects(mode)) {
+        return LC32GuestObjectForBorrowedTaggedMember(owner, (id)value);
     }
     return [(id)value guest_self];
 }
@@ -1244,35 +1265,57 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         case LC32CoreFoundationOpArrayCreateMutable: {
             if(!RequireSlots(call, 2) || SlotU32(call, 0) > INT32_MAX)
                 return 0;
-            const CFArrayCallBacks *callbacks =
-                ArrayCallbacks(SlotU32(call, 1));
+            const uint32_t mode = SlotU32(call, 1);
+            const CFArrayCallBacks *callbacks = ArrayCallbacks(mode);
             if(callbacks == reinterpret_cast<const CFArrayCallBacks *>(
                     UINTPTR_MAX)) {
                 return 0;
             }
-            return GuestForCreatedObject(CFArrayCreateMutable(
+            CFMutableArrayRef array = CFArrayCreateMutable(
                 kCFAllocatorDefault, static_cast<CFIndex>(SlotU32(call, 0)),
-                callbacks));
+                callbacks);
+            if(array && !CallbackModeRetainsObjects(mode)) {
+                LC32MarkHostCollectionRetainingPolicy(
+                    (id)array, false, false);
+            }
+            return GuestForCreatedObject(array);
         }
         case LC32CoreFoundationOpArrayCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
             CFArrayRef array = SlotHostObject<CFArrayRef>(call, 0);
-            return array ? GuestForCreatedObject(CFArrayCreateCopy(
-                kCFAllocatorDefault, array)) : 0;
+            if(!array) return 0;
+            CFArrayRef copy = CFArrayCreateCopy(kCFAllocatorDefault, array);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)array, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpArrayCreateMutableCopy: {
             if(!RequireSlots(call, 2) || SlotU32(call, 1) > INT32_MAX)
                 return 0;
             CFArrayRef array = SlotHostObject<CFArrayRef>(call, 0);
-            return array ? GuestForCreatedObject(CFArrayCreateMutableCopy(
-                kCFAllocatorDefault, SlotU32(call, 1), array)) : 0;
+            if(!array) return 0;
+            CFMutableArrayRef copy = CFArrayCreateMutableCopy(
+                kCFAllocatorDefault, SlotU32(call, 1), array);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)array, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpArrayAppendValue: {
             if(!RequireSlots(call, 2)) return 0;
             CFMutableArrayRef array =
                 SlotHostObject<CFMutableArrayRef>(call, 0);
-            if(array) CFArrayAppendValue(array,
-                SlotHostObject<const void *>(call, 1));
+            const void *value = SlotHostObject<const void *>(call, 1);
+            if(array) {
+                CFArrayAppendValue(array, value);
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpArrayInsertValueAtIndex:
@@ -1284,10 +1327,20 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const CFIndex index = SlotU32(call, 1);
             if(!array || index > CFArrayGetCount(array)) return 0;
             const void *value = SlotHostObject<const void *>(call, 2);
-            if(opcodeValue == LC32CoreFoundationOpArrayInsertValueAtIndex)
+            if(opcodeValue == LC32CoreFoundationOpArrayInsertValueAtIndex) {
                 CFArrayInsertValueAtIndex(array, index, value);
-            else
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                }
+            } else {
                 CFArraySetValueAtIndex(array, index, value);
+                if(LC32HostCollectionRetainsValues((id)array)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)array, (id)value);
+                    LC32ReconcileTaggedCollectionOwnership((id)array, false);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpArrayGetValueAtIndex: {
@@ -1301,7 +1354,7 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const void *value = CFArrayGetValueAtIndex(array, index);
             /* NULL callbacks preserve opaque guest addresses verbatim. They
              * are neither native objects nor addresses to be dereferenced. */
-            return GuestCollectionOperand(value, SlotU32(call, 2));
+            return GuestCollectionOperand((id)array, value, SlotU32(call, 2));
         }
         case LC32CoreFoundationOpArrayExchangeValuesAtIndices: {
             if(!RequireSlots(call, 3) || SlotU32(call, 1) > INT32_MAX ||
@@ -1318,19 +1371,28 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         case LC32CoreFoundationOpDictionaryCreateMutable: {
             if(!RequireSlots(call, 3) || SlotU32(call, 0) > INT32_MAX)
                 return 0;
+            const uint32_t keyMode = SlotU32(call, 1);
+            const uint32_t valueMode = SlotU32(call, 2);
             const CFDictionaryKeyCallBacks *keyCallbacks =
-                DictionaryKeyCallbacks(SlotU32(call, 1));
+                DictionaryKeyCallbacks(keyMode);
             const CFDictionaryValueCallBacks *valueCallbacks =
-                DictionaryValueCallbacks(SlotU32(call, 2));
+                DictionaryValueCallbacks(valueMode);
             if(keyCallbacks == reinterpret_cast<
                     const CFDictionaryKeyCallBacks *>(UINTPTR_MAX) ||
                valueCallbacks == reinterpret_cast<
                     const CFDictionaryValueCallBacks *>(UINTPTR_MAX)) {
                 return 0;
             }
-            return GuestForCreatedObject(CFDictionaryCreateMutable(
+            CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
                 kCFAllocatorDefault, static_cast<CFIndex>(SlotU32(call, 0)),
-                keyCallbacks, valueCallbacks));
+                keyCallbacks, valueCallbacks);
+            if(dict && (!CallbackModeRetainsObjects(keyMode) ||
+                        !CallbackModeRetainsObjects(valueMode))) {
+                LC32MarkHostCollectionRetainingPolicy((id)dict,
+                    CallbackModeRetainsObjects(keyMode),
+                    CallbackModeRetainsObjects(valueMode));
+            }
+            return GuestForCreatedObject(dict);
         }
         case LC32CoreFoundationOpStringCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
@@ -2981,16 +3043,32 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const void *key = DictionaryOperand(call, 1, 2);
             if(!dictionary || !key) return 0;
             const void *value = CFDictionaryGetValue(dictionary, key);
-            return GuestCollectionOperand(value, SlotU32(call, 3));
+            return GuestCollectionOperand(
+                (id)dictionary, value, SlotU32(call, 3));
         }
         case LC32CoreFoundationOpDictionarySetValue: {
             if(!RequireSlots(call, 5)) return 0;
             CFMutableDictionaryRef dictionary =
                 SlotHostObject<CFMutableDictionaryRef>(call, 0);
+            const uint32_t keyMode = SlotU32(call, 1);
+            const uint32_t valueMode = SlotU32(call, 3);
             const void *key = DictionaryOperand(call, 1, 2);
             const void *value = DictionaryOperand(call, 3, 4);
-            if(dictionary && key && value)
+            if(dictionary && key && value) {
                 CFDictionarySetValue(dictionary, key, value);
+                if(CallbackModeRetainsObjects(keyMode) &&
+                   LC32HostCollectionRetainsKeys((id)dictionary)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)dictionary, (id)key);
+                }
+                if(CallbackModeRetainsObjects(valueMode) &&
+                   LC32HostCollectionRetainsValues((id)dictionary)) {
+                    LC32AnchorExistingTaggedMemberToOwner(
+                        (id)dictionary, (id)value);
+                }
+                LC32ReconcileTaggedCollectionOwnership(
+                    (id)dictionary, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpDictionaryRemoveValue: {
@@ -2998,7 +3076,11 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableDictionaryRef dictionary =
                 SlotHostObject<CFMutableDictionaryRef>(call, 0);
             const void *key = DictionaryOperand(call, 1, 2);
-            if(dictionary && key) CFDictionaryRemoveValue(dictionary, key);
+            if(dictionary && key) {
+                CFDictionaryRemoveValue(dictionary, key);
+                LC32ReconcileTaggedCollectionOwnership(
+                    (id)dictionary, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpDictionaryContainsKey: {
@@ -3049,8 +3131,8 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             std::vector<u32> guestObjects(count);
             if(guestKeys) {
                 for(CFIndex index = 0; index < count; ++index) {
-                    guestObjects[index] =
-                        GuestCollectionOperand(keys[index], keyMode);
+                    guestObjects[index] = GuestCollectionOperand(
+                        (id)dictionary, keys[index], keyMode, true);
                     if(keys[index] && !guestObjects[index]) return 0;
                 }
                 if(byteCount && Dynarmic_mem_1write(guestKeys, byteCount,
@@ -3060,8 +3142,8 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             }
             if(guestValues) {
                 for(CFIndex index = 0; index < count; ++index) {
-                    guestObjects[index] =
-                        GuestCollectionOperand(values[index], valueMode);
+                    guestObjects[index] = GuestCollectionOperand(
+                        (id)dictionary, values[index], valueMode);
                     if(values[index] && !guestObjects[index]) return 0;
                 }
                 if(byteCount && Dynarmic_mem_1write(guestValues, byteCount,
@@ -3298,16 +3380,30 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             std::vector<const void *> values;
             if(!ReadGuestHostObjects(SlotU32(call, 0),
                                      SlotU32(call, 1), values)) return 0;
-            return GuestForCreatedObject(CFSetCreate(
+            CFSetRef set = CFSetCreate(
                 kCFAllocatorDefault,
                 values.empty() ? nullptr : values.data(), values.size(),
-                callbacks));
+                callbacks);
+            if(set) {
+                if(!CallbackModeRetainsObjects(mode)) {
+                    LC32MarkHostCollectionRetainingPolicy(
+                        (id)set, false, false);
+                } else {
+                    LC32AnchorExistingTaggedMembersOfCollection((id)set);
+                }
+            }
+            return GuestForCreatedObject(set);
         }
         case LC32CoreFoundationOpSetCreateCopy: {
             if(!RequireSlots(call, 1)) return 0;
             CFSetRef set = SlotHostObject<CFSetRef>(call, 0);
-            return set ? GuestForCreatedObject(CFSetCreateCopy(
-                kCFAllocatorDefault, set)) : 0;
+            if(!set) return 0;
+            CFSetRef copy = CFSetCreateCopy(kCFAllocatorDefault, set);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)set, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpSetCreateMutable: {
             if((call.slotCount != 1 && call.slotCount != 2) ||
@@ -3317,16 +3413,26 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             const CFSetCallBacks *callbacks = SetCallbacks(mode);
             if(callbacks == reinterpret_cast<const CFSetCallBacks *>(
                     UINTPTR_MAX)) return 0;
-            return GuestForCreatedObject(CFSetCreateMutable(
+            CFMutableSetRef set = CFSetCreateMutable(
                 kCFAllocatorDefault, SlotU32(call, 0),
-                callbacks));
+                callbacks);
+            if(set && !CallbackModeRetainsObjects(mode)) {
+                LC32MarkHostCollectionRetainingPolicy((id)set, false, false);
+            }
+            return GuestForCreatedObject(set);
         }
         case LC32CoreFoundationOpSetCreateMutableCopy: {
             if(!RequireSlots(call, 2) ||
                SlotU32(call, 0) > kMaximumSetEntries) return 0;
             CFSetRef set = SlotHostObject<CFSetRef>(call, 1);
-            return set ? GuestForCreatedObject(CFSetCreateMutableCopy(
-                kCFAllocatorDefault, SlotU32(call, 0), set)) : 0;
+            if(!set) return 0;
+            CFMutableSetRef copy = CFSetCreateMutableCopy(
+                kCFAllocatorDefault, SlotU32(call, 0), set);
+            if(copy) {
+                LC32CopyHostCollectionRetainingPolicy((id)set, (id)copy);
+                LC32AnchorExistingTaggedMembersOfCollection((id)copy);
+            }
+            return GuestForCreatedObject(copy);
         }
         case LC32CoreFoundationOpSetGetCount: {
             if(!RequireSlots(call, 1)) return 0;
@@ -3344,7 +3450,10 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
                 SlotHostObject<const void *>(call, 1);
             if(!set || !candidate) return 0;
             const void *value = CFSetGetValue(set, candidate);
-            return value ? [(id)value guest_self] : 0;
+            if(!value) return 0;
+            return LC32HostCollectionRetainsValues((id)set)
+                ? LC32GuestObjectForBorrowedTaggedMember((id)set, (id)value)
+                : [(id)value guest_self];
         }
         case LC32CoreFoundationOpSetGetValues: {
             if(!RequireSlots(call, 2)) return 0;
@@ -3363,10 +3472,14 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
 
             std::vector<const void *> values(count);
             if(count) CFSetGetValues(set, values.data());
+            const bool retains = LC32HostCollectionRetainsValues((id)set);
             std::vector<u32> guestObjects(count);
             for(CFIndex index = 0; index < count; ++index) {
                 if(!values[index] ||
-                   !(guestObjects[index] = [(id)values[index] guest_self])) {
+                   !(guestObjects[index] = retains
+                         ? LC32GuestObjectForBorrowedTaggedMember(
+                               (id)set, (id)values[index])
+                         : [(id)values[index] guest_self])) {
                     return 0;
                 }
             }
@@ -3385,7 +3498,13 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetAddValue(set, value);
+            if(set && value) {
+                CFSetAddValue(set, value);
+                if(LC32HostCollectionRetainsValues((id)set) &&
+                   CFSetGetValue(set, value) == value) {
+                    LC32AnchorExistingTaggedMemberToOwner((id)set, (id)value);
+                }
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetSetValue: {
@@ -3393,7 +3512,14 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetSetValue(set, value);
+            if(set && value) {
+                CFSetSetValue(set, value);
+                if(LC32HostCollectionRetainsValues((id)set) &&
+                   CFSetGetValue(set, value) == value) {
+                    LC32AnchorExistingTaggedMemberToOwner((id)set, (id)value);
+                }
+                LC32ReconcileTaggedCollectionOwnership((id)set, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetRemoveValue: {
@@ -3401,14 +3527,20 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
             const void *value = SlotHostObject<const void *>(call, 1);
-            if(set && value) CFSetRemoveValue(set, value);
+            if(set && value) {
+                CFSetRemoveValue(set, value);
+                LC32ReconcileTaggedCollectionOwnership((id)set, false);
+            }
             return 0;
         }
         case LC32CoreFoundationOpSetRemoveAllValues: {
             if(!RequireSlots(call, 1)) return 0;
             CFMutableSetRef set =
                 SlotHostObject<CFMutableSetRef>(call, 0);
-            if(set) CFSetRemoveAllValues(set);
+            if(set) {
+                CFSetRemoveAllValues(set);
+                LC32ReconcileTaggedCollectionOwnership((id)set, true);
+            }
             return 0;
         }
         case LC32CoreFoundationOpAttributedStringCreate: {
