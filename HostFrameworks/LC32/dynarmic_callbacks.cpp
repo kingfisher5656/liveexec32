@@ -23,11 +23,30 @@ extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void); // UIKit.mm
 extern "C" uint32_t LC32_OpenGLES_Dispatch(uint32_t opcode, uint32_t guestCall, uint32_t);
 static bool GuestSVCMayPark(int number) {
     switch (number) {
-        case 334: // __semwait_signal (sleep, usleep, nanosleep)
-        case 305: case 301: // psynch_cvwait, psynch_mutexwait
-        case 309: case 310: // psynch_rw_rdlock / wrlock
-        case 363: case 369: case 374: // kevent, kevent64, kevent_qos (copied)
-        case 368: // workq_kernreturn (idle workqueue thread)
+        case SYS___semwait_signal:
+        case SYS___semwait_signal_nocancel:
+        case SYS_sem_wait:
+        case SYS_sem_wait_nocancel:
+        case SYS_psynch_cvwait:
+        case SYS_psynch_mutexwait:
+        case SYS_psynch_rw_rdlock:
+        case SYS_psynch_rw_wrlock:
+        case SYS_ulock_wait:
+        case SYS_kevent:
+        case SYS_kevent64:
+        case SYS_kevent_qos:
+        case SYS_select:
+        case SYS_select_nocancel:
+        case SYS_poll:
+        case SYS_poll_nocancel:
+        case SYS_accept:
+        case SYS_accept_nocancel:
+        case SYS_connect:
+        case SYS_connect_nocancel:
+        case SYS_recvfrom:
+        case SYS_recvfrom_nocancel:
+        case SYS_flock:
+        case SYS_workq_kernreturn:
         case -31: case -32: // mach_msg traps (host message buffer)
         case -36: case -37: case -38: case -39: // semaphore waits
         case -90: // mach_wait_until (-89 is mach_timebase_info, which writes)
