@@ -122,8 +122,9 @@ static LC32Setting *LC32ShapeSetting(NSArray *inherit) {
             @"Always 320×480 (the 3.5-inch iPhone screen), even with an "
             "iPhone 5 or newer launch image"),
         LC32Option(@"16:9", @"wide",
-            @"Never 3:2: at least a 320×568 screen, even without an iPhone 5 "
-            "launch image. Works only in games that adapt to the screen size"),
+            @"Always a 16:9 screen (320×568, or 375×667 / 414×736 for iOS 8+ "
+            "games), even for 3:2 or iPhone X games. Works only in games that "
+            "adapt to the screen size"),
         LC32Option(@"4:3", @"4:3",
             @"The iPad's shape. Games with an iPad layout get the 1024×768 "
             "iPad screen on an iPad. iPhone-only games get 360×480, which works "

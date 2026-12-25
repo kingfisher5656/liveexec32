@@ -1,6 +1,7 @@
 #import "screen-metrics-stubs/UIKit/UIKit.h"
 #import "../HostFrameworks/LC32/host_selector_hooks.h"
 #import "../HostFrameworks/UIKit/LC32ClassicPresentation.h"
+#import "../include/LC32LegacyCanvas.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +60,18 @@ extern "C" bool LC32NativeLegacyRotationEnabled(void) {
 @interface ExternalTestScreen : UIScreen
 @end
 @implementation ExternalTestScreen
+@end
+
+@interface TestInfoBundle : NSBundle
+@property(nonatomic, copy) NSDictionary *testInfo;
+@end
+@implementation TestInfoBundle
+- (NSDictionary *)infoDictionary { return self.testInfo; }
+- (NSString *)pathForResource:(NSString *)name ofType:(NSString *)ext {
+    (void)name;
+    (void)ext;
+    return nil;
+}
 @end
 
 static unsigned checks, failures;
@@ -195,6 +208,95 @@ int main() {
             check("render-scale-unset", guestScale(screen) == (enabled ? 2 : 3) &&
                 guestNativeScale() == 3);
         }
+    }
+    @autoreleasepool {
+        // LC32BundleModernCanvasForHost: 16:9 (wide) forces a 16:9 canvas even
+        // on SDK 11+ / iPhone X launch-art bundles, while original still keeps
+        // them full screen.
+        auto makeBundle = [](NSDictionary *extra) {
+            NSMutableDictionary *info = [@{
+                @"CFBundleExecutable": @"game",
+                @"CFBundleIdentifier": @"com.example.game",
+                @"UIDeviceFamily": @[@1, @2],
+            } mutableCopy];
+            [info addEntriesFromDictionary:extra];
+            TestInfoBundle *bundle = [TestInfoBundle new];
+            bundle.testInfo = info;
+            return bundle;
+        };
+        TestInfoBundle *xArtBundle = makeBundle(@{
+            @"UILaunchImages": @[
+                @{@"UILaunchImageSize": @"{375, 812}"},
+                @{@"UILaunchImageSize": @"{414, 736}"},
+                @{@"UILaunchImageSize": @"{375, 667}"},
+                @{@"UILaunchImageSize": @"{320, 568}"},
+            ],
+        });
+        TestInfoBundle *xOnlyBundle = makeBundle(@{
+            @"UILaunchImages": @[
+                @{@"UILaunchImageSize": @"{375, 812}"},
+            ],
+        });
+        TestInfoBundle *storyboardBundle = makeBundle(@{
+            @"UILaunchStoryboardName": @"LaunchScreen",
+        });
+        TestInfoBundle *tallBundle = makeBundle(@{
+            @"UILaunchImages": @[
+                @{@"UILaunchImageSize": @"{320, 568}"},
+            ],
+        });
+        TestInfoBundle *classicBundle = makeBundle(@{});
+
+        LC32ModernCanvas c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 393, LC32AspectModeOriginal);
+        check("modern-xart-original-fullscreen", c.applies && !c.letterboxed);
+        c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 393, LC32AspectModeWide);
+        check("modern-xart-wide-375x667",
+            c.applies && c.letterboxed && c.shortEdge == 375 && c.longEdge == 667);
+        c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 430, LC32AspectModeWide);
+        check("modern-xart-wide-414x736",
+            c.applies && c.letterboxed && c.shortEdge == 414 && c.longEdge == 736);
+        c = LC32BundleModernCanvasForHost(
+            xOnlyBundle, 0x000C0100, YES, 393, LC32AspectModeWide);
+        check("modern-xonly-wide-375x667",
+            c.applies && c.letterboxed && c.shortEdge == 375 && c.longEdge == 667);
+        c = LC32BundleModernCanvasForHost(
+            xOnlyBundle, 0x000C0100, YES, 430, LC32AspectModeWide);
+        check("modern-xonly-wide-414x736",
+            c.applies && c.letterboxed && c.shortEdge == 414 && c.longEdge == 736);
+        c = LC32BundleModernCanvasForHost(
+            storyboardBundle, 0x000B0000, YES, 393, LC32AspectModeOriginal);
+        check("modern-sdk11-storyboard-original-fullscreen",
+            c.applies && !c.letterboxed);
+        c = LC32BundleModernCanvasForHost(
+            storyboardBundle, 0x000B0000, YES, 393, LC32AspectModeWide);
+        check("modern-sdk11-storyboard-wide-375x667",
+            c.applies && c.letterboxed && c.shortEdge == 375 && c.longEdge == 667);
+        c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 393, LC32AspectModeThreeTwo);
+        check("modern-xart-32",
+            c.applies && c.letterboxed && c.shortEdge == 320 && c.longEdge == 480);
+        c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 393, LC32AspectModeFourThree);
+        check("modern-xart-43",
+            c.applies && c.letterboxed && c.shortEdge == 360 && c.longEdge == 480);
+        c = LC32BundleModernCanvasForHost(
+            xArtBundle, 0x000C0100, YES, 393, LC32AspectModeFill);
+        check("modern-xart-fill", c.applies && !c.letterboxed);
+        c = LC32BundleModernCanvasForHost(
+            tallBundle, 0x00090000, YES, 393, LC32AspectModeWide);
+        check("modern-568-wide-320x568",
+            c.applies && c.letterboxed && c.shortEdge == 320 && c.longEdge == 568);
+        c = LC32BundleModernCanvasForHost(
+            classicBundle, 0x00090000, YES, 393, LC32AspectModeWide);
+        check("modern-classic-wide-320x568",
+            c.applies && c.letterboxed && c.shortEdge == 320 && c.longEdge == 568);
+        c = LC32BundleModernCanvasForHost(
+            classicBundle, 0x00090000, YES, 393, LC32AspectModeOriginal);
+        check("modern-classic-original-320x480",
+            c.applies && c.letterboxed && c.shortEdge == 320 && c.longEdge == 480);
     }
     printf("screen-metrics-host: %u checks, %u failures\n", checks, failures);
     return failures != 0;

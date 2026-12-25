@@ -614,9 +614,10 @@ static inline BOOL LC32BundleModernTallLaunchArt(
  *     on a phone at least 414 points wide)
  *   568-point launch art: 320x568
  *   otherwise: 320x480
- * original picks that screen; 3:2 forces 320x480; wide never goes below 16:9
- * (320x568); 4:3 forces 360x480; fill keeps the whole scene and auto keeps
- * today's full-screen behaviour. */
+ * original picks that screen; 3:2 forces 320x480; wide forces 16:9
+ * (375x667 / 414x736 for modern launch art or storyboard, else 320x568);
+ * 4:3 forces 360x480; fill keeps the whole scene and auto keeps today's
+ * full-screen behaviour. */
 typedef struct {
     /* NO: the mode does not change this bundle (it fills the scene). */
     BOOL applies;
@@ -652,8 +653,10 @@ static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
     }
     const BOOL storyboard = LC32BundleHasLaunchStoryboard(info);
     static const double xEdges[] = {812, 896};
-    if((sdkVersion >= 0x000B0000 && storyboard) ||
-            LC32BundleContainsLaunchArtForLongEdge(info, xEdges, 2)) {
+    const BOOL xArt =
+        LC32BundleContainsLaunchArtForLongEdge(info, xEdges, 2);
+    if(mode == LC32AspectModeOriginal &&
+            ((sdkVersion >= 0x000B0000 && storyboard) || xArt)) {
         return result;
     }
     static const double sixEdges[] = {667};
@@ -661,9 +664,10 @@ static inline LC32ModernCanvas LC32BundleModernCanvasForHost(
     const BOOL plusArt =
         LC32BundleContainsLaunchArtForLongEdge(info, plusEdges, 1);
     result.letterboxed = YES;
-    if(storyboard || plusArt ||
+    if(storyboard || xArt || plusArt ||
             LC32BundleContainsLaunchArtForLongEdge(info, sixEdges, 1)) {
-        const BOOL plus = hostShortEdge >= 413.5 && (storyboard || plusArt);
+        const BOOL plus = hostShortEdge >= 413.5 &&
+            (storyboard || xArt || plusArt);
         result.shortEdge = plus ? 414 : 375;
         result.longEdge = plus ? 736 : 667;
     } else {
