@@ -19,10 +19,9 @@ typedef struct {
 } LC32BuiltinGameSetting;
 
 static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
-    /* Dead Space 1.3.34: its widescreen UI patch is laid out for the full
-     * screen, and under the 16:9 canvas the stock game aborts at launch
-     * (its Burstly ad controller is made the window root, then its view is
-     * moved under a view no controller owns). */
+    /* Dead Space 1.3.34: full-screen 3D, and its widescreen UI patch is laid
+     * out for the full screen. Users can still pick Original/3:2/4:3 in
+     * per-game settings. */
     {"com.ea.deadspace.bv", "LC32_ASPECT", "auto"},
     /* Air Mail (Unity): full-screen 3D with the 3:2 menu patch. It scales to
      * any iPad screen; forcing the classic 768x1024 iPad screen crops the

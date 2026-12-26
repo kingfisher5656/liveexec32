@@ -233,6 +233,66 @@ static UIInterfaceOrientation nativeSceneOrientation(UIWindow *window) {
         (double)transform.c, (double)transform.d);
 }
 
+- (void)checkReparentedRootSibling {
+    [self.window setHidden:YES];
+    UIWindow *window = [[UIWindow alloc] initWithFrame:
+        CGRectMake(0, 0, 320, 480)];
+    [_caseWindows addObject:window];
+    self.window = window;
+    [window release];
+
+    LC32PhoneCanvasController *root = [LC32PhoneCanvasController new];
+    UIView *rootView = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, 320, 480)];
+    [root setView:rootView];
+    [window setRootViewController:root];
+    [window makeKeyAndVisible];
+    /* Window must retain the guest root even after its view leaves the
+     * compatibility container and the controller detaches from childVCs. */
+    [root release];
+
+    UIView *sibling = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, 320, 480)];
+    BOOL reparentThrew = NO;
+    @try {
+        [sibling addSubview:rootView];
+        [window addSubview:sibling];
+        [window bringSubviewToFront:sibling];
+    } @catch(NSException *exception) {
+        reparentThrew = YES;
+        fprintf(stderr, "reparented-root-sibling threw: %s: %s\n",
+            [[exception name] UTF8String], [[exception reason] UTF8String]);
+    }
+    report("reparented-root-no-exception", !reparentThrew);
+    report("reparented-root-still-window-root",
+        [window rootViewController] == root);
+    report("reparented-root-view-in-sibling",
+        [rootView superview] == sibling && [sibling superview] == window &&
+        [rootView window] == window);
+
+    /* Call host -[UIWindow addSubview:] directly so this also exercises
+     * host -restoreGuestContentView: under the SDK-11 compatibility launcher
+     * where the guest UIWindow category suppresses redundant root-view adds. */
+    BOOL restoreThrew = NO;
+    @try {
+        LC32InvokeHostSelector([window host_self],
+            LC32GetHostSelector(@selector(addSubview:)),
+            [rootView host_self]);
+    } @catch(NSException *exception) {
+        restoreThrew = YES;
+        fprintf(stderr, "reparented-root-restore threw: %s: %s\n",
+            [[exception name] UTF8String], [[exception reason] UTF8String]);
+    }
+    report("reparented-root-restore-no-exception", !restoreThrew);
+    report("reparented-root-restored-to-canvas",
+        [rootView superview] != nil && [rootView superview] != sibling &&
+        [rootView superview] != window && [rootView window] == window);
+
+    [window setRootViewController:nil];
+    [sibling release];
+    [rootView release];
+}
+
 - (void)tick:(NSTimer *)timer {
     const BOOL landscape = nativeSceneOrientation(self.window) ==
         UIInterfaceOrientationLandscapeRight;
@@ -255,6 +315,7 @@ static UIInterfaceOrientation nativeSceneOrientation(UIWindow *window) {
     if(++_caseIndex < sizeof(caseNames) / sizeof(caseNames[0])) {
         [self beginCase];
     } else {
+        [self checkReparentedRootSibling];
         [timer invalidate];
         printf("legacy-phone-canvas: %s (%d failures)\n",
             failures ? "FAIL" : "PASS", failures);
