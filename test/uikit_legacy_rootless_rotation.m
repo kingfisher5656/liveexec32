@@ -67,6 +67,7 @@ static UIInterfaceOrientation lastLegacyOrientation;
 static BOOL manualRotation;
 static BOOL explicitRootCase;
 static BOOL expectedEnabled;
+static BOOL expectedLegacyPolicy;
 static BOOL originalNativeRotationPolicy;
 static NSString *testCase;
 static UIDeviceOrientation requestedDeviceOrientation;
@@ -670,6 +671,7 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
     const uint32_t expectedSDK = [[NSBundle.mainBundle objectForInfoDictionaryKey:
         @"LC32ExpectedSDK"] unsignedIntValue];
     expectedEnabled = expectedSDK < 0x00080000;
+    expectedLegacyPolicy = expectedSDK < 0x00060000;
     check("actual-sdk", sdk == expectedSDK);
     check("sdk-gate", LC32NativeLegacyRotationEnabled() == expectedEnabled);
     originalNativeRotationPolicy = nativeRotationPolicy();
@@ -690,7 +692,7 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
             RootlessRotationLegacyController.class, maskSelector) &&
         preparedPreferred == class_getMethodImplementation(
             RootlessRotationLegacyController.class, preferredSelector));
-    if(!expectedEnabled)
+    if(!expectedLegacyPolicy)
         check("modern-sdk-class-policy-unchanged",
             preparedMask == originalMask && preparedPreferred == originalPreferred);
 
@@ -744,7 +746,7 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
     CGRect bounds = UIScreen.mainScreen.bounds;
     self.window = [[RootlessRotationWindow alloc] initWithFrame:bounds];
     self.controller = [[controllerClass alloc] init];
-    if(expectedEnabled && self.controller && controllerClass == RootlessRotationLegacyController.class) {
+    if(expectedLegacyPolicy && self.controller && controllerClass == RootlessRotationLegacyController.class) {
         check("legacy-supported-mask", self.controller.supportedInterfaceOrientations ==
             UIInterfaceOrientationMaskLandscape);
         check("policy-query-does-not-probe-legacy-callback", legacyQueries == 0);
@@ -917,7 +919,7 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
         check("supported-scene-releases-startup", LC32NativeLegacyRotationStartupSceneReady());
         LC32FinishNativeLegacyRotationStartup();
         check("delayed-scene-initializes-guest",
-            expectedEnabled ? legacyQueries > queries : legacyQueries == queries);
+            expectedLegacyPolicy ? legacyQueries > queries : legacyQueries == queries);
         unsigned settledQueries = legacyQueries;
         LC32FinishNativeLegacyRotationStartup();
         check("delayed-initialization-is-once-only", legacyQueries == settledQueries);
@@ -1090,7 +1092,7 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
 - (void)replaceRootlessController {
     RootlessRotationTrackingController *previous = (id)self.controller;
     check("replacement-first-controller-queried-once",
-        previous.recordedQueries == (expectedEnabled ? 1U : 0U));
+        previous.recordedQueries == (expectedLegacyPolicy ? 1U : 0U));
     if(expectedEnabled)
         check("replacement-first-controller-remains-rootless", self.window.rootViewController == nil);
     self.replacedController = previous;
@@ -1126,11 +1128,16 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
         BOOL disabled = YES;
         BOOL allowed = ((BOOL (*)(id, SEL, UIInterfaceOrientation, BOOL, BOOL *))objc_msgSend)(
             self.window, wrappedSelector, UIInterfaceOrientationLandscapeRight, NO, &disabled);
-        check("manual-disabled-refusal-returned", !allowed);
         check("manual-disabled-native-output-preserved", !disabled);
-        check("manual-disabled-exactly-one-query", legacyQueries == queriesBefore + 1);
-        check("manual-disabled-exact-candidate",
-            lastLegacyOrientation == UIInterfaceOrientationLandscapeRight);
+        if(expectedLegacyPolicy) {
+            check("manual-disabled-refusal-returned", !allowed);
+            check("manual-disabled-exactly-one-query", legacyQueries == queriesBefore + 1);
+            check("manual-disabled-exact-candidate",
+                lastLegacyOrientation == UIInterfaceOrientationLandscapeRight);
+        } else {
+            check("manual-disabled-sdk6-ignores-deprecated-refusal", allowed);
+            check("manual-disabled-sdk6-no-legacy-query", legacyQueries == queriesBefore);
+        }
     } @finally {
         method_setImplementation(original, savedOriginal);
     }
@@ -1321,7 +1328,8 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
             method_setImplementation(original, saved);
         }
         BOOL guest = layout < 5 && cls != RootlessRotationNativeModernController.class &&
-            (!rootless || cls == RootlessRotationPolicyOnlyController.class ||
+            (!rootless || !expectedLegacyPolicy ||
+                cls == RootlessRotationPolicyOnlyController.class ||
                 [testCase isEqualToString:@"initial-scene-update"]);
         check("rotation-update-original-called-once", updateProbeCalls == 1);
         check("rotation-update-arguments-preserved", updateProbeArguments);
@@ -1774,26 +1782,30 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
     } else if(expectedEnabled && !explicitRootCase) {
         RootlessRotationTrackingController *controller = (id)self.controller;
         check("rootless-no-root-adoption", self.window.rootViewController == nil);
-        check("rootless-exactly-one-startup-query", controller.recordedQueries == 1);
-        check("rootless-received-landscape-candidate",
-            UIInterfaceOrientationIsLandscape(lastLegacyOrientation));
-        if(manualRotation) {
-            check("rootless-no-forced-rotation-callbacks",
-                willRotateCalls == 0 && didRotateCalls == 0);
-            check("rootless-content-transform-unchanged",
-                CGAffineTransformIsIdentity(self.content.transform));
-            check("rootless-renderer-frame-and-bounds-preserved",
-                CGRectEqualToRect(self.content.frame, self.initialContentFrame) &&
-                CGRectEqualToRect(self.content.bounds, self.initialContentBounds));
+        if(!expectedLegacyPolicy) {
+            check("rootless-sdk6-no-legacy-queries", controller.recordedQueries == 0);
         } else {
-            check("rootless-accepted-controller-is-landscape",
-                UIInterfaceOrientationIsLandscape(controller.interfaceOrientation));
-            check("rootless-accepted-view-is-landscape",
-                self.content.bounds.size.width > self.content.bounds.size.height);
-            check("rootless-accepted-turn-delivers-lifecycle",
-                willRotateCalls != 0 && didRotateCalls != 0);
-            checkSceneOrientationPreference(controller, self.window);
-            checkAcceptedTurns = YES;
+            check("rootless-exactly-one-startup-query", controller.recordedQueries == 1);
+            check("rootless-received-landscape-candidate",
+                UIInterfaceOrientationIsLandscape(lastLegacyOrientation));
+            if(manualRotation) {
+                check("rootless-no-forced-rotation-callbacks",
+                    willRotateCalls == 0 && didRotateCalls == 0);
+                check("rootless-content-transform-unchanged",
+                    CGAffineTransformIsIdentity(self.content.transform));
+                check("rootless-renderer-frame-and-bounds-preserved",
+                    CGRectEqualToRect(self.content.frame, self.initialContentFrame) &&
+                    CGRectEqualToRect(self.content.bounds, self.initialContentBounds));
+            } else {
+                check("rootless-accepted-controller-is-landscape",
+                    UIInterfaceOrientationIsLandscape(controller.interfaceOrientation));
+                check("rootless-accepted-view-is-landscape",
+                    self.content.bounds.size.width > self.content.bounds.size.height);
+                check("rootless-accepted-turn-delivers-lifecycle",
+                    willRotateCalls != 0 && didRotateCalls != 0);
+                checkSceneOrientationPreference(controller, self.window);
+                checkAcceptedTurns = YES;
+            }
         }
         [self checkNativeBackingGeometry];
     } else if(expectedEnabled) {
@@ -1801,8 +1813,12 @@ static UIViewController *backingProbeContainer(UIViewController *content, unsign
         BOOL found = [clients respondsToSelector:@selector(containsObject:)] &&
             [clients containsObject:self.controller];
         check("native-rotation-client-discovered", found);
-        check("legacy-orientation-queried", legacyQueries != 0);
-        check("legacy-landscape-queried", legacyLandscapeQueries != 0);
+        if(expectedLegacyPolicy) {
+            check("legacy-orientation-queried", legacyQueries != 0);
+            check("legacy-landscape-queried", legacyLandscapeQueries != 0);
+        } else {
+            check("sdk6-explicit-root-no-legacy-queries", legacyQueries == 0);
+        }
         /* The helper can synchronize an already-oriented explicit root with
          * an initial callback pair. Do not call that a native compositor turn:
          * the independent backing-layer checks verify the rendered geometry. */

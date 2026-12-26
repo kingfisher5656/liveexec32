@@ -4481,7 +4481,8 @@ void LC32RepairMissedLandscapeTurnLater(UIWindow *window, UIView *view,
         // Told already; its renderer has not reallocated yet.
         if(told && told.integerValue == orientation) return;
         SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
-        if([pendingController respondsToSelector:should] &&
+        if(LC32GetGuestExecutableSDKVersion() < 0x60000 &&
+                [pendingController respondsToSelector:should] &&
                 !((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
                     pendingController, should, orientation)) return;
         const UIInterfaceOrientation from = told
@@ -4531,7 +4532,8 @@ void LC32RotateFullScreenRootlessController(
             !LC32TransformNearlyEquals(current, CGAffineTransformInvert(target)))
         return;
     SEL should = @selector(shouldAutorotateToInterfaceOrientation:);
-    if([controller respondsToSelector:should]) {
+    if(LC32GetGuestExecutableSDKVersion() < 0x60000 &&
+            [controller respondsToSelector:should]) {
         LC32GuestOrientationQueryScope queryScope;
         if(!((BOOL (*)(id, SEL, UIInterfaceOrientation))objc_msgSend)(
                 controller, should, orientation)) return;
@@ -5081,6 +5083,7 @@ void LC32FitPortraitPhoneCanvasWindow(UIWindow *window) {
 extern "C" bool LC32UIKitPortraitCanvasTurnsController(
         UIWindow *window, UIViewController *controller) {
     if(!window || !controller || !window.guest_selfOrNull ||
+            LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
             !LC32GuestUsesFixedPortraitPhoneCanvas() ||
             LC32NativeViewSubviews(window).firstObject.nextResponder != controller ||
             !LC32ObjectUsesGuestClass(controller)) return false;
@@ -5148,7 +5151,8 @@ static void LC32NotePortraitCanvasGuestSide(UIView *view, bool singleSide) {
 
 void LC32RotatePortraitPhoneCanvasController(
         UIWindow *window, bool allowDuringLaunch = false) {
-    if(!LC32GuestUsesFixedPortraitPhoneCanvas()) return;
+    if(LC32GetGuestExecutableSDKVersion() >= 0x60000 ||
+            !LC32GuestUsesFixedPortraitPhoneCanvas()) return;
     if(!allowDuringLaunch && !LC32CanQueryGuestOrientation()) return;
     if(allowDuringLaunch && (!pthread_main_np() ||
             LC32SuppressGuestOrientationQuery ||
@@ -9339,13 +9343,13 @@ extern "C" void LC32UIKitPrepareGuestClass(Class cls) {
                                method_getTypeEncoding(declaration));
     };
 
-    /* iOS 6 deprecated shouldAutorotateToInterfaceOrientation: and iOS 8+
-     * never consults it. SDK 8+ binaries can still carry a dead pre-iOS-6
-     * stub that mutates engine orientation state when probed (e.g. Paladog
-     * 3.60, SDK 9.2), so only install the legacy probe adapter for pre-iOS-8
-     * guests. */
+    /* iOS 6 deprecated shouldAutorotateToInterfaceOrientation: and stopped
+     * calling it on SDK 6+ apps. SDK 6+ binaries can still carry a dead
+     * pre-iOS-6 stub that mutates engine orientation state when probed (e.g.
+     * The Impossible Game, SDK 7.0; Paladog 3.60, SDK 9.2), so only install
+     * the legacy probe adapter for pre-iOS-6 guests. */
     const bool hasLegacyRotation =
-        LC32GetGuestExecutableSDKVersion() < 0x80000 &&
+        LC32GetGuestExecutableSDKVersion() < 0x60000 &&
         LC32GuestClassHierarchyDefinesSelector(
             cls, @selector(shouldAutorotateToInterfaceOrientation:));
 

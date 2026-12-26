@@ -64,6 +64,9 @@ static BOOL closeTransform(CGAffineTransform a, CGAffineTransform b) {
     self.view = view;
     [view release];
 }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscapeRight;
+}
 - (BOOL)shouldAutorotateToInterfaceOrientation:
         (UIInterfaceOrientation)orientation {
     return orientation == UIInterfaceOrientationLandscapeRight;

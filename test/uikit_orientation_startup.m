@@ -165,8 +165,8 @@ static UIInterfaceOrientation nativeControllerOrientation(
 
     report("modern-bundle-fallback-during-launch",
         nativeCachedMask(_modernController) == UIInterfaceOrientationMaskAll);
-    report("legacy-bundle-fallback-during-launch",
-        nativeCachedMask(_legacyController) == UIInterfaceOrientationMaskAll);
+    report("legacy-deprecated-policy-not-adapted-on-sdk7",
+        callbackCount(LegacyAutorotate) == 0);
     report("no-query-during-window-installation",
         __atomic_load_n(&prematureCallbacks, __ATOMIC_RELAXED) == 0);
     /* The startup bundle permits all four orientations. Even if the native
@@ -222,28 +222,27 @@ static UIInterfaceOrientation nativeControllerOrientation(
         [self.window makeKeyAndVisible];
     }
     const UIInterfaceOrientationMask modern = nativeCachedMask(_modernController);
-    const UIInterfaceOrientationMask legacy = nativeCachedMask(_legacyController);
-    const BOOL queried = callbackCount(ModernSupported) > 0 &&
-        callbackCount(LegacyAutorotate) > 0;
-    const BOOL narrowed = modern == UIInterfaceOrientationMaskLandscapeRight &&
-        legacy == UIInterfaceOrientationMaskLandscapeRight;
-    if(queried && narrowed) {
+    const BOOL queried = callbackCount(ModernSupported) > 0;
+    const BOOL narrowed = modern == UIInterfaceOrientationMaskLandscapeRight;
+    if(queried && narrowed && _activatedLegacyWindow) {
         [timer invalidate];
         report("modern-callback-resumes-after-setup", YES);
-        report("legacy-callback-resumes-after-setup", YES);
+        report("legacy-deprecated-callback-not-called-on-sdk7",
+            callbackCount(LegacyAutorotate) == 0 &&
+            callbackCount(ModernLegacyAutorotate) == 0);
         report("modern-native-cache-narrows-to-guest-policy", YES);
-        report("legacy-native-cache-narrows-to-guest-policy", YES);
         [self finish];
     } else if(++_waitCount >= 200) {
         [timer invalidate];
         fprintf(stderr, "orientation-startup: policy timeout modern=0x%lx "
-            "legacy=0x%lx\n", (unsigned long)modern, (unsigned long)legacy);
+            "legacyCalls=%u\n", (unsigned long)modern,
+            (unsigned)callbackCount(LegacyAutorotate));
         report("modern-callback-resumes-after-setup", callbackCount(ModernSupported) > 0);
-        report("legacy-callback-resumes-after-setup", callbackCount(LegacyAutorotate) > 0);
+        report("legacy-deprecated-callback-not-called-on-sdk7",
+            callbackCount(LegacyAutorotate) == 0 &&
+            callbackCount(ModernLegacyAutorotate) == 0);
         report("modern-native-cache-narrows-to-guest-policy",
             modern == UIInterfaceOrientationMaskLandscapeRight);
-        report("legacy-native-cache-narrows-to-guest-policy",
-            legacy == UIInterfaceOrientationMaskLandscapeRight);
         [self finish];
     }
 }

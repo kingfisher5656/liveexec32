@@ -154,7 +154,12 @@ bool UsesModernRotationPolicy(Class cls) {
 }
 
 bool UsesLegacyRotationPolicy(Class cls) {
+    // iOS 6 deprecated shouldAutorotateToInterfaceOrientation: and stopped
+    // calling it on SDK 6+ binaries (Apple QA1688/TN2244). SDK 6-7 apps can
+    // still carry a dead pre-iOS-6 stub that mutates engine orientation state
+    // or refuses landscape when probed (e.g. The Impossible Game, SDK 7.0).
     return RegisteredClass(cls) &&
+        !dyld_program_sdk_at_least({2, 0x00060000}) &&
         class_getMethodImplementation(cls, @selector(shouldAutorotateToInterfaceOrientation:)) !=
             class_getMethodImplementation(UIViewController.class,
                 @selector(shouldAutorotateToInterfaceOrientation:)) &&
