@@ -4,14 +4,41 @@
 #include <stdio.h>
 #include <string.h>
 
+static int gObjectValueRetains;
+static int gObjectValueReleases;
+
 static const void *RetainObject(CFAllocatorRef allocator, const void *value) {
     (void)allocator;
+    ++gObjectValueRetains;
     return [(id)value retain];
 }
 
 static void ReleaseObject(CFAllocatorRef allocator, const void *value) {
     (void)allocator;
+    ++gObjectValueReleases;
     [(id)value release];
+}
+
+typedef struct {
+    uint32_t retainCount;
+    uint32_t tag;
+} CustomStructValue;
+
+static int gStructValueFreed;
+
+static const void *RetainStructValue(CFAllocatorRef allocator, const void *value) {
+    (void)allocator;
+    if(value) ++((CustomStructValue *)value)->retainCount;
+    return value;
+}
+
+static void ReleaseStructValue(CFAllocatorRef allocator, const void *value) {
+    (void)allocator;
+    CustomStructValue *entry = (CustomStructValue *)value;
+    if(entry && --entry->retainCount == 0) {
+        ++gStructValueFreed;
+        free(entry);
+    }
 }
 
 static int gCStringKeyRetains;
@@ -143,6 +170,62 @@ int main(void) {
             [(NSString *)CFDictionaryGetValue(copy, &secondKey)
                 isEqualToString:@"second"]);
         CFRelease(copy);
+        passed &= report("custom-object-callbacks-balanced",
+            gObjectValueRetains > 0 &&
+            gObjectValueRetains == gObjectValueReleases);
+
+        /* Raw C struct values paired with standard CFType keys (FontLabel). */
+        gStructValueFreed = 0;
+        const CFDictionaryValueCallBacks structValueCallbacks = {
+            0, RetainStructValue, ReleaseStructValue, NULL, NULL,
+        };
+        CFMutableDictionaryRef structDict = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &structValueCallbacks);
+        CustomStructValue *rawStruct = malloc(sizeof(CustomStructValue));
+        rawStruct->retainCount = 1;
+        rawStruct->tag = 0x54414731u;
+        CFDictionarySetValue(structDict, CFSTR("cmap"), rawStruct);
+        ReleaseStructValue(kCFAllocatorDefault, rawStruct);
+        const void *foundStruct = NULL;
+        Boolean structPresent = CFDictionaryGetValueIfPresent(
+            structDict, CFSTR("cmap"), &foundStruct);
+        BOOL structPlistInvalid = !CFPropertyListIsValid(
+            structDict, kCFPropertyListBinaryFormat_v1_0);
+        CFDictionaryRef structCopy = CFDictionaryCreateCopy(
+            kCFAllocatorDefault, structDict);
+        CFRelease(structDict);
+        BOOL structAliveInCopy = gStructValueFreed == 0 &&
+            structCopy != NULL &&
+            CFDictionaryGetValue(structCopy, CFSTR("cmap")) == rawStruct &&
+            rawStruct->retainCount == 1 &&
+            rawStruct->tag == 0x54414731u;
+        CFRelease(structCopy);
+        passed &= report("custom-struct-value-with-cftype-keys",
+            structPresent && foundStruct == rawStruct &&
+            structPlistInvalid && structAliveInCopy &&
+            gStructValueFreed == 1);
+
+        /* Standard CFType retain/release without description/equal stays valid. */
+        const CFDictionaryValueCallBacks cfRetRelCallbacks = {
+            0,
+            kCFTypeDictionaryValueCallBacks.retain,
+            kCFTypeDictionaryValueCallBacks.release,
+            NULL,
+            NULL,
+        };
+        CFMutableDictionaryRef cfRetRelDict = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+            &cfRetRelCallbacks);
+        NSMutableString *cfRetVal =
+            [[NSMutableString alloc] initWithString:@"cf-ret"];
+        CFDictionarySetValue(cfRetRelDict, CFSTR("k"), cfRetVal);
+        [cfRetVal release];
+        passed &= report("cftype-retain-release-no-desc-equal",
+            cfRetRelDict != NULL &&
+            [(NSString *)CFDictionaryGetValue(cfRetRelDict, CFSTR("k"))
+                isEqualToString:@"cf-ret"]);
+        CFRelease(cfRetRelDict);
 
         /* Custom C-string key callbacks (mirrors Google Protobuf / TAGPBRootObject). */
         gCStringKeyRetains = 0;

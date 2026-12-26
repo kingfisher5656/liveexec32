@@ -902,14 +902,15 @@ static LC32CoreFoundationCallbacksMode LC32DictionaryValueCallbacksMode(
             return LC32CoreFoundationCallbacksWeakCFTypeNoDescription;
     }
     /*
-     * Legacy Objective-C frameworks commonly wrap -retain/-release in value
-     * callbacks solely to assert a private protocol or class.  Native CF
-     * cannot execute those ARM32 function pointers, but this strict shape
-     * has ordinary strong-object ownership and pointer-style optional value
-     * operations.  Preserve those semantics with native retain/release
-     * callbacks on the corresponding host object.
+     * Only bridge standard CFType retain/release callbacks directly to native
+     * CF.  Arbitrary guest retain/release pointers may manage raw C structs
+     * (e.g., FontLabel's FontTable cmap cache) or custom ObjC assertions
+     * rather than plain CFType objects, so route them through
+     * LC32CustomCFDictionary where the guest callbacks actually execute.
      */
-    if(callbacks->version == 0 && callbacks->retain && callbacks->release &&
+    if(callbacks->version == 0 &&
+       callbacks->retain == __CFTypeCollectionRetain &&
+       callbacks->release == __CFTypeCollectionRelease &&
        !callbacks->copyDescription && !callbacks->equal) {
         return
             LC32CoreFoundationCallbacksRetainedObjectNoDescriptionOrEqual;
