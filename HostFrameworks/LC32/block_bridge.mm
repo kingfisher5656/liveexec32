@@ -689,44 +689,78 @@ static u32 CompleteTypedGuestBlock(u32 guestDescriptor) {
     if(!guestDescriptor || Dynarmic_mem_1read(
             guestDescriptor, sizeof(completed),
             reinterpret_cast<char *>(&completed)) != 0 ||
-       !completed.completionToken) {
+       !completed.completionToken ||
+       completed.argumentCount > MaxLogicalArguments) {
         return 0;
     }
 
-    std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
-    auto iterator = TypedCallbackCompletions.find(
-        completed.completionToken);
-    if(iterator == TypedCallbackCompletions.end()) return 0;
-
-    TypedCallbackCompletion &completion = *iterator->second;
-    LC32GuestBlockCallbackDescriptor expected = completion.expected;
-    expected.identifier = completed.identifier;
-    if(!SameCallbackShape(expected, completed)) {
-        fprintf(stderr,
-            "LC32: rejecting malformed typed callback completion 0x%llx\n",
+    {
+        std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+        auto iterator = TypedCallbackCompletions.find(
             completed.completionToken);
-        return 0;
+        if(iterator == TypedCallbackCompletions.end()) return 0;
+        TypedCallbackCompletion &completion = *iterator->second;
+        if(completion.received) return 0;
+        LC32GuestBlockCallbackDescriptor expected = completion.expected;
+        expected.identifier = completed.identifier;
+        if(!SameCallbackShape(expected, completed)) {
+            fprintf(stderr,
+                "LC32: rejecting malformed typed callback completion 0x%llx\n",
+                completed.completionToken);
+            return 0;
+        }
     }
 
+    id retainedResult = nil;
+    std::array<id, MaxLogicalArguments> retainedArguments = {};
     if(completed.resultKind == LC32GuestBlockValueObject &&
        completed.result) {
-        objc_retain(reinterpret_cast<id>(static_cast<uintptr_t>(
-            completed.result)));
-        completion.retainedObjectResult = true;
+        retainedResult = objc_retain(reinterpret_cast<id>(
+            static_cast<uintptr_t>(completed.result)));
     }
     for(size_t index = 0; index < completed.argumentCount; index++) {
         const LC32GuestBlockCallbackArgument &argument =
             completed.arguments[index];
         if(argument.kind == LC32GuestBlockValueObjectPointer &&
            argument.value2 && argument.value) {
-            objc_retain(reinterpret_cast<id>(static_cast<uintptr_t>(
-                argument.value)));
-            completion.retainedObjectArguments[index] = true;
+            retainedArguments[index] = objc_retain(reinterpret_cast<id>(
+                static_cast<uintptr_t>(argument.value)));
         }
     }
-    completion.completed = completed;
-    completion.received = true;
-    return 1;
+
+    bool accepted = false;
+    {
+        std::lock_guard<std::mutex> lock(TypedCallbackCompletionMutex);
+        auto iterator = TypedCallbackCompletions.find(
+            completed.completionToken);
+        if(iterator != TypedCallbackCompletions.end()) {
+            TypedCallbackCompletion &completion = *iterator->second;
+            LC32GuestBlockCallbackDescriptor expected = completion.expected;
+            expected.identifier = completed.identifier;
+            if(!completion.received &&
+               SameCallbackShape(expected, completed)) {
+                if(retainedResult) {
+                    completion.retainedObjectResult = true;
+                    retainedResult = nil;
+                }
+                for(size_t index = 0; index < completed.argumentCount; index++) {
+                    if(retainedArguments[index]) {
+                        completion.retainedObjectArguments[index] = true;
+                        retainedArguments[index] = nil;
+                    }
+                }
+                completion.completed = completed;
+                completion.received = true;
+                accepted = true;
+            }
+        }
+    }
+
+    if(retainedResult) objc_release(retainedResult);
+    for(id object : retainedArguments) {
+        if(object) objc_release(object);
+    }
+    return accepted ? 1 : 0;
 }
 
 static u64 InvokeGuestBlockDirect(const GuestBlockContext &context,

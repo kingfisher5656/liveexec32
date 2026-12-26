@@ -772,7 +772,8 @@ OSStatus AudioFileSetSizeCallbackBridge(void *rawContext, SInt64 size) {
 }
 
 bool InvokeGuestAudioQueueFunction(u32 function, const u32 *arguments,
-                                   size_t argumentCount) {
+                                   size_t argumentCount,
+                                   bool useAudioPriority = true) {
     if(!function || !arguments || argumentCount == 0 ||
        argumentCount > LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS) {
         return false;
@@ -794,7 +795,9 @@ bool InvokeGuestAudioQueueFunction(u32 function, const u32 *arguments,
             LC32GuestBlockValueUnsigned32;
         descriptor.arguments[index].value = arguments[index];
     }
-    return Dynarmic_submit_guest_function_callback(&descriptor);
+    return useAudioPriority
+        ? Dynarmic_submit_guest_audio_callback(&descriptor)
+        : Dynarmic_submit_guest_function_callback(&descriptor);
 }
 
 std::shared_ptr<AudioQueueEntry> FindAudioQueue(u32 token) {
@@ -1089,7 +1092,8 @@ void ScheduleDeferredAudioQueueDispose(
         const u32 cleanupArguments[] = { entry->token };
         if(!InvokeGuestAudioQueueFunction(guestCleanupThunk,
                 cleanupArguments,
-                sizeof(cleanupArguments) / sizeof(cleanupArguments[0]))) {
+                sizeof(cleanupArguments) / sizeof(cleanupArguments[0]),
+                /*useAudioPriority=*/false)) {
             fprintf(stderr,
                 "LC32: could not release deferred guest AudioQueue "
                 "allocations for queue 0x%x\n", entry->token);
@@ -4498,12 +4502,6 @@ OSStatus DispatchAudioQueueDispose(const LC32AudioToolboxCall &call) {
         }
         entry->disposing = true;
         entry->disposed.store(true, std::memory_order_release);
-        if(!deferred) {
-            entry->stateCondition.wait(lock, [&] {
-                return entry->activeUsers == 0 &&
-                    entry->activeCallbacks == 0;
-            });
-        }
         queue = entry->queue;
     }
 
@@ -4512,6 +4510,16 @@ OSStatus DispatchAudioQueueDispose(const LC32AudioToolboxCall &call) {
         ScheduleDeferredAudioQueueDispose(
             entry, immediate, SlotU32(call, 3));
         return noErr;
+    }
+
+    AudioToolboxGuestHostCallQuiescence quiescence;
+    {
+        std::unique_lock<std::mutex> lock(entry->stateMutex);
+        entry->stateCondition.wait(lock, [&] {
+            return entry->activeUsers == 0 &&
+                entry->activeCallbacks == 0;
+        });
+        queue = entry->queue;
     }
 
     ClearAudioQueuePropertyListeners(entry);

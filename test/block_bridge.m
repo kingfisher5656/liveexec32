@@ -811,6 +811,8 @@ int main(void) {
         __block BOOL completionInvoked = NO;
         __block pthread_t operationGuestThread = (pthread_t)0;
         __block pthread_t completionGuestThread = (pthread_t)0;
+        dispatch_semaphore_t completionSemaphore =
+            dispatch_semaphore_create(0);
         NSBlockOperation *operation =
             [[NSBlockOperation blockOperationWithBlock:^{
                 operationGuestThread = pthread_self();
@@ -825,12 +827,13 @@ int main(void) {
         [operation setCompletionBlock:^{
             completionGuestThread = pthread_self();
             completionInvoked = YES;
+            dispatch_semaphore_signal(completionSemaphore);
         }];
 
         /* NSOperationQueue must invoke this native block on a host worker
-         * which has no guest JIT TLS. The bridge serializes it through its
-         * dedicated registered guest callback pthread while this main guest
-         * thread waits, so dispatch_sync(main) would deadlock here. */
+         * which has no guest JIT TLS. The bridge hands it to a registered
+         * guest callback worker while this main guest thread waits, so
+         * dispatch_sync(main) would deadlock here. */
         __block pthread_t callbackGuestThread = (pthread_t)0;
         __block BOOL asyncOperationInvoked = NO;
         __block BOOL workerDispatchInvoked = NO;
@@ -841,7 +844,7 @@ int main(void) {
                 callbackGuestThread = pthread_self();
                 asyncOperationInvoked = YES;
                 /*
-                 * This callback runs on the registered native guest callback
+                 * This callback runs on a registered native guest callback
                  * pthread while the main guest thread is still inside the
                  * deferred waitUntilAllOperationsAreFinished SVC. Queueing
                  * work here makes that worker request a cooperative libdispatch
@@ -860,17 +863,27 @@ int main(void) {
         [queue addOperation:operation];
         [queue addOperation:asyncOperation];
         [queue waitUntilAllOperationsAreFinished];
+        const long completionWait = dispatch_semaphore_wait(
+            completionSemaphore,
+            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
         BOOL operationReusePassed =
-            operationInvoked && completionInvoked;
+            operationInvoked && completionWait == 0 && completionInvoked;
         printf("guest-block-operation-after-pool-drain: %s\n",
                operationReusePassed ? "PASS" : "FAIL");
         const BOOL asyncOperationPassed =
             asyncOperationInvoked &&
+            completionWait == 0 &&
+            operationGuestThread != (pthread_t)0 &&
+            callbackGuestThread != (pthread_t)0 &&
+            completionGuestThread != (pthread_t)0 &&
+            !pthread_equal(operationGuestThread, mainGuestThread) &&
             !pthread_equal(callbackGuestThread, mainGuestThread) &&
-            pthread_equal(callbackGuestThread, operationGuestThread) &&
-            pthread_equal(callbackGuestThread, completionGuestThread);
+            !pthread_equal(completionGuestThread, mainGuestThread);
         printf("guest-block-operation-queue-registered-worker: %s\n",
                asyncOperationPassed ? "PASS" : "FAIL");
+        if (completionWait == 0) {
+            dispatch_release(completionSemaphore);
+        }
         const long workerDispatchWait = dispatch_semaphore_wait(
             workerDispatchSemaphore,
             dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
@@ -886,6 +899,53 @@ int main(void) {
         BOOL operationLifetimePassed = operationProxyDeallocCount == 1;
         printf("guest-block-operation-proxy-balanced: %s\n",
                operationLifetimePassed ? "PASS" : "FAIL");
+
+        /* A blocked foreign-thread guest operation (e.g. long-lived DNS or
+         * network I/O on an NSOperationQueue) must not starve independent
+         * foreign-thread callbacks. */
+        dispatch_semaphore_t blockerEntered = dispatch_semaphore_create(0);
+        dispatch_semaphore_t blockerRelease = dispatch_semaphore_create(0);
+        dispatch_semaphore_t peerFinished = dispatch_semaphore_create(0);
+        __block pthread_t blockerThread = (pthread_t)0;
+        __block pthread_t peerThread = (pthread_t)0;
+        __block BOOL peerRanWhileBlocked = NO;
+        __block BOOL blockerReleasedCleanly = NO;
+        NSOperationQueue *blockerQueue = [NSOperationQueue new];
+        NSOperationQueue *peerQueue = [NSOperationQueue new];
+        [blockerQueue addOperationWithBlock:^{
+            blockerThread = pthread_self();
+            dispatch_semaphore_signal(blockerEntered);
+            blockerReleasedCleanly = dispatch_semaphore_wait(
+                blockerRelease,
+                dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+        }];
+        const long enteredWait = dispatch_semaphore_wait(
+            blockerEntered,
+            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        [peerQueue addOperationWithBlock:^{
+            peerThread = pthread_self();
+            peerRanWhileBlocked = YES;
+            dispatch_semaphore_signal(peerFinished);
+        }];
+        const long peerWait = dispatch_semaphore_wait(
+            peerFinished,
+            dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        dispatch_semaphore_signal(blockerRelease);
+        [blockerQueue waitUntilAllOperationsAreFinished];
+        [peerQueue waitUntilAllOperationsAreFinished];
+        const BOOL concurrentPoolPassed =
+            enteredWait == 0 && peerWait == 0 && peerRanWhileBlocked &&
+            blockerReleasedCleanly &&
+            blockerThread != (pthread_t)0 && peerThread != (pthread_t)0 &&
+            !pthread_equal(blockerThread, peerThread) &&
+            !pthread_equal(peerThread, mainGuestThread);
+        printf("guest-block-concurrent-pool-unblocked: %s\n",
+               concurrentPoolPassed ? "PASS" : "FAIL");
+        [blockerQueue release];
+        [peerQueue release];
+        dispatch_release(blockerEntered);
+        dispatch_release(blockerRelease);
+        dispatch_release(peerFinished);
 
         /* This is a guest Blocks-runtime ABI smoke test.  The two bridge
          * wrappers are exercised by application callbacks, not this direct
@@ -1078,7 +1138,7 @@ int main(void) {
             operationCoalescedFanoutPassed &&
             objectArgumentCopied && objectArgumentRoundTripPassed &&
             asyncOperationPassed && workerDispatchPassed &&
-            operationLifetimePassed &&
+            operationLifetimePassed && concurrentPoolPassed &&
             twoObjectsInvoked && signedIntReturnPassed &&
             signedCharReturnPassed && scalarPointerPassed &&
             rangeArgumentPassed && workerScalarPassed &&

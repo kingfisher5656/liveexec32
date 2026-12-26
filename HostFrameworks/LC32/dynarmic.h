@@ -270,18 +270,20 @@ bool Dynarmic_guest_host_call_quiescence_begin();
 void Dynarmic_guest_host_call_quiescence_end();
 
 // Foreign native threads cannot borrow any guest JIT. In native-thread bridge
-// mode they synchronously hand block work to one serialized registered guest
-// pthread instead.
+// mode they synchronously hand callback work to a pool of registered guest
+// pthreads instead.
 bool Dynarmic_submit_guest_block_callback(
     const LC32GuestBlockCallbackDescriptor *descriptor);
 bool Dynarmic_submit_guest_function_callback(
     const LC32GuestBlockCallbackDescriptor *descriptor);
+bool Dynarmic_submit_guest_audio_callback(
+    const LC32GuestBlockCallbackDescriptor *descriptor);
 bool Dynarmic_submit_guest_selector_callback(
     const LC32GuestBlockCallbackDescriptor *descriptor);
 bool Dynarmic_submit_guest_block_release(u32 guest_block);
-u32 LC32GuestCallbackExecutorSupported(u32 unused1, u32 unused2,
+u32 LC32GuestCallbackExecutorSupported(u32 requestedVersion, u32 unused2,
                                        u32 unused3);
-u32 LC32GuestCallbackExecutorCreationResult(u32 error, u32 unused1,
+u32 LC32GuestCallbackExecutorCreationResult(u32 error, u32 isDynamicWorker,
                                             u32 unused2);
 
 bool Dynarmic_nativeInitialize();

@@ -1,5 +1,6 @@
 #include "dynarmic_internal.h"
 #include <dispatch/dispatch.h>
+#include <unordered_set>
 
 std::atomic<int> guestStopSignal{SIGTRAP};
 std::atomic<int> pendingGuestFatalSignal{0};
@@ -374,21 +375,49 @@ enum class GuestCallbackExecutorState : uint8_t {
     Stopping,
 };
 
+enum class GuestCallbackClass : uint8_t {
+    General = 0, // Block invokes and Objective-C selectors
+    System = 1,  // Non-audio C callbacks and block releases
+    Audio = 2,   // AudioQueue callbacks (protected from non-audio starvation)
+};
+
+constexpr uint32_t kGuestCallbackProtocolLegacy = 1;
+constexpr uint32_t kGuestCallbackProtocolPool = 2;
+constexpr size_t kGuestCallbackMaxGeneralWorkers = 8;
+constexpr size_t kGuestCallbackMaxSystemWorkers = 10;
+constexpr size_t kGuestCallbackMaxTotalWorkers = 12;
+constexpr size_t kGuestCallbackWarmWorkers = 1;
+constexpr auto kGuestCallbackWorkerIdleTimeout = std::chrono::seconds(20);
+constexpr auto kGuestCallbackSpawnFailureBackoff =
+    std::chrono::milliseconds(200);
+
 struct GuestCallbackJob {
     LC32GuestBlockCallbackDescriptor descriptor = {};
+    GuestCallbackClass jobClass = GuestCallbackClass::General;
     bool delivered = false;
     bool completed = false;
     bool canceled = false;
     std::condition_variable condition;
 };
 
+struct GuestCallbackWorkerState {
+    std::shared_ptr<GuestCallbackJob> activeJob;
+    bool idle = false;
+};
+
 static std::mutex guestCallbackExecutorMutex;
 static std::condition_variable guestCallbackExecutorCondition;
 static std::deque<std::shared_ptr<GuestCallbackJob>> guestCallbackJobs;
-static std::shared_ptr<GuestCallbackJob> guestCallbackActiveJob;
+static std::unordered_map<gdb_thread_id_t, GuestCallbackWorkerState>
+    guestCallbackWorkers;
+static std::unordered_set<gdb_thread_id_t> guestCallbackRetiringWorkers;
 static GuestCallbackExecutorState guestCallbackExecutorState =
     GuestCallbackExecutorState::Unavailable;
-static gdb_thread_id_t guestCallbackExecutorThreadId;
+static uint32_t guestCallbackExecutorProtocol = 0;
+static gdb_thread_id_t guestCallbackSpawnerThreadId = 0;
+static bool guestCallbackSpawnInFlight = false;
+static size_t guestCallbackUnregisteredWorkers = 0;
+static std::chrono::steady_clock::time_point guestCallbackSpawnBackoffUntil{};
 static uint32_t guestCallbackNextIdentifier = 1;
 
 static void CancelQueuedGuestCallbacksLocked() {
@@ -400,20 +429,184 @@ static void CancelQueuedGuestCallbacksLocked() {
     guestCallbackJobs.clear();
 }
 
+struct GuestCallbackActiveCounts {
+    size_t general = 0;
+    size_t system = 0;
+    size_t audio = 0;
+    size_t idle = 0;
+
+    size_t totalActive() const { return general + system + audio; }
+};
+
+static GuestCallbackActiveCounts CountGuestCallbackWorkersLocked() {
+    GuestCallbackActiveCounts counts = {};
+    for(const auto &entry : guestCallbackWorkers) {
+        const GuestCallbackWorkerState &worker = entry.second;
+        if(worker.activeJob) {
+            switch(worker.activeJob->jobClass) {
+                case GuestCallbackClass::General:
+                    ++counts.general;
+                    break;
+                case GuestCallbackClass::System:
+                    ++counts.system;
+                    break;
+                case GuestCallbackClass::Audio:
+                    ++counts.audio;
+                    break;
+            }
+        } else if(worker.idle) {
+            ++counts.idle;
+        }
+    }
+    return counts;
+}
+
+static bool CanStartJobClassLocked(
+        GuestCallbackClass jobClass,
+        const GuestCallbackActiveCounts &counts) {
+    if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool) {
+        return counts.totalActive() == 0;
+    }
+    const size_t total = counts.totalActive();
+    if(total >= kGuestCallbackMaxTotalWorkers) return false;
+    switch(jobClass) {
+        case GuestCallbackClass::General:
+            return counts.general < kGuestCallbackMaxGeneralWorkers &&
+                (counts.general + counts.system) <
+                    kGuestCallbackMaxSystemWorkers;
+        case GuestCallbackClass::System:
+            return (counts.general + counts.system) <
+                kGuestCallbackMaxSystemWorkers;
+        case GuestCallbackClass::Audio:
+            return true;
+    }
+    return false;
+}
+
+static std::shared_ptr<GuestCallbackJob> PickEligibleJobLocked() {
+    if(guestCallbackJobs.empty()) return nullptr;
+    const GuestCallbackActiveCounts counts = CountGuestCallbackWorkersLocked();
+    if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool) {
+        if(counts.totalActive() != 0) return nullptr;
+        std::shared_ptr<GuestCallbackJob> job =
+            std::move(guestCallbackJobs.front());
+        guestCallbackJobs.pop_front();
+        return job;
+    }
+    static constexpr GuestCallbackClass kPriorityOrder[] = {
+        GuestCallbackClass::Audio,
+        GuestCallbackClass::System,
+        GuestCallbackClass::General,
+    };
+    for(GuestCallbackClass candidate : kPriorityOrder) {
+        if(!CanStartJobClassLocked(candidate, counts)) continue;
+        for(auto it = guestCallbackJobs.begin();
+                it != guestCallbackJobs.end(); ++it) {
+            if((*it)->jobClass == candidate) {
+                std::shared_ptr<GuestCallbackJob> job = std::move(*it);
+                guestCallbackJobs.erase(it);
+                return job;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool HasEligibleQueuedJobLocked() {
+    if(guestCallbackJobs.empty()) return false;
+    const GuestCallbackActiveCounts counts = CountGuestCallbackWorkersLocked();
+    for(const std::shared_ptr<GuestCallbackJob> &job : guestCallbackJobs) {
+        if(CanStartJobClassLocked(job->jobClass, counts)) return true;
+    }
+    return false;
+}
+
+static size_t CountEligibleQueuedDemandLocked(
+        const GuestCallbackActiveCounts &counts) {
+    if(guestCallbackJobs.empty()) return 0;
+    const size_t totalActive = counts.totalActive();
+    if(totalActive >= kGuestCallbackMaxTotalWorkers) return 0;
+    size_t queuedAudio = 0;
+    size_t queuedSystem = 0;
+    size_t queuedGeneral = 0;
+    for(const std::shared_ptr<GuestCallbackJob> &job : guestCallbackJobs) {
+        switch(job->jobClass) {
+            case GuestCallbackClass::Audio:
+                ++queuedAudio;
+                break;
+            case GuestCallbackClass::System:
+                ++queuedSystem;
+                break;
+            case GuestCallbackClass::General:
+                ++queuedGeneral;
+                break;
+        }
+    }
+    const size_t availTotal = kGuestCallbackMaxTotalWorkers - totalActive;
+    const size_t activeNonAudio = counts.general + counts.system;
+    const size_t availNonAudio = activeNonAudio < kGuestCallbackMaxSystemWorkers
+        ? (kGuestCallbackMaxSystemWorkers - activeNonAudio) : 0;
+    const size_t availGeneral = counts.general < kGuestCallbackMaxGeneralWorkers
+        ? (kGuestCallbackMaxGeneralWorkers - counts.general) : 0;
+
+    const size_t takeAudio = std::min(queuedAudio, availTotal);
+    const size_t remAfterAudio = availTotal - takeAudio;
+    const size_t takeSystem = std::min(
+        queuedSystem, std::min(remAfterAudio, availNonAudio));
+    const size_t remAfterSystem = remAfterAudio - takeSystem;
+    const size_t remNonAudio = availNonAudio - takeSystem;
+    const size_t takeGeneral = std::min(
+        queuedGeneral, std::min(remAfterSystem, std::min(remNonAudio, availGeneral)));
+    return takeAudio + takeSystem + takeGeneral;
+}
+
+static bool NeedsWorkerSpawnIgnoringBackoffLocked() {
+    if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool ||
+            guestCallbackExecutorState != GuestCallbackExecutorState::Ready ||
+            guestCallbackSpawnerThreadId == 0 ||
+            guestCallbackSpawnInFlight ||
+            nativeShutdownRequested.load(std::memory_order_acquire) ||
+            guestProcessExitRequested.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const size_t liveWorkers = guestCallbackWorkers.size();
+    if(liveWorkers + guestCallbackUnregisteredWorkers >=
+            kGuestCallbackMaxTotalWorkers) {
+        return false;
+    }
+    const GuestCallbackActiveCounts counts = CountGuestCallbackWorkersLocked();
+    const size_t eligibleDemand = CountEligibleQueuedDemandLocked(counts);
+    return eligibleDemand > (counts.idle + guestCallbackUnregisteredWorkers);
+}
+
+static bool ShouldSpawnWorkerLocked(
+        std::chrono::steady_clock::time_point now) {
+    return NeedsWorkerSpawnIgnoringBackoffLocked() &&
+        now >= guestCallbackSpawnBackoffUntil;
+}
+
 } // anonymous namespace
 
 void ResetGuestCallbackExecutor() {
     std::lock_guard<std::mutex> lock(
         guestCallbackExecutorMutex);
     CancelQueuedGuestCallbacksLocked();
-    if(guestCallbackActiveJob) {
-        guestCallbackActiveJob->canceled = true;
-        guestCallbackActiveJob->condition.notify_all();
-        guestCallbackActiveJob.reset();
+    for(auto &entry : guestCallbackWorkers) {
+        if(entry.second.activeJob) {
+            entry.second.activeJob->canceled = true;
+            entry.second.activeJob->condition.notify_all();
+            entry.second.activeJob.reset();
+        }
     }
+    guestCallbackWorkers.clear();
+    guestCallbackRetiringWorkers.clear();
     guestCallbackExecutorState =
         GuestCallbackExecutorState::Unavailable;
-    guestCallbackExecutorThreadId = 0;
+    guestCallbackExecutorProtocol = 0;
+    guestCallbackSpawnerThreadId = 0;
+    guestCallbackSpawnInFlight = false;
+    guestCallbackUnregisteredWorkers = 0;
+    guestCallbackSpawnBackoffUntil = {};
     guestCallbackNextIdentifier = 1;
     guestCallbackExecutorCondition.notify_all();
 }
@@ -441,20 +634,56 @@ void GuestCallbackExecutorThreadExited(
         gdb_thread_id_t threadId) {
     std::lock_guard<std::mutex> lock(
         guestCallbackExecutorMutex);
-    if(threadId != guestCallbackExecutorThreadId) return;
+    if(guestCallbackRetiringWorkers.erase(threadId) > 0) {
+        guestCallbackExecutorCondition.notify_all();
+        return;
+    }
+
+    if(threadId == guestCallbackSpawnerThreadId) {
+        const bool expected = guestCallbackExecutorState ==
+            GuestCallbackExecutorState::Stopping;
+        guestCallbackSpawnerThreadId = 0;
+        guestCallbackSpawnInFlight = false;
+        guestCallbackUnregisteredWorkers = 0;
+        if(expected || guestCallbackWorkers.empty()) {
+            CancelQueuedGuestCallbacksLocked();
+            guestCallbackExecutorState = expected
+                ? GuestCallbackExecutorState::Stopping
+                : GuestCallbackExecutorState::Failed;
+        }
+        guestCallbackExecutorCondition.notify_all();
+        if(!expected &&
+                !nativeShutdownRequested.load(
+                    std::memory_order_acquire) &&
+                !guestProcessExitRequested.load(
+                    std::memory_order_acquire)) {
+            fprintf(stderr,
+                "LC32: guest callback spawner thread exited unexpectedly\n");
+        }
+        return;
+    }
+
+    auto iterator = guestCallbackWorkers.find(threadId);
+    if(iterator == guestCallbackWorkers.end()) return;
 
     const bool expected = guestCallbackExecutorState ==
         GuestCallbackExecutorState::Stopping;
-    guestCallbackExecutorThreadId = 0;
-    if(guestCallbackActiveJob) {
-        guestCallbackActiveJob->canceled = true;
-        guestCallbackActiveJob->condition.notify_all();
-        guestCallbackActiveJob.reset();
+    std::shared_ptr<GuestCallbackJob> activeJob =
+        std::move(iterator->second.activeJob);
+    guestCallbackWorkers.erase(iterator);
+    if(activeJob) {
+        activeJob->canceled = true;
+        activeJob->condition.notify_all();
     }
-    CancelQueuedGuestCallbacksLocked();
-    guestCallbackExecutorState = expected
-        ? GuestCallbackExecutorState::Stopping
-        : GuestCallbackExecutorState::Failed;
+    if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool ||
+            (guestCallbackWorkers.empty() &&
+             guestCallbackSpawnerThreadId == 0 &&
+             guestCallbackUnregisteredWorkers == 0)) {
+        CancelQueuedGuestCallbacksLocked();
+        guestCallbackExecutorState = expected
+            ? GuestCallbackExecutorState::Stopping
+            : GuestCallbackExecutorState::Failed;
+    }
     guestCallbackExecutorCondition.notify_all();
     if(!expected &&
             !nativeShutdownRequested.load(
@@ -467,9 +696,11 @@ void GuestCallbackExecutorThreadExited(
 }
 
 static bool SubmitGuestCallback(
-        const LC32GuestBlockCallbackDescriptor &input) {
+        const LC32GuestBlockCallbackDescriptor &input,
+        GuestCallbackClass jobClass) {
     auto job = std::make_shared<GuestCallbackJob>();
     job->descriptor = input;
+    job->jobClass = jobClass;
 
     std::unique_lock<std::mutex> lock(
         guestCallbackExecutorMutex);
@@ -494,12 +725,18 @@ static bool SubmitGuestCallback(
                 std::memory_order_acquire)) {
         return false;
     }
+    if(guestCallbackExecutorProtocol == kGuestCallbackProtocolPool &&
+            guestCallbackWorkers.empty() &&
+            guestCallbackSpawnerThreadId == 0 &&
+            guestCallbackUnregisteredWorkers == 0) {
+        return false;
+    }
 
     uint32_t identifier = guestCallbackNextIdentifier++;
     if(identifier == 0) identifier = guestCallbackNextIdentifier++;
     job->descriptor.identifier = identifier;
     guestCallbackJobs.push_back(job);
-    guestCallbackExecutorCondition.notify_one();
+    guestCallbackExecutorCondition.notify_all();
     job->condition.wait(lock, [&] {
         return job->completed || job->canceled;
     });
@@ -513,38 +750,63 @@ static bool SubmitGuestCallback(
              LC32GuestBlockCallbackKindRelease);
 }
 
-u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor) {
-    if(!guestDescriptor || !NativeGuestThreadIsCurrent() ||
-            CurrentGuestThreadId() <= 1) {
-        return LC32GuestBlockCallbackWaitResultStop;
-    }
-
-    std::unique_lock<std::mutex> lock(
-        guestCallbackExecutorMutex);
+static u32 ServiceGuestCallbackSpawnerWaitLocked(
+        std::unique_lock<std::mutex> &lock) {
+    const gdb_thread_id_t threadId = CurrentGuestThreadId();
     if(guestCallbackExecutorState ==
             GuestCallbackExecutorState::Starting) {
-        guestCallbackExecutorThreadId = CurrentGuestThreadId();
+        guestCallbackSpawnerThreadId = threadId;
         guestCallbackExecutorState =
             GuestCallbackExecutorState::Ready;
         guestCallbackExecutorCondition.notify_all();
     } else if(guestCallbackExecutorState !=
                   GuestCallbackExecutorState::Ready ||
-              guestCallbackExecutorThreadId !=
-                  CurrentGuestThreadId()) {
+              guestCallbackSpawnerThreadId != threadId) {
         return LC32GuestBlockCallbackWaitResultStop;
     }
 
-    while(guestCallbackJobs.empty() &&
-            guestCallbackExecutorState ==
-                GuestCallbackExecutorState::Ready &&
-            !nativeShutdownRequested.load(
-                std::memory_order_acquire) &&
-            !guestProcessExitRequested.load(
-                std::memory_order_acquire)) {
-        guestCallbackExecutorCondition.wait(lock, [] {
-            return !guestCallbackJobs.empty() ||
+    for(;;) {
+        if(guestCallbackExecutorState !=
+                GuestCallbackExecutorState::Ready ||
+                guestCallbackSpawnerThreadId != threadId ||
+                nativeShutdownRequested.load(
+                    std::memory_order_acquire) ||
+                guestProcessExitRequested.load(
+                    std::memory_order_acquire)) {
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+
+        if(NativeThreadStatePauseRequestedForCurrent() ||
+                debuggerAllStopRequested.load(
+                    std::memory_order_acquire)) {
+            lock.unlock();
+            (void)NativeThreadStatePauseHostWaitIfNeeded();
+            (void)NativeDebuggerPauseHostWaitIfNeeded();
+            lock.lock();
+            if(GuestCallbackExecutorDebuggerStepPending()) {
+                return LC32GuestBlockCallbackWaitResultRetry;
+            }
+            continue;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if(ShouldSpawnWorkerLocked(now)) {
+            guestCallbackSpawnInFlight = true;
+            ++guestCallbackUnregisteredWorkers;
+            return LC32GuestBlockCallbackWaitResultSpawn;
+        }
+
+        const bool waitingForBackoff =
+            NeedsWorkerSpawnIgnoringBackoffLocked() &&
+            now < guestCallbackSpawnBackoffUntil;
+        const auto wakeupPred = [&] {
+            const bool demandReady = waitingForBackoff
+                ? ShouldSpawnWorkerLocked(std::chrono::steady_clock::now())
+                : NeedsWorkerSpawnIgnoringBackoffLocked();
+            return demandReady ||
                 guestCallbackExecutorState !=
                     GuestCallbackExecutorState::Ready ||
+                guestCallbackSpawnerThreadId != threadId ||
                 NativeThreadStatePauseRequestedForCurrent() ||
                 debuggerAllStopRequested.load(
                     std::memory_order_acquire) ||
@@ -552,35 +814,154 @@ u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor) {
                     std::memory_order_acquire) ||
                 guestProcessExitRequested.load(
                     std::memory_order_acquire);
-        });
-        if(!guestCallbackJobs.empty()) break;
+        };
+        if(waitingForBackoff) {
+            guestCallbackExecutorCondition.wait_until(
+                lock, guestCallbackSpawnBackoffUntil, wakeupPred);
+        } else {
+            guestCallbackExecutorCondition.wait(lock, wakeupPred);
+        }
+    }
+}
 
-        lock.unlock();
-        (void)NativeThreadStatePauseHostWaitIfNeeded();
-        const bool paused =
-            NativeDebuggerPauseHostWaitIfNeeded();
-        lock.lock();
-        if(paused && GuestCallbackExecutorDebuggerStepPending()) {
-            return LC32GuestBlockCallbackWaitResultRetry;
+u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor) {
+    if(!NativeGuestThreadIsCurrent() ||
+            CurrentGuestThreadId() <= 1) {
+        return LC32GuestBlockCallbackWaitResultStop;
+    }
+
+    std::unique_lock<std::mutex> lock(
+        guestCallbackExecutorMutex);
+    if(!guestDescriptor) {
+        if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool) {
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+        return ServiceGuestCallbackSpawnerWaitLocked(lock);
+    }
+
+    const gdb_thread_id_t threadId = CurrentGuestThreadId();
+    auto workerIt = guestCallbackWorkers.find(threadId);
+    if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool) {
+        if(guestCallbackExecutorState ==
+                GuestCallbackExecutorState::Starting &&
+                guestCallbackWorkers.empty()) {
+            workerIt = guestCallbackWorkers.emplace(
+                threadId, GuestCallbackWorkerState{}).first;
+            guestCallbackExecutorState =
+                GuestCallbackExecutorState::Ready;
+            guestCallbackExecutorCondition.notify_all();
+        } else if(guestCallbackExecutorState !=
+                      GuestCallbackExecutorState::Ready ||
+                  workerIt == guestCallbackWorkers.end()) {
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+    } else {
+        if(threadId == guestCallbackSpawnerThreadId ||
+                guestCallbackExecutorState !=
+                    GuestCallbackExecutorState::Ready) {
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+        if(workerIt == guestCallbackWorkers.end()) {
+            workerIt = guestCallbackWorkers.emplace(
+                threadId, GuestCallbackWorkerState{}).first;
+            if(guestCallbackUnregisteredWorkers > 0) {
+                --guestCallbackUnregisteredWorkers;
+            }
+            guestCallbackExecutorCondition.notify_all();
         }
     }
 
-    if(guestCallbackExecutorState !=
-            GuestCallbackExecutorState::Ready ||
-            nativeShutdownRequested.load(
-                std::memory_order_acquire) ||
-            guestProcessExitRequested.load(
-                std::memory_order_acquire)) {
+    if(workerIt->second.activeJob) {
+        std::shared_ptr<GuestCallbackJob> leaked =
+            std::move(workerIt->second.activeJob);
+        guestCallbackWorkers.erase(workerIt);
+        guestCallbackRetiringWorkers.insert(threadId);
+        leaked->canceled = true;
+        leaked->condition.notify_all();
+        guestCallbackExecutorCondition.notify_all();
         return LC32GuestBlockCallbackWaitResultStop;
     }
-    if(guestCallbackJobs.empty()) {
-        return LC32GuestBlockCallbackWaitResultRetry;
+
+    const auto idleDeadline =
+        std::chrono::steady_clock::now() + kGuestCallbackWorkerIdleTimeout;
+    std::shared_ptr<GuestCallbackJob> job;
+
+    for(;;) {
+        workerIt = guestCallbackWorkers.find(threadId);
+        if(workerIt == guestCallbackWorkers.end() ||
+                guestCallbackExecutorState !=
+                    GuestCallbackExecutorState::Ready ||
+                nativeShutdownRequested.load(
+                    std::memory_order_acquire) ||
+                guestProcessExitRequested.load(
+                    std::memory_order_acquire)) {
+            if(workerIt != guestCallbackWorkers.end()) {
+                guestCallbackWorkers.erase(workerIt);
+            }
+            guestCallbackRetiringWorkers.insert(threadId);
+            guestCallbackExecutorCondition.notify_all();
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+
+        if(NativeThreadStatePauseRequestedForCurrent() ||
+                debuggerAllStopRequested.load(
+                    std::memory_order_acquire)) {
+            if(workerIt->second.idle) {
+                workerIt->second.idle = false;
+                guestCallbackExecutorCondition.notify_all();
+            }
+            lock.unlock();
+            (void)NativeThreadStatePauseHostWaitIfNeeded();
+            (void)NativeDebuggerPauseHostWaitIfNeeded();
+            lock.lock();
+            if(GuestCallbackExecutorDebuggerStepPending()) {
+                return LC32GuestBlockCallbackWaitResultRetry;
+            }
+            continue;
+        }
+
+        job = PickEligibleJobLocked();
+        if(job) {
+            workerIt->second.idle = false;
+            workerIt->second.activeJob = job;
+            guestCallbackExecutorCondition.notify_all();
+            break;
+        }
+
+        const bool canRetire =
+            guestCallbackExecutorProtocol == kGuestCallbackProtocolPool &&
+            !NativeDebuggerActive() &&
+            guestCallbackWorkers.size() > kGuestCallbackWarmWorkers;
+        if(canRetire && std::chrono::steady_clock::now() >= idleDeadline) {
+            guestCallbackWorkers.erase(workerIt);
+            guestCallbackRetiringWorkers.insert(threadId);
+            guestCallbackExecutorCondition.notify_all();
+            return LC32GuestBlockCallbackWaitResultStop;
+        }
+
+        workerIt->second.idle = true;
+        const auto wakeupPred = [&] {
+            return HasEligibleQueuedJobLocked() ||
+                guestCallbackExecutorState !=
+                    GuestCallbackExecutorState::Ready ||
+                guestCallbackWorkers.find(threadId) ==
+                    guestCallbackWorkers.end() ||
+                NativeThreadStatePauseRequestedForCurrent() ||
+                debuggerAllStopRequested.load(
+                    std::memory_order_acquire) ||
+                nativeShutdownRequested.load(
+                    std::memory_order_acquire) ||
+                guestProcessExitRequested.load(
+                    std::memory_order_acquire);
+        };
+        if(canRetire) {
+            guestCallbackExecutorCondition.wait_until(
+                lock, idleDeadline, wakeupPred);
+        } else {
+            guestCallbackExecutorCondition.wait(lock, wakeupPred);
+        }
     }
 
-    std::shared_ptr<GuestCallbackJob> job =
-        guestCallbackJobs.front();
-    guestCallbackJobs.pop_front();
-    guestCallbackActiveJob = job;
     const LC32GuestBlockCallbackDescriptor descriptor =
         job->descriptor;
     lock.unlock();
@@ -593,7 +974,12 @@ u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor) {
         lock.lock();
         job->canceled = true;
         job->condition.notify_all();
-        guestCallbackActiveJob.reset();
+        auto it = guestCallbackWorkers.find(threadId);
+        if(it != guestCallbackWorkers.end() &&
+                it->second.activeJob == job) {
+            it->second.activeJob.reset();
+        }
+        guestCallbackExecutorCondition.notify_all();
         return LC32GuestBlockCallbackWaitResultRetry;
     }
     lock.lock();
@@ -604,17 +990,19 @@ u32 ServiceGuestCallbackExecutorWait(u32 guestDescriptor) {
 u32 ServiceGuestCallbackExecutorComplete(u32 identifier) {
     std::lock_guard<std::mutex> lock(
         guestCallbackExecutorMutex);
-    if(guestCallbackExecutorThreadId !=
-            CurrentGuestThreadId() ||
-            !guestCallbackActiveJob ||
-            guestCallbackActiveJob->descriptor.identifier !=
+    auto iterator = guestCallbackWorkers.find(CurrentGuestThreadId());
+    if(iterator == guestCallbackWorkers.end() ||
+            !iterator->second.activeJob ||
+            iterator->second.activeJob->descriptor.identifier !=
                 identifier) {
         return 0;
     }
 
-    guestCallbackActiveJob->completed = true;
-    guestCallbackActiveJob->condition.notify_all();
-    guestCallbackActiveJob.reset();
+    std::shared_ptr<GuestCallbackJob> job =
+        std::move(iterator->second.activeJob);
+    job->completed = true;
+    job->condition.notify_all();
+    guestCallbackExecutorCondition.notify_all();
     return guestCallbackExecutorState ==
                GuestCallbackExecutorState::Ready &&
            !nativeShutdownRequested.load(
@@ -636,7 +1024,7 @@ bool Dynarmic_submit_guest_block_callback(
             Dynarmic_guest_thread_is_registered()) {
         return false;
     }
-    return SubmitGuestCallback(*descriptor);
+    return SubmitGuestCallback(*descriptor, GuestCallbackClass::General);
 }
 
 bool Dynarmic_submit_guest_function_callback(
@@ -652,7 +1040,23 @@ bool Dynarmic_submit_guest_function_callback(
             Dynarmic_guest_thread_is_registered()) {
         return false;
     }
-    return SubmitGuestCallback(*descriptor);
+    return SubmitGuestCallback(*descriptor, GuestCallbackClass::System);
+}
+
+bool Dynarmic_submit_guest_audio_callback(
+        const LC32GuestBlockCallbackDescriptor *descriptor) {
+    if(descriptor == nullptr ||
+            descriptor->kind !=
+                LC32GuestBlockCallbackKindFunction ||
+            descriptor->resultKind !=
+                LC32GuestBlockValueVoid ||
+            descriptor->argumentCount == 0 ||
+            descriptor->argumentCount >
+                LC32_GUEST_BLOCK_CALLBACK_MAX_ARGUMENTS ||
+            Dynarmic_guest_thread_is_registered()) {
+        return false;
+    }
+    return SubmitGuestCallback(*descriptor, GuestCallbackClass::Audio);
 }
 
 bool Dynarmic_submit_guest_selector_callback(
@@ -668,7 +1072,7 @@ bool Dynarmic_submit_guest_selector_callback(
             Dynarmic_guest_thread_is_registered()) {
         return false;
     }
-    return SubmitGuestCallback(*descriptor);
+    return SubmitGuestCallback(*descriptor, GuestCallbackClass::General);
 }
 
 bool Dynarmic_submit_guest_block_release(u32 guestBlock) {
@@ -678,11 +1082,11 @@ bool Dynarmic_submit_guest_block_release(u32 guestBlock) {
     LC32GuestBlockCallbackDescriptor descriptor = {};
     descriptor.kind = LC32GuestBlockCallbackKindRelease;
     descriptor.guestBlock = guestBlock;
-    return SubmitGuestCallback(descriptor);
+    return SubmitGuestCallback(descriptor, GuestCallbackClass::System);
 }
 
 u32 LC32GuestCallbackExecutorSupported(
-        u32, u32, u32) {
+        u32 requestedVersion, u32, u32) {
     if(!NativeGuestThreadsEnabled() ||
             sharedHandle.guest_LC32InvokeGuestC == 0) {
         return 0;
@@ -703,15 +1107,45 @@ u32 LC32GuestCallbackExecutorSupported(
             GuestCallbackExecutorState::Unavailable) {
         return 0;
     }
+    guestCallbackExecutorProtocol =
+        requestedVersion >= kGuestCallbackProtocolPool
+            ? kGuestCallbackProtocolPool
+            : kGuestCallbackProtocolLegacy;
     guestCallbackExecutorState =
         GuestCallbackExecutorState::Starting;
-    return 1;
+    return guestCallbackExecutorProtocol;
 }
 
 u32 LC32GuestCallbackExecutorCreationResult(
-        u32 error, u32, u32) {
+        u32 error, u32 isDynamicWorker, u32) {
     std::lock_guard<std::mutex> lock(
         guestCallbackExecutorMutex);
+    if(isDynamicWorker != 0) {
+        if(guestCallbackExecutorProtocol != kGuestCallbackProtocolPool) {
+            return 0;
+        }
+        guestCallbackSpawnInFlight = false;
+        if(error != 0) {
+            if(guestCallbackUnregisteredWorkers > 0) {
+                --guestCallbackUnregisteredWorkers;
+            }
+            guestCallbackSpawnBackoffUntil =
+                std::chrono::steady_clock::now() +
+                kGuestCallbackSpawnFailureBackoff;
+            fprintf(stderr,
+                "LC32: guest callback worker pthread_create failed: %u (%s)\n",
+                error, strerror(static_cast<int>(error)));
+            if(guestCallbackWorkers.empty() &&
+                    guestCallbackUnregisteredWorkers == 0) {
+                CancelQueuedGuestCallbacksLocked();
+            }
+        } else {
+            guestCallbackSpawnBackoffUntil = {};
+        }
+        guestCallbackExecutorCondition.notify_all();
+        return error == 0;
+    }
+
     if(guestCallbackExecutorState !=
             GuestCallbackExecutorState::Starting) {
         return 0;

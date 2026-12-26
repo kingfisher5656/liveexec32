@@ -30,6 +30,7 @@ typedef enum LC32GuestBlockCallbackWaitResult {
     LC32GuestBlockCallbackWaitResultStop = 0,
     LC32GuestBlockCallbackWaitResultJob = 1,
     LC32GuestBlockCallbackWaitResultRetry = 2,
+    LC32GuestBlockCallbackWaitResultSpawn = 3,
 } LC32GuestBlockCallbackWaitResult;
 
 /*

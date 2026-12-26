@@ -1332,6 +1332,28 @@ static void *LC32GuestCallbackExecutorMain(
     return NULL;
 }
 
+static uint64_t LC32CallbackCreationResultFunction = 0;
+
+static void *LC32GuestCallbackSpawnerMain(
+        void *unused __attribute__((unused))) {
+    for(;;) {
+        const uint32_t waitResult = LC32GuestCallbackExecutorWait(NULL);
+        if(waitResult == LC32GuestBlockCallbackWaitResultStop) break;
+        if(waitResult == LC32GuestBlockCallbackWaitResultRetry) continue;
+        if(waitResult != LC32GuestBlockCallbackWaitResultSpawn) abort();
+
+        pthread_t worker;
+        const int result = pthread_create(
+            &worker, NULL, LC32GuestCallbackExecutorMain, NULL);
+        if(result == 0) {
+            pthread_detach(worker);
+        }
+        LC32InvokeHostCRet32(
+            LC32CallbackCreationResultFunction, (uint32_t)result, 1, 0);
+    }
+    return NULL;
+}
+
 static void LC32StartGuestCallbackExecutorIfSupported(void) {
     const uint64_t supportedFunction =
         LC32Dlsym("LC32GuestCallbackExecutorSupported", YES);
@@ -1340,14 +1362,21 @@ static void LC32StartGuestCallbackExecutorIfSupported(void) {
     LC32TypedGuestBlockCompletionFunction =
         LC32Dlsym("LC32CompleteTypedGuestBlock", YES);
     if(!supportedFunction || !creationResultFunction ||
-       !LC32TypedGuestBlockCompletionFunction ||
-       !LC32InvokeHostCRet32(supportedFunction, 0, 0, 0)) {
+       !LC32TypedGuestBlockCompletionFunction) {
+        return;
+    }
+    const uint32_t protocol =
+        LC32InvokeHostCRet32(supportedFunction, 2, 0, 0);
+    if(protocol == 0) {
         return;
     }
 
+    LC32CallbackCreationResultFunction = creationResultFunction;
     pthread_t thread;
-    const int result = pthread_create(
-        &thread, NULL, LC32GuestCallbackExecutorMain, NULL);
+    void *(*entry)(void *) = protocol >= 2
+        ? LC32GuestCallbackSpawnerMain
+        : LC32GuestCallbackExecutorMain;
+    const int result = pthread_create(&thread, NULL, entry, NULL);
     LC32InvokeHostCRet32(
         creationResultFunction, (uint32_t)result, 0, 0);
     if(result == 0) {
