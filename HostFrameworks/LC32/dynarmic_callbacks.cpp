@@ -621,6 +621,23 @@ public:
         return GuestCodeSpanMatches(0x116edbd0, shipped,
             sizeof(shipped) / sizeof(shipped[0]));
     }
+    /* Super Hexagon 1.3.0 (Adobe AIR 13, ARM, PIE at 0x11001000) Main.mainloop, shipped. */
+    static bool SuperHexagonMainloopCodeIntact() {
+        static const u32 shipped[] = {
+            0xeef1fa10, 0x4d850b5b, 0x4eb01b40, 0xee301b41,
+            0xed952b5f, 0xee321b01, 0xed851b5f, 0xed850b5b,
+            0xed958b57, 0xeeb41bc8, 0xeef1fa10, 0xba000035,
+            0xed950b59, 0xec510b11, 0xec532b10, 0xe3a0b000,
+            0xeb17b0fc, 0xec410b10, 0xe59f10e4, 0xed850b5f,
+            0xe79fa001, 0xeeb40bc8, 0xeef1fa10, 0xba000012,
+            0xee300b48, 0xed850b5f, 0xe59a0000, 0xe590117c,
+            0xe1a00005, 0xebfffc16, 0xe59a0000, 0xe5901180,
+            0xe1a00005, 0xebfffcee, 0xe59500bc, 0xe3500000,
+            0x0a000023, 0xe5901018, 0xe3510001, 0x0580b010,
+            0xed958b57, 0xed950b5f, 0xeaffffe9, 0xe59f0084};
+        return GuestCodeSpanMatches(0x112d3db0, shipped,
+            sizeof(shipped) / sizeof(shipped[0]));
+    }
     u32 SubstituteGuestCode(u32 vaddr, u32 word) {
         static const GuestCodeFix fixes[] = {
             /*
@@ -1150,6 +1167,56 @@ public:
              */
             {0x110bcc10, 0xf010e924, 0xd00d0fff, 0x20b6f242, 0xbf000fff,
              "ZombieSmash flushQueue:nil stops spinning at delay 0.0"},
+            /*
+             * Super Hexagon 1.3.0 (Adobe AIR 13, ARM, PIE at 0x11001000):
+             * Main.mainloop (0x2d3cd4) runs from flash.utils.Timer(4) inside
+             * AIR's 60 Hz CADisplayLink tick and accumulates integer-ms
+             * getTimer() deltas (16/17/17 ms) against _rate = 1000/60
+             * (16.666666666666668 ms):
+             *   if (_delta < _rate) return;
+             *   _delta = fmod(_delta, _rate * 10);
+             *   while (_delta >= _rate) { _delta -= _rate; update(); }
+             *   render();
+             * Whenever _delta wraps into [0, 0.667) (every ~22-30 s on a
+             * ~59.96 Hz ProMotion 60 Hz panel, or permanently on ~2/3 of
+             * launches at exact 60.000 Hz), every 16 ms tick fails
+             * _delta < _rate and skips render(), locking the game into a
+             * 40 FPS skip-every-3rd-frame burst for ~1.5 s (~25-30 frames).
+             * Add first-update hysteresis (10.0 ms entry threshold) while
+             * keeping exact _rate subtraction and _rate catch-up threshold
+             * on subsequent loop iterations, so signed _delta repays any
+             * sub-frame borrow on the next 17 ms tick with zero speed drift:
+             *   2d3db4 ldr r10, [pc, #0x128]   (replaces redundant vstrmi _last;
+             *                                   2d3dcc stores _last unconditionally;
+             *                                   APSR untouched for 2d3db8 vmovmi)
+             *   2d3dd0 vmov.f64 d8, #10.0      (first-update threshold = 10 ms)
+             *   2d3df8 vcmpe.f64 d0, d8        (compare fmod result vs 10 ms)
+             *   2d3e00 ldr r10, [pc, r10]      (uses preloaded literal offset)
+             *   2d3e04 vldr d8, [r5, #348]     (reload exact _rate; flags intact)
+             *   2d3e50 vldr d0, [r5, #380]     (reload _delta for back-edge)
+             *   2d3e54 vcmpe.f64 d0, d8        (compare _delta vs exact _rate)
+             */
+            {0x112d3db4, 0xeef1fa10, 0x4d850b5b, 0x4eb01b40, 0xe59fa128,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3dd0, 0xed850b5b, 0xed958b57, 0xeeb41bc8, 0xeeb28b04,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3df8, 0xec410b10, 0xe59f10e4, 0xed850b5f, 0xeeb40bc8,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3e00, 0xed850b5f, 0xe79fa001, 0xeeb40bc8, 0xe79fa00a,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3e04, 0xe79fa001, 0xeeb40bc8, 0xeef1fa10, 0xed958b57,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3e50, 0x0580b010, 0xed958b57, 0xed950b5f, 0xed950b5f,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
+            {0x112d3e54, 0xed958b57, 0xed950b5f, 0xeaffffe9, 0xeeb40bc8,
+             "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
+             SuperHexagonMainloopCodeIntact},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

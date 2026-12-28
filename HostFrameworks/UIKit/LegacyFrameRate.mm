@@ -20,15 +20,18 @@
 #import <OpenGLES/EAGL.h>
 #import <OpenGLES/ES2/gl.h>
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include "../LC32/lc32_profile.h"
 #include "../LC32/jit_launch.h"
+#include <algorithm>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <mutex>
 #include <stdlib.h>
 #include <unordered_map>
 #import "../LC32/host_selector_hooks.h"
+#import "LC32LegacyRotation.h"
 #include "../../include/LC32GameProfile.h"
 
 /* A no-op display link whose only job is to ask ProMotion for a high refresh
@@ -147,6 +150,89 @@ struct PresentKeyHash {
 std::mutex presentMutex;
 std::unordered_map<PresentKey, uint64_t, PresentKeyHash> presentDeadlines;
 
+/*
+ * Track guest CADisplayLink callbacks on the current thread so a single
+ * display-synchronized presentRenderbuffer: does not get double-paced by
+ * PaceGuestPresent (which would otherwise stay phase-shifted and sleep
+ * milliseconds per frame after any slow frame or stall).
+ */
+struct GuestDisplayLinkScope {
+    static constexpr size_t MaxTrackedKeys = 4;
+    CFTimeInterval timestamp;
+    CFTimeInterval targetTimestamp;
+    CFTimeInterval previousTimestamp;
+    PresentKey presented[MaxTrackedKeys];
+    size_t presentedCount = 0;
+    GuestDisplayLinkScope *previous = nullptr;
+
+    GuestDisplayLinkScope(CFTimeInterval ts, CFTimeInterval targetTs,
+                          CFTimeInterval prevTs);
+    ~GuestDisplayLinkScope();
+
+    bool ConsumeEligiblePresent(const PresentKey &key, double capRate) {
+        if(!(capRate > 0) || !(timestamp > 0) || !(targetTimestamp > timestamp))
+            return false;
+        const double minPeriod = (1.0 / capRate) - std::min(0.002, 0.25 / capRate);
+        if(targetTimestamp - timestamp < minPeriod) return false;
+        if(previousTimestamp > 0 &&
+                (timestamp <= previousTimestamp ||
+                    timestamp - previousTimestamp < minPeriod))
+            return false;
+        for(size_t i = 0; i < presentedCount; ++i) {
+            if(presented[i] == key) return false;
+        }
+        if(presentedCount >= MaxTrackedKeys) return false;
+        presented[presentedCount++] = key;
+        return true;
+    }
+};
+
+thread_local GuestDisplayLinkScope *currentGuestDisplayLinkScope = nullptr;
+
+GuestDisplayLinkScope::GuestDisplayLinkScope(CFTimeInterval ts,
+        CFTimeInterval targetTs, CFTimeInterval prevTs)
+    : timestamp(ts), targetTimestamp(targetTs), previousTimestamp(prevTs),
+      previous(currentGuestDisplayLinkScope) {
+    currentGuestDisplayLinkScope = this;
+}
+
+GuestDisplayLinkScope::~GuestDisplayLinkScope() {
+    currentGuestDisplayLinkScope = previous;
+}
+
+} // namespace
+
+@interface LC32FrameRateDisplayLinkRelay : NSObject {
+@public
+    id _target;
+    SEL _action;
+    CFTimeInterval _lastTimestamp;
+}
+- (void)tick:(CADisplayLink *)link;
+@end
+
+@implementation LC32FrameRateDisplayLinkRelay
+- (void)tick:(CADisplayLink *)link {
+    const CFTimeInterval ts = link.timestamp;
+    const CFTimeInterval targetTs = link.targetTimestamp;
+    const CFTimeInterval prevTs = _lastTimestamp;
+    if(ts > 0 && ts > prevTs) _lastTimestamp = ts;
+    GuestDisplayLinkScope scope(ts, targetTs, prevTs);
+    ((void (*)(id, SEL, CADisplayLink *))objc_msgSend)(_target, _action, link);
+}
+@end
+
+namespace {
+
+id WrapGuestFrameRateDisplayLinkTarget(id target, SEL *action) {
+    if(!target || !action || !*action) return target;
+    LC32FrameRateDisplayLinkRelay *relay = [LC32FrameRateDisplayLinkRelay new];
+    relay->_target = target;
+    relay->_action = *action;
+    *action = @selector(tick:);
+    return relay;
+}
+
 uint64_t NanosecondsToTicks(uint64_t nanoseconds) {
     static mach_timebase_info_data_t timebase = [] {
         mach_timebase_info_data_t info;
@@ -218,6 +304,12 @@ void PaceGuestPresent(EAGLContext *context) {
     {
         const std::lock_guard<std::mutex> lock(presentMutex);
         const uint64_t now = mach_absolute_time();
+        if(currentGuestDisplayLinkScope &&
+                currentGuestDisplayLinkScope->ConsumeEligiblePresent(key, rate)) {
+            if(presentDeadlines.size() > 64) presentDeadlines.clear();
+            presentDeadlines[key] = now + interval;
+            return;
+        }
         auto found = presentDeadlines.find(key);
         if(found == presentDeadlines.end()) {
             if(presentDeadlines.size() > 64) presentDeadlines.clear();
@@ -238,6 +330,7 @@ void PaceGuestPresent(EAGLContext *context) {
 } // namespace
 
 @interface CADisplayLink (LC32GuestFrameRate)
++ (CADisplayLink *)lc32_guestDisplayLinkWithTarget:(id)target selector:(SEL)action;
 - (void)lc32_guestSetFrameInterval:(NSInteger)interval;
 - (NSInteger)lc32_guestFrameInterval;
 - (void)lc32_guestSetPreferredFramesPerSecond:(NSInteger)rate;
@@ -248,6 +341,9 @@ void PaceGuestPresent(EAGLContext *context) {
 @implementation CADisplayLink (LC32GuestFrameRate)
 
 + (void)load {
+    LC32RegisterHostSelectorHook(object_getClass(self),
+        @selector(displayLinkWithTarget:selector:),
+        {@selector(lc32_guestDisplayLinkWithTarget:selector:), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(addToRunLoop:forMode:),
         {nullptr, GuestDisplayLinkAdded});
     LC32RegisterHostSelectorHook(self, @selector(setFrameInterval:),
@@ -260,6 +356,15 @@ void PaceGuestPresent(EAGLContext *context) {
         {@selector(lc32_guestPreferredFramesPerSecond), nullptr});
     LC32RegisterHostSelectorHook(self, @selector(duration),
         {@selector(lc32_guestDuration), nullptr});
+}
+
++ (CADisplayLink *)lc32_guestDisplayLinkWithTarget:(id)target selector:(SEL)action {
+    target = WrapGuestFrameRateDisplayLinkTarget(target, &action);
+    target = LC32LegacyStartupDisplayLinkTarget(target, &action);
+    const SEL original = @selector(displayLinkWithTarget:selector:);
+    using Factory = CADisplayLink *(*)(id, SEL, id, SEL);
+    return ((Factory)LC32NativeHostMethod(self, original))(
+        self, original, target, action);
 }
 
 - (void)lc32_guestSetFrameInterval:(NSInteger)interval {
