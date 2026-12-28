@@ -1217,6 +1217,25 @@ public:
             {0x112d3e54, 0xed958b57, 0xed950b5f, 0xeaffffe9, 0xeeb40bc8,
              "Super Hexagon mainloop uses first-update hysteresis to avoid 40 FPS bursts",
              SuperHexagonMainloopCodeIntact},
+            /*
+             * Land Air Sea Warfare HD 2.2 (armv7 Thumb, non-PIE at 0x1000):
+             * When Documents/settings.xml does not yet exist on first launch,
+             * InitializeGame (0x6dc58 -> 0xb6430 -> 0x2cddc) calls
+             * +[NSString stringWithContentsOfURL:encoding:error:] synchronously
+             * on the main thread during MainWindow.nib decoding for
+             * http://www.isotope244.com/list.html?install=true&product=35&source=i244-full.
+             * That URL redirects to HTTPS and stalls until NSURLConnection's
+             * 60 s default timeout, exceeding iOS's 20 s launch watchdog so
+             * the app is killed before settings.xml is ever written (crashing
+             * every launch). The only other caller of 0x2cddc (0xae720, the
+             * coupon button) synchronously fetches dead host
+             * http://www.isotope244order.com/getcpn.asp with the same 60 s
+             * main-thread hang. Replace the blx objc_msgSend at 0x2cea0 with
+             * "mov.w r0, #0" (0x0000f04f) so 0x2cddc releases its temporary
+             * NSString and takes its normal offline failure path at 0x2cf94.
+             */
+            {0x0002cea0, 0x9500940c, 0xefd4f09e, 0xf64f4605, 0x0000f04f,
+             "Land Air Sea Warfare HD skips dead synchronous install/coupon HTTP requests"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];
