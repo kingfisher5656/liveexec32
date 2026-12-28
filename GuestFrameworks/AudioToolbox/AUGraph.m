@@ -1,4 +1,5 @@
 #import <AudioToolbox/AudioToolbox.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,9 +21,17 @@ typedef struct LC32GraphInput {
     AURenderCallbackStruct callback;
 } LC32GraphInput;
 
+typedef struct LC32GraphRenderNotify {
+    struct LC32GraphRenderNotify *next;
+    AURenderCallback proc;
+    void *userData;
+} LC32GraphRenderNotify;
+
 struct OpaqueAUGraph {
     LC32GraphNode *nodes;
     LC32GraphInput *inputs;
+    LC32GraphRenderNotify *renderNotifies;
+    pthread_mutex_t notifyMutex;
     AUNode nextID;
     Boolean open, initialized, running;
 };
@@ -49,11 +58,41 @@ static OSStatus ApplyInput(AUGraph graph, LC32GraphInput *input) {
         scope, input->input, &input->callback, sizeof(input->callback));
 }
 
+static OSStatus AttachRenderNotifyToOutputs(AUGraph graph, AURenderCallback proc,
+        void *userData) {
+    for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
+        if(node->description.componentType != kAudioUnitType_Output || !node->unit)
+            continue;
+        OSStatus result = AudioUnitAddRenderNotify(node->unit, proc, userData);
+        if(result) {
+            for(LC32GraphNode *undo = graph->nodes; undo && undo != node; undo = undo->next) {
+                if(undo->description.componentType == kAudioUnitType_Output && undo->unit)
+                    AudioUnitRemoveRenderNotify(undo->unit, proc, userData);
+            }
+            return result;
+        }
+    }
+    return noErr;
+}
+
+static void DetachRenderNotifyFromOutputs(AUGraph graph, AURenderCallback proc,
+        void *userData) {
+    for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
+        if(node->description.componentType == kAudioUnitType_Output && node->unit)
+            AudioUnitRemoveRenderNotify(node->unit, proc, userData);
+    }
+}
+
 OSStatus NewAUGraph(AUGraph *outGraph) {
     if(!outGraph) return kAudio_ParamError;
-    *outGraph = calloc(1, sizeof(**outGraph));
-    if(!*outGraph) return kAudio_MemFullError;
-    (*outGraph)->nextID = 1;
+    AUGraph graph = calloc(1, sizeof(*graph));
+    if(!graph) return kAudio_MemFullError;
+    if(pthread_mutex_init(&graph->notifyMutex, NULL) != 0) {
+        free(graph);
+        return kAudio_MemFullError;
+    }
+    graph->nextID = 1;
+    *outGraph = graph;
     return noErr;
 }
 
@@ -68,6 +107,21 @@ OSStatus AUGraphAddNode(AUGraph graph, const AudioComponentDescription *descript
     if(graph->open) {
         OSStatus result = AudioComponentInstanceNew(component, &node->unit);
         if(result) { free(node); return result; }
+        if(description->componentType == kAudioUnitType_Output) {
+            pthread_mutex_lock(&graph->notifyMutex);
+            for(LC32GraphRenderNotify *notify = graph->renderNotifies;
+                    notify; notify = notify->next) {
+                result = AudioUnitAddRenderNotify(node->unit, notify->proc,
+                    notify->userData);
+                if(result) break;
+            }
+            pthread_mutex_unlock(&graph->notifyMutex);
+            if(result) {
+                AudioComponentInstanceDispose(node->unit);
+                free(node);
+                return result;
+            }
+        }
     }
     node->description = *description;
     node->id = graph->nextID++;
@@ -141,6 +195,48 @@ OSStatus AUGraphSetNodeInputCallback(AUGraph graph, AUNode destination, UInt32 i
     return SetInput(graph, &connection);
 }
 
+OSStatus AUGraphAddRenderNotify(AUGraph graph, AURenderCallback callback,
+        void *userData) {
+    if(!graph || !callback) return kAudio_ParamError;
+    LC32GraphRenderNotify *entry = calloc(1, sizeof(*entry));
+    if(!entry) return kAudio_MemFullError;
+    entry->proc = callback;
+    entry->userData = userData;
+    pthread_mutex_lock(&graph->notifyMutex);
+    if(graph->open) {
+        OSStatus result = AttachRenderNotifyToOutputs(graph, callback, userData);
+        if(result) {
+            pthread_mutex_unlock(&graph->notifyMutex);
+            free(entry);
+            return result;
+        }
+    }
+    LC32GraphRenderNotify **tail = &graph->renderNotifies;
+    while(*tail) tail = &(*tail)->next;
+    *tail = entry;
+    pthread_mutex_unlock(&graph->notifyMutex);
+    return noErr;
+}
+
+OSStatus AUGraphRemoveRenderNotify(AUGraph graph, AURenderCallback callback,
+        void *userData) {
+    if(!graph || !callback) return kAudio_ParamError;
+    pthread_mutex_lock(&graph->notifyMutex);
+    LC32GraphRenderNotify **cursor = &graph->renderNotifies;
+    while(*cursor && ((*cursor)->proc != callback || (*cursor)->userData != userData))
+        cursor = &(*cursor)->next;
+    if(!*cursor) {
+        pthread_mutex_unlock(&graph->notifyMutex);
+        return kAudio_ParamError;
+    }
+    LC32GraphRenderNotify *entry = *cursor;
+    if(graph->open) DetachRenderNotifyFromOutputs(graph, callback, userData);
+    *cursor = entry->next;
+    pthread_mutex_unlock(&graph->notifyMutex);
+    free(entry);
+    return noErr;
+}
+
 OSStatus AUGraphOpen(AUGraph graph) {
     if(!graph) return kAudio_ParamError;
     if(graph->open) return noErr;
@@ -154,6 +250,15 @@ OSStatus AUGraphOpen(AUGraph graph) {
             result = ApplyInput(graph, input);
             if(result) break;
         }
+    }
+    if(!result) {
+        pthread_mutex_lock(&graph->notifyMutex);
+        for(LC32GraphRenderNotify *notify = graph->renderNotifies;
+                notify; notify = notify->next) {
+            result = AttachRenderNotifyToOutputs(graph, notify->proc, notify->userData);
+            if(result) break;
+        }
+        pthread_mutex_unlock(&graph->notifyMutex);
     }
     if(result) {
         for(LC32GraphNode *node = graph->nodes; node; node = node->next) {
@@ -246,6 +351,11 @@ OSStatus DisposeAUGraph(AUGraph graph) {
     if(!graph) return kAudio_ParamError;
     OSStatus result = AUGraphClose(graph);
     if(result) return result;
+    while(graph->renderNotifies) {
+        LC32GraphRenderNotify *notify = graph->renderNotifies;
+        graph->renderNotifies = notify->next;
+        free(notify);
+    }
     while(graph->inputs) {
         LC32GraphInput *input = graph->inputs;
         graph->inputs = input->next;
@@ -256,6 +366,7 @@ OSStatus DisposeAUGraph(AUGraph graph) {
         graph->nodes = node->next;
         free(node);
     }
+    pthread_mutex_destroy(&graph->notifyMutex);
     free(graph);
     return noErr;
 }
