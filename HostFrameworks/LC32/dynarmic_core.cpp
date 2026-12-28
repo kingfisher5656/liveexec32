@@ -2331,8 +2331,9 @@ static const struct {
     {0x24, 0xe78b0108, ~0u},  // str r0, [r11, r8, lsl #2]
     {0x28, 0xe08f800a, ~0u},  // add r8, pc, r10       ; r8 = &count
     {0x2c, 0xe3a01000, ~0u},
-    {0x30, 0xe3a02014, ~0u},
-    {0x34, 0xe5980000, ~0u},  // ldr r0, [r8]
+    // +0x30 and +0x34 hold `mov r2, #20` (0xe3a02014) and `ldr r0, [r8]`
+    // (0xe5980000) in either order depending on compiler scheduling (e.g.
+    // Starfront iPhone vs Starfront HD); validated in XPlayerHostTableMatches.
     {0x38, 0xe79b0100, ~0u},
     {0x3c, 0xeb000000, 0xff000000u},  // bl memset
     {0x40, 0xe5980000, ~0u},
@@ -2367,7 +2368,7 @@ static const struct {
     u32 value;
 } XPlayerHostTablePatch[] = {
     {0x28, 0xe1a00000},  // nop: r8 keeps the index
-    {0x34, 0xe1a00008},  // mov r0, r8
+    // First count load at +0x30 or +0x34 is patched to `mov r0, r8` dynamically.
     {0x40, 0xe1a00008},
     {0x50, 0xe1a00008},
     {0x64, 0xe1a00008},
@@ -2376,13 +2377,25 @@ static const struct {
     {0xa0, 0xe58b0010},  // str r0, [r11, #16]    ; count = index + 1
 };
 
-static bool XPlayerHostTableMatches(u32 site) {
+static bool XPlayerHostTableMatches(u32 site, u32 *firstCountLoadOffset) {
     for (const auto &word : XPlayerHostTableSignature) {
         u32 value = 0;
         if (!ReadGuestCodeWord(site + word.offset, &value) ||
                 (value & word.mask) != word.value) {
             return false;
         }
+    }
+    u32 w30 = 0, w34 = 0;
+    if (!ReadGuestCodeWord(site + 0x30, &w30) ||
+            !ReadGuestCodeWord(site + 0x34, &w34)) {
+        return false;
+    }
+    if (w30 == 0xe3a02014u && w34 == 0xe5980000u) {
+        *firstCountLoadOffset = 0x34;
+    } else if (w30 == 0xe5980000u && w34 == 0xe3a02014u) {
+        *firstCountLoadOffset = 0x30;
+    } else {
+        return false;
     }
     // Literal pool: +0x00 loads +0xc4 (count, used at +0x04 with pc +0x0c),
     // +0x10 loads +0xc8 (table, used at +0x18 with pc +0x20), and +0x14 loads
@@ -2413,12 +2426,19 @@ void Dynarmic_apply_guest_code_fixups() {
     }
     for (u32 site = (start + 3) & ~3u; site + 0xd0 <= end; site += 4) {
         u32 first = 0;
+        u32 firstCountLoadOffset = 0;
         if (!ReadGuestCodeWord(site, &first) ||
                 first != XPlayerHostTableSignature[0].value ||
-                !XPlayerHostTableMatches(site)) {
+                !XPlayerHostTableMatches(site, &firstCountLoadOffset)) {
             continue;
         }
         bool patched = true;
+        const u32 movR0R8 = 0xe1a00008u;
+        if (DebuggerWritePhysicalMemory(site + firstCountLoadOffset,
+                sizeof(movR0R8),
+                reinterpret_cast<const char *>(&movR0R8)) != 0) {
+            patched = false;
+        }
         for (const auto &word : XPlayerHostTablePatch) {
             if (DebuggerWritePhysicalMemory(site + word.offset,
                     sizeof(word.value),

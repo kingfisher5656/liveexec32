@@ -711,6 +711,21 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
     assert(header->magic == MH_MAGIC && header->cputype == CPU_TYPE_ARM);
 
     /*
+     * LiveContainer's 64-bit patcher (or an external Mach-O patcher) converts
+     * MH_EXECUTE to MH_DYLIB so an app can be dlopen()'d. If a 32-bit guest
+     * main executable arrives with MH_DYLIB on disk, guest dyld/libobjc's
+     * _read_images enters objc_slow_paranoid_metadata_debug and aborts with
+     * "no main executable!", and non-PIE binaries would also miss the
+     * preferred-address mapping check below. Restore MH_EXECUTE in our private
+     * copy-on-write mapping before mapping segments.
+     */
+    if(!isDyld && header->filetype == MH_DYLIB) {
+        header->filetype = MH_EXECUTE;
+        fprintf(stderr,
+            "LC32: main executable had MH_DYLIB filetype; restoring MH_EXECUTE in memory\n");
+    }
+
+    /*
      * A non-PIE executable is linked for its preferred VM addresses and may
      * contain absolute pointers with no rebase records.  Sliding such an
      * image leaves (among other things) Objective-C class-list entries

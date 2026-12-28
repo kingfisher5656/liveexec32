@@ -743,16 +743,65 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
     LC32GuestSyncHostedStatusBarOrientation();
 }
 
+/* On modern scene-based iOS/iPadOS, -[UIApplication setStatusBarOrientation:]
+ * cannot change the scene's statusBarOrientation when the host disagrees (e.g.
+ * an iPad held upright or a scene whose statusBarOrientation differs from the
+ * guest's landscape side), yet UIKit still delivers
+ * application:didChangeStatusBarOrientation: every time it sees
+ * native != requested. Apps whose didChangeStatusBarOrientation: re-applies
+ * setStatusBarOrientation: (Starfront Collision HD's setOrientationHelper:)
+ * then spin at ~10 kHz on the main thread. On iPhone OS 2-12, setting the
+ * orientation that was already set was a no-op; suppress identical repeated
+ * native forwards while native statusBarOrientation has not changed. */
+static UIInterfaceOrientation LC32GuestLastForwardedStatusBarOrientation =
+    UIInterfaceOrientationUnknown;
+static UIInterfaceOrientation LC32GuestLastNativeStatusBarOrientation =
+    UIInterfaceOrientationUnknown;
+
+static bool LC32GuestShouldForwardStatusBarOrientation(
+        UIApplication *application, UIInterfaceOrientation orientation,
+        UIInterfaceOrientation *nativeOut) {
+    const SEL getSel = @selector(statusBarOrientation);
+    using GetOrientation = UIInterfaceOrientation (*)(id, SEL);
+    const UIInterfaceOrientation native =
+        ((GetOrientation)LC32NativeHostMethod(application, getSel))(
+            application, getSel);
+    if(nativeOut) *nativeOut = native;
+    if(orientation < UIInterfaceOrientationPortrait ||
+            orientation > UIInterfaceOrientationLandscapeLeft) {
+        return true;
+    }
+    if(orientation == LC32GuestLastForwardedStatusBarOrientation &&
+            native == LC32GuestLastNativeStatusBarOrientation) {
+        return false;
+    }
+    LC32GuestLastForwardedStatusBarOrientation = orientation;
+    LC32GuestLastNativeStatusBarOrientation = native;
+    return true;
+}
+
+static void LC32GuestFinishForwardStatusBarOrientation(
+        UIApplication *application) {
+    const SEL getSel = @selector(statusBarOrientation);
+    using GetOrientation = UIInterfaceOrientation (*)(id, SEL);
+    LC32GuestLastNativeStatusBarOrientation =
+        ((GetOrientation)LC32NativeHostMethod(application, getSel))(
+            application, getSel);
+}
+
 - (void)lc32_guestSetStatusBarOrientation:(UIInterfaceOrientation)orientation {
     if(LC32GuestKeepStatusBarOrientationCosmetic(orientation)) return;
     LC32GuestNoteRootlessStatusBarOrientation(orientation);
     // The side the game reads back is recorded above; only UIKit's own
     // setter moves to the main queue.
     void (^set)(void) = ^{
+        if(!LC32GuestShouldForwardStatusBarOrientation(
+                self, orientation, nullptr)) return;
         const SEL original = @selector(setStatusBarOrientation:);
         using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation);
         ((SetOrientation)LC32NativeHostMethod(self, original))(
             self, original, orientation);
+        LC32GuestFinishForwardStatusBarOrientation(self);
     };
     if(!LC32GuestStatusBarCallOnMainQueue(
             LC32GuestStatusBarOrientationGeneration, set)) set();
@@ -763,10 +812,13 @@ static void LC32GuestNoteRootlessStatusBarOrientation(
     if(LC32GuestKeepStatusBarOrientationCosmetic(orientation)) return;
     LC32GuestNoteRootlessStatusBarOrientation(orientation);
     void (^set)(void) = ^{
+        if(!LC32GuestShouldForwardStatusBarOrientation(
+                self, orientation, nullptr)) return;
         const SEL original = @selector(setStatusBarOrientation:animated:);
         using SetOrientation = void (*)(id, SEL, UIInterfaceOrientation, BOOL);
         ((SetOrientation)LC32NativeHostMethod(self, original))(
             self, original, orientation, animated);
+        LC32GuestFinishForwardStatusBarOrientation(self);
     };
     if(!LC32GuestStatusBarCallOnMainQueue(
             LC32GuestStatusBarOrientationGeneration, set)) set();

@@ -2034,6 +2034,36 @@ constexpr int64_t LC32PresentVerifyDelay = 250 * NSEC_PER_MSEC;
 const void *LC32PresentVerifyRetriesKey = &LC32PresentVerifyRetriesKey;
 const void *LC32MovieDismissedByAppKey = &LC32MovieDismissedByAppKey;
 __weak UIViewController *LC32LatestPresentedMovieController;
+__weak UIViewController *LC32DismissingMovieController;
+__weak UIViewController *LC32DismissingMoviePresenter;
+constexpr int LC32AutoLoadRetryLimit = 60;           // 60 x 50 ms = 3 s
+constexpr int64_t LC32AutoLoadRetryDelay = 50 * NSEC_PER_MSEC;
+
+/* Whether a previous MPMoviePlayerViewController dismissal is still running.
+ * While UIKit's legacy dismissal transition is in flight, UIWindowController
+ * retains the previous presenting controller (e.g. Starfront Collision HD's
+ * old MoviePlayer, which only unregisters from NSNotificationCenter in
+ * -dealloc). Auto-loading or presenting the next movie before that dismissal
+ * completes delivers PlaybackStateDidChange to the still-alive old MoviePlayer
+ * (which sees its own stopped player and marks the new movie finished) and
+ * collides with the active window transition. */
+bool LC32MovieDismissalInProgress(UIViewController *exclude) {
+    UIViewController *dismissing = LC32DismissingMovieController;
+    UIViewController *presenter = LC32DismissingMoviePresenter;
+    if(dismissing && dismissing != exclude &&
+            (dismissing.isBeingDismissed ||
+             dismissing.presentingViewController ||
+             dismissing.transitionCoordinator)) {
+        return true;
+    }
+    if(presenter && presenter != exclude &&
+            (presenter.transitionCoordinator ||
+             (dismissing && dismissing != exclude &&
+              presenter.presentedViewController == dismissing))) {
+        return true;
+    }
+    return false;
+}
 
 /* Whether the latest movie controller is still being presented (its
  * presentation animation has not completed). */
@@ -2207,6 +2237,21 @@ void LC32PresentMoviePlayerWhenAttached(UIViewController *presenter,
             (int)top.isBeingDismissed, (int)top.isBeingPresented,
             top.transitionCoordinator != nil);
     }
+    if(!previous &&
+            (LC32MovieDismissalInProgress(controller) ||
+             presenter.transitionCoordinator) &&
+            attempt < LC32PresentRetryLimit) {
+        if(attempt == 0) {
+            fprintf(stderr, "LC32: movie present waits for previous movie "
+                "dismissal\n");
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, LC32PresentRetryDelay),
+            dispatch_get_main_queue(), ^{
+                LC32PresentMoviePlayerWhenAttached(presenter, controller,
+                                                   attempt + 1);
+            });
+        return;
+    }
     if(!previous && attempt > 0) {
         fprintf(stderr, "LC32: movie presented after %d ms wait\n",
                 attempt * 50);
@@ -2238,6 +2283,47 @@ void LC32LegacyPresentMoviePlayerViewController(UIViewController *self,
     LC32PresentMoviePlayerWhenAttached(self, controller, 0);
 }
 
+void LC32AutoLoadMoviePlayerController(__weak id weakController, int attempt) {
+    id strongController = weakController;
+    if(!strongController) return;
+    id player = LC32MoviePlayerOfController(strongController);
+    // The app may already have stopped it (e.g. the previous movie's
+    // DidFinish handler); loading it now would present a dead movie.
+    if(!player || LC32MoviePlayerWasStopped(player) ||
+            objc_getAssociatedObject(player, LC32MoviePlayerPreparedKey)) return;
+    if(![player respondsToSelector:@selector(prepareToPlay)] ||
+       ![player respondsToSelector:@selector(loadState)]) return;
+    // MPMovieLoadStateUnknown: nobody has started loading it yet.
+    const NSUInteger loadState =
+        ((NSUInteger (*)(id, SEL))objc_msgSend)(player, @selector(loadState));
+    if(loadState != 0) return;
+    UIViewController *vc = [strongController isKindOfClass:UIViewController.class]
+        ? (UIViewController *)strongController : nil;
+    if(LC32MovieDismissalInProgress(vc) && attempt < LC32AutoLoadRetryLimit) {
+        if(attempt == 0) {
+            fprintf(stderr, "LC32: movie autoload waits for previous movie "
+                "dismissal\n");
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, LC32AutoLoadRetryDelay),
+            dispatch_get_main_queue(), ^{
+                LC32AutoLoadMoviePlayerController(weakController, attempt + 1);
+            });
+        return;
+    }
+    if(attempt > 0) {
+        fprintf(stderr, "LC32: movie autoload starts after %d ms wait\n",
+            attempt * 50);
+    }
+    // The old shouldAutoplay began playback as soon as the movie loaded;
+    // current players only honor it once something asks them to load.
+    const BOOL autoplay =
+        [player respondsToSelector:@selector(shouldAutoplay)] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(
+            player, @selector(shouldAutoplay));
+    ((void (*)(id, SEL))objc_msgSend)(player,
+        autoplay ? @selector(play) : @selector(prepareToPlay));
+}
+
 id LC32LegacyMoviePlayerViewControllerInit(id self, SEL cmd, NSURL *url) {
     id controller = ((id (*)(id, SEL, NSURL *))
         LC32OriginalMoviePlayerViewControllerInit)(self, cmd, url);
@@ -2250,25 +2336,7 @@ id LC32LegacyMoviePlayerViewControllerInit(id self, SEL cmd, NSURL *url) {
     }
     __weak id weakController = controller;
     dispatch_async(dispatch_get_main_queue(), ^{
-        id player = LC32MoviePlayerOfController(weakController);
-        // The app may already have stopped it (e.g. the previous movie's
-        // DidFinish handler); loading it now would present a dead movie.
-        if(LC32MoviePlayerWasStopped(player)) return;
-        if(![player respondsToSelector:@selector(prepareToPlay)] ||
-           ![player respondsToSelector:@selector(loadState)]) return;
-        // MPMovieLoadStateUnknown: nobody has started loading it yet.
-        const NSUInteger loadState =
-            ((NSUInteger (*)(id, SEL))objc_msgSend)(
-                player, @selector(loadState));
-        if(loadState != 0) return;
-        // The old shouldAutoplay began playback as soon as the movie loaded;
-        // current players only honor it once something asks them to load.
-        const BOOL autoplay =
-            [player respondsToSelector:@selector(shouldAutoplay)] &&
-            ((BOOL (*)(id, SEL))objc_msgSend)(
-                player, @selector(shouldAutoplay));
-        ((void (*)(id, SEL))objc_msgSend)(player,
-            autoplay ? @selector(play) : @selector(prepareToPlay));
+        LC32AutoLoadMoviePlayerController(weakController, 0);
     });
     return controller;
 }
@@ -2323,6 +2391,8 @@ void LC32LegacyDismissMoviePlayerViewController(UIViewController *self,
     id player = LC32MoviePlayerOfController(presented);
     // The app took it down; never present it again (LC32VerifyMoviePresented).
     if(presented) {
+        LC32DismissingMovieController = presented;
+        LC32DismissingMoviePresenter = self;
         objc_setAssociatedObject(presented, LC32MovieDismissedByAppKey, @YES,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
