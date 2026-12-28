@@ -10,6 +10,7 @@ extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void); // UIKit.mm
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 #include "crash_exception.h"
+#include "guest_mach_messages.h"
 #include <mach/mach_time.h>
 #include <mach/thread_switch.h>
 #include <map>
@@ -458,6 +459,7 @@ static uint64_t GuestAbortReasonCode(
 class DynarmicCallbacks32 final : public Dynarmic::A32::UserCallbacks {
 private:
     bool dumpingBacktrace = false;
+    GuestPendingMemoryFault pendingMemoryFault{};
     ~DynarmicCallbacks32() = default;
 
 public:
@@ -1288,6 +1290,45 @@ public:
         return true;
     }
 
+    bool TryQueueGuestBadAccessFault(
+            const char *operation, u32 address, u32 size, bool isWrite) {
+        if (dumpingBacktrace || !HasAnyGuestBadAccessExceptionPort()) {
+            return false;
+        }
+        const mach_port_t threadPort = CurrentGuestThreadPortForExceptions();
+        if (!GuestThreadHasBadAccessExceptionPort(threadPort)) {
+            return false;
+        }
+        pendingMemoryFault.active = true;
+        pendingMemoryFault.address = address;
+        pendingMemoryFault.size = size;
+        pendingMemoryFault.isWrite = isWrite;
+        pendingMemoryFault.kernCode = GuestRangeHasAnyMappedPage(address, size)
+            ? KERN_PROTECTION_FAILURE
+            : KERN_INVALID_ADDRESS;
+        pendingMemoryFault.operation = operation;
+        cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+        return true;
+    }
+
+    bool ConsumePendingMemoryFault(GuestPendingMemoryFault *fault) {
+        if (!pendingMemoryFault.active) {
+            return false;
+        }
+        if (fault != nullptr) {
+            *fault = pendingMemoryFault;
+        }
+        pendingMemoryFault = {};
+        return true;
+    }
+
+    void ReportUnhandledMemoryFault(const GuestPendingMemoryFault &fault) {
+        const char *op = fault.operation ? fault.operation : "MemoryAccess";
+        fprintf(stderr, "%s[%s->%s:%d]: vaddr=0x%x\n",
+            op, __FILE__, __func__, __LINE__, fault.address);
+        HandleBadMemoryAccess(op, fault.address);
+    }
+
     u8 MemoryRead8(u32 vaddr) override {
         if (u8 *direct = DirectGuestReadPointer<u8>(vaddr))
             return __atomic_load_n(direct, __ATOMIC_ACQUIRE);
@@ -1301,6 +1342,9 @@ public:
 #endif
             return value;
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryRead8", vaddr, 1, false)) {
+                return 0;
+            }
             fprintf(stderr, "MemoryRead8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryRead8", vaddr);
             return 0;
@@ -1317,6 +1361,9 @@ public:
 #endif
             return value;
         } else {
+            if (trace && TryQueueGuestBadAccessFault("MemoryRead16", vaddr, 2, false)) {
+                return 0;
+            }
             fprintf(stderr, "MemoryRead16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             // trace = tolerance bad mem access, else crash
             if(trace) {
@@ -1347,6 +1394,9 @@ public:
 #endif
             return value;
         } else {
+            if (trace && TryQueueGuestBadAccessFault("MemoryRead32", vaddr, 4, false)) {
+                return 0;
+            }
             fprintf(stderr, "MemoryRead32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             // trace = tolerance bad mem access, else crash
             if(trace) {
@@ -1378,6 +1428,9 @@ public:
 #endif
             return value;
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryRead64", vaddr, 8, false)) {
+                return 0;
+            }
             fprintf(stderr, "MemoryRead64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryRead64", vaddr);
             return 0;
@@ -1399,6 +1452,9 @@ public:
             printf("Trace: write08(0x%04x) = 0x%01x\n", vaddr, value);
 #endif
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryWrite8", vaddr, 1, true)) {
+                return;
+            }
             fprintf(stderr, "MemoryWrite8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWrite8", vaddr);
         }
@@ -1418,6 +1474,9 @@ public:
             printf("Trace: write16(0x%04x) = 0x%02x\n", vaddr, value);
 #endif
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryWrite16", vaddr, 2, true)) {
+                return;
+            }
             fprintf(stderr, "MemoryWrite16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWrite16", vaddr);
         }
@@ -1437,6 +1496,9 @@ public:
             printf("Trace: write32(0x%04x) = 0x%04x\n", vaddr, value);
 #endif
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryWrite32", vaddr, 4, true)) {
+                return;
+            }
             fprintf(stderr, "MemoryWrite32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWrite32", vaddr);
         }
@@ -1456,6 +1518,9 @@ public:
             printf("Trace: write64(0x%04x) = 0x%08llx\n", vaddr, value);
 #endif
         } else {
+            if (TryQueueGuestBadAccessFault("MemoryWrite64", vaddr, 8, true)) {
+                return;
+            }
             fprintf(stderr, "MemoryWrite64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWrite64", vaddr);
         }
@@ -1470,6 +1535,9 @@ public:
             compare_exchange_guest_memory_with_permissions(
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
+            if (TryQueueGuestBadAccessFault("MemoryWriteExclusive8", vaddr, 1, true)) {
+                return false;
+            }
             fprintf(stderr, "MemoryWriteExclusive8[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWriteExclusive8", vaddr);
         }
@@ -1485,6 +1553,9 @@ public:
             compare_exchange_guest_memory_with_permissions(
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
+            if (TryQueueGuestBadAccessFault("MemoryWriteExclusive16", vaddr, 2, true)) {
+                return false;
+            }
             fprintf(stderr, "MemoryWriteExclusive16[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWriteExclusive16", vaddr);
         }
@@ -1500,6 +1571,9 @@ public:
             compare_exchange_guest_memory_with_permissions(
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
+            if (TryQueueGuestBadAccessFault("MemoryWriteExclusive32", vaddr, 4, true)) {
+                return false;
+            }
             fprintf(stderr, "MemoryWriteExclusive32[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWriteExclusive32", vaddr);
         }
@@ -1515,6 +1589,9 @@ public:
             compare_exchange_guest_memory_with_permissions(
                 vaddr, value, expected);
         if (result == ExclusiveGuestWriteResult::Fault) {
+            if (TryQueueGuestBadAccessFault("MemoryWriteExclusive64", vaddr, 8, true)) {
+                return false;
+            }
             fprintf(stderr, "MemoryWriteExclusive64[%s->%s:%d]: vaddr=0x%x\n", __FILE__, __func__, __LINE__, vaddr);
             HandleBadMemoryAccess("MemoryWriteExclusive64", vaddr);
         }
@@ -3899,6 +3976,19 @@ void DynarmicCallbacks32BindJit(
 Dynarmic::A32::Jit *DynarmicCallbacks32Jit(
         DynarmicCallbacks32 *callbacks) {
     return callbacks != nullptr ? callbacks->cpu : nullptr;
+}
+
+bool DynarmicCallbacks32ConsumePendingMemoryFault(
+        DynarmicCallbacks32 *callbacks, GuestPendingMemoryFault *fault) {
+    return callbacks != nullptr &&
+        callbacks->ConsumePendingMemoryFault(fault);
+}
+
+void DynarmicCallbacks32ReportUnhandledMemoryFault(
+        DynarmicCallbacks32 *callbacks, const GuestPendingMemoryFault &fault) {
+    if (callbacks != nullptr) {
+        callbacks->ReportUnhandledMemoryFault(fault);
+    }
 }
 
 static Dynarmic::A32::UserCallbacks *CurrentUserCallbacks() {

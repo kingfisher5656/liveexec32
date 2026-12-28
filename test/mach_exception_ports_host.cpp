@@ -140,6 +140,104 @@ int main() {
         MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS && refs == 1);
     check("receive-right-intact", mach_port_get_refs(mach_task_self(), port,
         MACH_PORT_RIGHT_RECEIVE, &refs) == KERN_SUCCESS && refs == 1);
+
+    // Configured thread exception port round-trip (get -> set -> get -> clear).
+    {
+        static mach_port_t gTestThread = MACH_PORT_NULL;
+        static int gModeCalls = 0;
+        static bool gLastMode = false;
+        gTestThread = mach_thread_self();
+        ConfigureGuestExceptionPortHooks(
+            [](mach_port_t p) { return p == gTestThread; },
+            [](mach_port_t p, bool enabled) {
+                if(p == gTestThread) {
+                    ++gModeCalls;
+                    gLastMode = enabled;
+                }
+            });
+        alignas(4) unsigned char buf[512];
+        // Initial get -> count 0, msgh_size 0x1a8, MACH_MSGH_BITS_COMPLEX
+        std::memset(buf, 0, sizeof(buf));
+        struct {mach_msg_header_t head; NDR_record_t ndr; uint32_t mask;} tq = {};
+        tq.head.msgh_id = 3614;
+        tq.head.msgh_size = sizeof(tq);
+        tq.head.msgh_remote_port = gTestThread;
+        tq.ndr = NDR_record;
+        tq.mask = EXC_MASK_BAD_ACCESS;
+        std::memcpy(buf, &tq, sizeof(tq));
+        handled = HandleGuestExceptionPortMessage(
+            reinterpret_cast<mach_msg_header_t *>(buf), sizeof(tq), sizeof(buf), 0, &result);
+        const auto *hdr = reinterpret_cast<const mach_msg_header_t *>(buf);
+        uint32_t masksCnt = 99;
+        std::memcpy(&masksCnt, buf + 0x1a4, sizeof(masksCnt));
+        check("thread-get-empty", handled && result == MACH_MSG_SUCCESS &&
+            (hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 &&
+            hdr->msgh_size == 0x1a8 && masksCnt == 0);
+
+        // Set EXC_MASK_BAD_ACCESS -> KERN_SUCCESS, retains send right, enables mode
+        Request tr = {};
+        tr.head.msgh_id = 3613;
+        tr.head.msgh_size = sizeof(tr);
+        tr.head.msgh_remote_port = gTestThread;
+        tr.head.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+        tr.body.msgh_descriptor_count = 1;
+        tr.port.name = port;
+        tr.port.type = MACH_MSG_PORT_DESCRIPTOR;
+        tr.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+        tr.ndr = NDR_record;
+        tr.mask = EXC_MASK_BAD_ACCESS;
+        tr.behavior = EXCEPTION_DEFAULT;
+        tr.flavor = ARM_THREAD_STATE;
+        handled = HandleGuestExceptionPortMessage(&tr.head, sizeof(tr), sizeof(tr),
+            tr.head.msgh_bits, &result);
+        std::memcpy(&reply, &tr, sizeof(reply));
+        check("thread-set-bad-access", handled && result == MACH_MSG_SUCCESS &&
+            reply.RetCode == KERN_SUCCESS && gModeCalls == 1 && gLastMode &&
+            GuestThreadHasBadAccessExceptionPort(gTestThread));
+
+        // Get -> count 1, msgh_size 0x1a8 + 12, returns port + metadata
+        std::memset(buf, 0, sizeof(buf));
+        std::memcpy(buf, &tq, sizeof(tq));
+        handled = HandleGuestExceptionPortMessage(
+            reinterpret_cast<mach_msg_header_t *>(buf), sizeof(tq), sizeof(buf), 0, &result);
+        std::memcpy(&masksCnt, buf + 0x1a4, sizeof(masksCnt));
+        mach_msg_port_descriptor_t returnedPort = {};
+        std::memcpy(&returnedPort, buf + 0x1c, sizeof(returnedPort));
+        uint32_t tail[3] = {};
+        std::memcpy(tail, buf + 0x1a8, sizeof(tail));
+        check("thread-get-registered", handled && result == MACH_MSG_SUCCESS &&
+            hdr->msgh_size == 0x1a8 + 12 && masksCnt == 1 &&
+            returnedPort.name == port && tail[0] == EXC_MASK_BAD_ACCESS &&
+            tail[1] == EXCEPTION_DEFAULT && tail[2] == ARM_THREAD_STATE);
+        if(MACH_PORT_VALID(returnedPort.name)) {
+            mach_port_deallocate(mach_task_self(), returnedPort.name);
+        }
+
+        // Clear with MACH_PORT_NULL -> KERN_SUCCESS, disables mode, releases send right
+        tr = {};
+        tr.head.msgh_id = 3613;
+        tr.head.msgh_size = sizeof(tr);
+        tr.head.msgh_remote_port = gTestThread;
+        tr.head.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+        tr.body.msgh_descriptor_count = 1;
+        tr.port.name = MACH_PORT_NULL;
+        tr.port.type = MACH_MSG_PORT_DESCRIPTOR;
+        tr.port.disposition = MACH_MSG_TYPE_COPY_SEND;
+        tr.ndr = NDR_record;
+        tr.mask = EXC_MASK_BAD_ACCESS;
+        handled = HandleGuestExceptionPortMessage(&tr.head, sizeof(tr), sizeof(tr),
+            tr.head.msgh_bits, &result);
+        std::memcpy(&reply, &tr, sizeof(reply));
+        check("thread-clear-bad-access", handled && result == MACH_MSG_SUCCESS &&
+            reply.RetCode == KERN_SUCCESS && gModeCalls == 2 && !gLastMode &&
+            !GuestThreadHasBadAccessExceptionPort(gTestThread));
+        check("thread-send-right-released", mach_port_get_refs(mach_task_self(), port,
+            MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS && refs == 1);
+
+        ConfigureGuestExceptionPortHooks(nullptr, nullptr);
+        mach_port_deallocate(mach_task_self(), gTestThread);
+    }
+
     mach_port_deallocate(mach_task_self(), port);
     mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
     return failures ? 1 : 0;

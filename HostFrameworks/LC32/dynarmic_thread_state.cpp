@@ -1,4 +1,5 @@
 #include "dynarmic_internal.h"
+#include "guest_mach_messages.h"
 #include "guest_timers.h"
 
 NativeThreadStateSlot mainNativeThreadState;
@@ -1098,6 +1099,9 @@ void EnsureGuestThreadRegistry() {
         guestNextThreadSelfId = 1;
     }
     guestThreadRegistryInitialized = true;
+    ConfigureGuestExceptionPortHooks(
+        IsKnownNativeGuestThreadPort,
+        SetGuestThreadCheckHaltOnMemoryAccess);
     if (NativeGuestThreadsEnabled()) {
         nativeGuestThreadId = 1;
         fprintf(stderr,
@@ -1356,19 +1360,91 @@ kern_return_t CopyGuestTaskThreadPorts(
     return KERN_SUCCESS;
 }
 
+bool IsKnownNativeGuestThreadPort(mach_port_t target) {
+    if (!MACH_PORT_VALID(target) || !NativeGuestThreadsEnabled()) {
+        return false;
+    }
+    EnsureGuestThreadRegistry();
+    std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+    for (const GuestThreadContext &thread : guestThreads) {
+        if (thread.alive && thread.threadPort == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+mach_port_t CurrentGuestThreadPortForExceptions() {
+    if (!NativeGuestThreadsEnabled()) {
+        return MACH_PORT_NULL;
+    }
+    return GuestCurrentSyntheticThreadPort();
+}
+
+void SetGuestThreadCheckHaltOnMemoryAccess(
+        mach_port_t target, bool enabled) {
+    if (!MACH_PORT_VALID(target) || !NativeGuestThreadsEnabled()) {
+        return;
+    }
+    EnsureGuestThreadRegistry();
+    Dynarmic::A32::Jit *jit = nullptr;
+    NativeGuestJit *pinnedRuntime = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(guestThreadMutex);
+        for (const GuestThreadContext &thread : guestThreads) {
+            if (!thread.alive || thread.threadPort != target) {
+                continue;
+            }
+            if (thread.debuggerId == 1) {
+                jit = sharedHandle.cb != nullptr
+                    ? DynarmicCallbacks32Jit(sharedHandle.cb)
+                    : nullptr;
+            } else if (thread.nativeJit != nullptr &&
+                    PinNativeGuestJitForThreadState(thread.nativeJit)) {
+                pinnedRuntime = thread.nativeJit;
+                jit = pinnedRuntime->jit;
+            }
+            break;
+        }
+    }
+    if (jit != nullptr) {
+        jit->SetCheckHaltOnMemoryAccess(enabled);
+    }
+    UnpinNativeGuestJitForThreadState(pinnedRuntime);
+}
+
 kern_return_t CopyGuestThreadState(
         mach_port_t target, thread_state_flavor_t flavor,
         mach_msg_type_number_t capacity, u32 *state,
         mach_msg_type_number_t *count) {
     constexpr mach_msg_type_number_t ArmThreadStateWordCount = 17;
+    constexpr mach_msg_type_number_t ArmExceptionStateWordCount = 3;
+    const bool isExceptionFlavor = flavor == ARM_EXCEPTION_STATE;
+    const bool isThreadFlavor =
+        flavor == ARM_THREAD_STATE || flavor == ARM_THREAD_STATE32;
     if (!MACH_PORT_VALID(target) || state == nullptr || count == nullptr ||
-            (flavor != ARM_THREAD_STATE &&
-             flavor != ARM_THREAD_STATE32) ||
-            capacity < ArmThreadStateWordCount) {
+            (!isThreadFlavor && !isExceptionFlavor) ||
+            (isThreadFlavor && capacity < ArmThreadStateWordCount) ||
+            (isExceptionFlavor && capacity < ArmExceptionStateWordCount)) {
         return KERN_INVALID_ARGUMENT;
     }
 
+    if (CopyGuestExceptionThreadState(
+            target, flavor, capacity, state, count)) {
+        return KERN_SUCCESS;
+    }
+
     EnsureGuestThreadRegistry();
+    if (isExceptionFlavor) {
+        if (!IsKnownNativeGuestThreadPort(target)) {
+            return KERN_INVALID_ARGUMENT;
+        }
+        state[0] = 0;
+        state[1] = 0;
+        state[2] = 0;
+        *count = ArmExceptionStateWordCount;
+        return KERN_SUCCESS;
+    }
     context32 snapshot = {};
     bool found = false;
     bool workqueueActive = false;
@@ -1490,6 +1566,25 @@ kern_return_t CopyGuestThreadState(
     state[16] = snapshot.cpsr;
     *count = ArmThreadStateWordCount;
     return KERN_SUCCESS;
+}
+
+kern_return_t SetGuestThreadState(
+        mach_port_t target, thread_state_flavor_t flavor,
+        const u32 *state, mach_msg_type_number_t count) {
+    constexpr mach_msg_type_number_t ArmThreadStateWordCount = 17;
+    if (!MACH_PORT_VALID(target) || state == nullptr ||
+            (flavor != ARM_THREAD_STATE &&
+             flavor != ARM_THREAD_STATE32) ||
+            count != ArmThreadStateWordCount) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    if (SetGuestExceptionThreadState(target, flavor, state, count)) {
+        return KERN_SUCCESS;
+    }
+    if (!IsKnownNativeGuestThreadPort(target)) {
+        return KERN_INVALID_ARGUMENT;
+    }
+    return KERN_NOT_SUPPORTED;
 }
 
 static GuestThreadPolicyState &CooperativeWorkqueuePolicyLocked() {
@@ -2418,6 +2513,9 @@ bool NextGuestWorkqueueEvent(GuestWorkqueueDelivery &delivery,
                 delivery.event.ext[0] = 0;
                 delivery.event.ext[1] = header->msgh_size;
             } else if (result == MACH_MSG_SUCCESS) {
+                FinalizeReceivedGuestExceptionMessage(
+                    header, static_cast<mach_msg_size_t>(buffer.size()),
+                    result);
                 const size_t roundedMessageSize =
                     (static_cast<size_t>(header->msgh_size) + 3) & ~3u;
                 size_t receivedExtent = roundedMessageSize;

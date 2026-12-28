@@ -1,4 +1,5 @@
 #include "dynarmic_internal.h"
+#include "guest_mach_messages.h"
 #include "jit_launch.h"
 #include "jit_translations.h"
 
@@ -1453,6 +1454,7 @@ static NativeGuestJit *CreateNativeGuestJit(
     PooledNativeGuestJit parts;
     if (TakePooledNativeGuestJit(processorId, parts)) {
         parts.jit->Reset();
+        parts.jit->SetCheckHaltOnMemoryAccess(false);
         parts.jit->ClearCacheNow();
     } else if (!allowFreshBuild ||
             !BuildNativeGuestJitParts(
@@ -1741,6 +1743,7 @@ static void *RunNativeGuestThread(void *opaque) {
             start->debuggerId, 1);
         GuestCallbackExecutorThreadExited(
             start->debuggerId);
+        ClearGuestThreadExceptionPorts(leftoverPort);
         if (MACH_PORT_VALID(leftoverPort)) {
             (void)mach_port_destroy(
                 mach_task_self(), leftoverPort);
@@ -2489,6 +2492,7 @@ u32 GuestBsdthreadTerminate(
             threadPort, currentPort);
     }
     if (MACH_PORT_VALID(currentPort)) {
+        ClearGuestThreadExceptionPorts(currentPort);
         (void)mach_port_destroy(
             mach_task_self(), currentPort);
     }

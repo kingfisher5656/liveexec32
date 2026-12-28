@@ -4,6 +4,7 @@
 #include "dynarmic_internal.h"
 #include "darwin_file_syscalls.h"
 #include "guest_dispatch.h"
+#include "guest_mach_messages.h"
 #include "guest_timers.h"
 #include <dispatch/dispatch.h>
 
@@ -3337,6 +3338,38 @@ int Dynarmic_reg_1write_1c13_1c0_13(int value) {
  * Method:    emu_start
  * Signature: (JJ)I
  */
+static bool HandleGuestMemoryAbortHalt(
+        Dynarmic::A32::Jit *cpu, Dynarmic::HaltReason &reason) {
+    if (!Dynarmic::Has(reason, Dynarmic::HaltReason::MemoryAbort)) {
+        return false;
+    }
+    cpu->ClearHalt(Dynarmic::HaltReason::MemoryAbort);
+    reason = reason & ~Dynarmic::HaltReason::MemoryAbort;
+    GuestPendingMemoryFault fault{};
+    if (!DynarmicCallbacks32ConsumePendingMemoryFault(
+            threadHandle.cb, &fault)) {
+        return false;
+    }
+    uint32_t regs[16] = {};
+    memcpy(regs, cpu->Regs().data(), sizeof(regs));
+    uint32_t cpsr = cpu->Cpsr();
+    bool modified = false;
+    if (DeliverGuestBadAccessException(
+            CurrentGuestThreadPortForExceptions(),
+            regs, cpsr, fault.address, fault.isWrite, fault.kernCode,
+            &modified)) {
+        if (modified) {
+            memcpy(cpu->Regs().data(), regs, sizeof(regs));
+            cpu->SetCpsr(cpsr);
+            cpu->ClearExclusiveState();
+        }
+        return true;
+    }
+    DynarmicCallbacks32ReportUnhandledMemoryFault(threadHandle.cb, fault);
+    reason = LC32HaltReasonTrap;
+    return false;
+}
+
 Dynarmic::HaltReason Dynarmic_emu_1start(u32 pc) {
     Dynarmic::HaltReason reason;
     Dynarmic::A32::Jit *jit = threadHandle.jit;
@@ -3354,6 +3387,9 @@ Dynarmic::HaltReason Dynarmic_emu_1start(u32 pc) {
       for (;;) {
         reason = RunGuestJit(cpu);
         if (ConsumeNativeThreadStateHalt(reason) && !reason) {
+          continue;
+        }
+        if (HandleGuestMemoryAbortHalt(cpu, reason) && !reason) {
           continue;
         }
         if (Dynarmic::Has(
@@ -3435,6 +3471,9 @@ Dynarmic::HaltReason Dynarmic_emu_1resume() {
     for (;;) {
         reason = RunGuestJit(jit);
         if (ConsumeNativeThreadStateHalt(reason) && !reason) {
+            continue;
+        }
+        if (HandleGuestMemoryAbortHalt(jit, reason) && !reason) {
             continue;
         }
         if (Dynarmic::Has(
@@ -3520,6 +3559,12 @@ Dynarmic::HaltReason Dynarmic_emu_1step() {
             : StepGuestJit(jit);
         if (ConsumeNativeThreadStateHalt(reason) && !reason) {
             continue;
+        }
+        if (HandleGuestMemoryAbortHalt(jit, reason)) {
+            if (!reason || reason == Dynarmic::HaltReason::Step) {
+                reason = Dynarmic::HaltReason::Step;
+                break;
+            }
         }
         if (Dynarmic::Has(
                 reason, Dynarmic::HaltReason::CacheInvalidation)) {

@@ -339,6 +339,18 @@ void DynarmicCallbacks32BindJit(
     DynarmicCpsr *cpsr);
 Dynarmic::A32::Jit *DynarmicCallbacks32Jit(
     DynarmicCallbacks32 *callbacks);
+struct GuestPendingMemoryFault {
+    bool active = false;
+    u32 address = 0;
+    u32 size = 0;
+    bool isWrite = false;
+    kern_return_t kernCode = KERN_INVALID_ADDRESS;
+    const char *operation = nullptr;
+};
+bool DynarmicCallbacks32ConsumePendingMemoryFault(
+    DynarmicCallbacks32 *callbacks, GuestPendingMemoryFault *fault);
+void DynarmicCallbacks32ReportUnhandledMemoryFault(
+    DynarmicCallbacks32 *callbacks, const GuestPendingMemoryFault &fault);
 
 struct NativeGuestJit;
 struct GuestThreadContext;
@@ -398,6 +410,14 @@ kern_return_t CopyGuestThreadState(
     mach_port_t target, thread_state_flavor_t flavor,
     mach_msg_type_number_t capacity, u32 *state,
     mach_msg_type_number_t *count);
+kern_return_t SetGuestThreadState(
+    mach_port_t target, thread_state_flavor_t flavor,
+    const u32 *state, mach_msg_type_number_t count);
+bool IsKnownNativeGuestThreadPort(mach_port_t target);
+void SetGuestThreadCheckHaltOnMemoryAccess(
+    mach_port_t target, bool enabled);
+mach_port_t CurrentGuestThreadPortForExceptions();
+bool GuestRangeHasAnyMappedPage(u64 address, size_t size);
 kern_return_t ChangeGuestThreadSuspendCount(mach_port_t target, bool suspend);
 kern_return_t CopyGuestThreadInfo(
     mach_port_t target, thread_flavor_t flavor,

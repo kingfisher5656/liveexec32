@@ -1157,6 +1157,8 @@ guest_mach_msg_trap(u32 guest_msg,
                 if (rcv_size != 0 &&
                         probeResult != MACH_RCV_INTERRUPTED &&
                         probeResult != MACH_SEND_INTERRUPTED) {
+                    FinalizeReceivedGuestExceptionMessage(
+                        host_header, rcv_size, probeResult);
                     Dynarmic_mem_1write(
                         guest_msg, rcv_size, host_msg);
                 }
@@ -1191,6 +1193,8 @@ guest_mach_msg_trap(u32 guest_msg,
         }
         if (rcv_size != 0 && result != MACH_RCV_INTERRUPTED &&
                 result != MACH_SEND_INTERRUPTED) {
+            FinalizeReceivedGuestExceptionMessage(
+                host_header, rcv_size, result);
             Dynarmic_mem_1write(guest_msg, rcv_size, host_msg);
         }
         free(host_msg);
@@ -1218,6 +1222,30 @@ guest_mach_msg_trap(u32 guest_msg,
 
     // pre-process reply header
     const mach_msg_bits_t request_bits = host_header->msgh_bits;
+    if ((option & MACH_SEND_MSG) != 0 &&
+            IsGuestExceptionPassThroughMessage(host_header)) {
+        const bool nativeWorkqueueMayBlock =
+            NativeGuestWorkqueueIsCurrent() &&
+            (option & MACH_RCV_MSG) != 0 &&
+            ((option & MACH_RCV_TIMEOUT) == 0 || timeout != 0);
+        if (nativeWorkqueueMayBlock) {
+            NativeGuestWorkqueueHostBlockEnter();
+        }
+        result = debugger_aware_mach_msg(host_header, option, send_size,
+            rcv_size, rcv_name, timeout, notify);
+        if (nativeWorkqueueMayBlock) {
+            NativeGuestWorkqueueHostBlockExit();
+        }
+        if ((option & MACH_RCV_MSG) != 0 && rcv_size != 0 &&
+                result != MACH_RCV_INTERRUPTED &&
+                result != MACH_SEND_INTERRUPTED) {
+            FinalizeReceivedGuestExceptionMessage(
+                host_header, rcv_size, result);
+            Dynarmic_mem_1write(guest_msg, rcv_size, host_msg);
+        }
+        free(host_msg);
+        return result;
+    }
     host_header->msgh_bits &= 0xff;
     switch(host_header->msgh_id) {
         case 3403: { // mach_ports_register (libxpc's pre-fork hook)
@@ -2198,9 +2226,6 @@ guest_mach_msg_trap(u32 guest_msg,
             mach_msg_type_number_t stateCount = 0;
             auto *reply = reinterpret_cast<
                 ThreadGetStateReply32 *>(host_header);
-            constexpr mach_msg_size_t MinimumSuccessReplySize =
-                offsetof(ThreadGetStateReply32, old_state) +
-                17 * sizeof(reply->old_state[0]);
             if (send_size != sizeof(*request)) {
                 if (rcv_size < sizeof(mig_reply_error_t)) {
                     host_header->msgh_size = sizeof(mig_reply_error_t);
@@ -2220,16 +2245,26 @@ guest_mach_msg_trap(u32 guest_msg,
                 "capacity=%u\n",
                 host_header->msgh_request_port, request->flavor,
                 request->old_stateCnt);
+            const bool isExceptionFlavor =
+                request->flavor == ARM_EXCEPTION_STATE;
+            const bool isThreadFlavor =
+                request->flavor == ARM_THREAD_STATE ||
+                request->flavor == ARM_THREAD_STATE32;
+            const mach_msg_type_number_t minWords =
+                isExceptionFlavor ? 3 : 17;
+            const mach_msg_size_t minSuccessReplySize = static_cast<
+                mach_msg_size_t>(offsetof(
+                    ThreadGetStateReply32, old_state) +
+                    minWords * sizeof(reply->old_state[0]));
             const bool validStateRequest =
-                (request->flavor == ARM_THREAD_STATE ||
-                 request->flavor == ARM_THREAD_STATE32) &&
-                request->old_stateCnt >= 17 &&
+                (isThreadFlavor || isExceptionFlavor) &&
+                request->old_stateCnt >= minWords &&
                 request->old_stateCnt <=
                         sizeof(reply->old_state) /
                             sizeof(reply->old_state[0]);
             if (validStateRequest &&
-                    rcv_size < MinimumSuccessReplySize) {
-                host_header->msgh_size = MinimumSuccessReplySize;
+                    rcv_size < minSuccessReplySize) {
+                host_header->msgh_size = minSuccessReplySize;
                 result = MACH_RCV_TOO_LARGE;
                 break;
             }
@@ -2271,6 +2306,47 @@ guest_mach_msg_trap(u32 guest_msg,
             reply->RetCode = KERN_SUCCESS;
             reply->old_stateCnt = stateCount;
             host_header->msgh_size = replySize;
+            break;
+        }
+        case 3604: { // thread_set_state
+            struct __attribute__((packed, aligned(4)))
+                ThreadSetStateRequest32 {
+                mach_msg_header_t Head;
+                NDR_record_t NDR;
+                thread_state_flavor_t flavor;
+                mach_msg_type_number_t new_stateCnt;
+                u32 new_state[144];
+            };
+            static_assert(offsetof(
+                ThreadSetStateRequest32, new_state) == 40,
+                "unexpected 32-bit thread_set_state request layout");
+
+            if (rcv_size < sizeof(mig_reply_error_t)) {
+                host_header->msgh_size = sizeof(mig_reply_error_t);
+                result = MACH_RCV_TOO_LARGE;
+                break;
+            }
+            auto *request = reinterpret_cast<
+                ThreadSetStateRequest32 *>(host_header);
+            constexpr mach_msg_size_t HeaderSize =
+                offsetof(ThreadSetStateRequest32, new_state);
+            kern_return_t kr = MIG_BAD_ARGUMENTS;
+            if (send_size >= HeaderSize &&
+                    request->new_stateCnt <=
+                        sizeof(request->new_state) /
+                            sizeof(request->new_state[0]) &&
+                    send_size == HeaderSize +
+                        request->new_stateCnt * sizeof(request->new_state[0]) &&
+                    memcmp(&request->NDR, &NDR_record, sizeof(NDR_record)) == 0) {
+                kr = SetGuestThreadState(
+                    host_header->msgh_request_port,
+                    request->flavor, request->new_state,
+                    request->new_stateCnt);
+            }
+            auto *reply = reinterpret_cast<mig_reply_error_t *>(host_header);
+            reply->NDR = NDR_record;
+            reply->RetCode = kr;
+            host_header->msgh_size = sizeof(*reply);
             break;
         }
         case 3612: { // thread_info
@@ -2678,12 +2754,18 @@ guest_mach_msg_trap(u32 guest_msg,
             if ((option & MACH_RCV_MSG) != 0 && rcv_size != 0 &&
                     result != MACH_RCV_INTERRUPTED &&
                     result != MACH_SEND_INTERRUPTED) {
+                FinalizeReceivedGuestExceptionMessage(
+                    host_header, rcv_size, result);
                 Dynarmic_mem_1write(guest_msg, rcv_size, host_msg);
             }
             free(host_msg);
             return result;
         }
         default:
+            if (host_header->msgh_id >= 3613 &&
+                    host_header->msgh_id <= 3615) {
+                EnsureGuestThreadRegistry();
+            }
             if(HandleGuestExceptionPortMessage(host_header, send_size, rcv_size,
                     request_bits, &result)) break;
             if(HandleGuestSimpleMachMessage(host_header, send_size, rcv_size,

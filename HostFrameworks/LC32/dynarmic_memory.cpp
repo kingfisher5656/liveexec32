@@ -533,6 +533,26 @@ char *get_memory_page(u64 vaddr) {
     return (char *)page->addr;
 }
 
+bool GuestRangeHasAnyMappedPage(u64 address, size_t size) {
+    if (!GuestAddressRangeIsValid32(address, size) || size == 0) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(guestVmMutex);
+    khash_t(memory) *memory = sharedHandle.memory;
+    u64 page = address & ~DYN_PAGE_MASK;
+    const u64 end = address + size;
+    while (page < end) {
+        if (kh_get(memory, memory, page) != kh_end(memory)) {
+            return true;
+        }
+        if (page > UINT64_MAX - DYN_PAGE_SIZE) {
+            break;
+        }
+        page += DYN_PAGE_SIZE;
+    }
+    return false;
+}
+
 void *get_memory(u64 vaddr) {
     char *page = get_memory_page(vaddr);
     return page ? &page[vaddr & DYN_PAGE_MASK] : NULL;

@@ -3,9 +3,11 @@
 #include <mach/mig_errors.h>
 #include <mach/ndr.h>
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 
 /* Use raw iOS 10 requests so the libsystem_kernel trap fast paths cannot
  * bypass the RPC handlers under test. Only ports created here are mutated. */
@@ -380,15 +382,33 @@ static void test_exception_ports(void) {
             ARM_THREAD_STATE) == KERN_SUCCESS);
         thread_t thread = mach_thread_self();
         mach_msg_type_number_t count = EXC_TYPES_COUNT;
-        report("thread-exception-get-unsupported", thread_get_exception_ports(
+        report("thread-exception-get-initial-empty", thread_get_exception_ports(
             thread, EXC_MASK_BAD_ACCESS, masks, &count, ports, behaviors, flavors)
-            == KERN_NOT_SUPPORTED && count == EXC_TYPES_COUNT);
-        report("thread-exception-set-unsupported", thread_set_exception_ports(
+            == KERN_SUCCESS && count == 0);
+        report("thread-exception-set-wider-unsupported", thread_set_exception_ports(
+            thread, EXC_MASK_BAD_ACCESS | EXC_MASK_BAD_INSTRUCTION, port,
+            EXCEPTION_DEFAULT, ARM_THREAD_STATE) == KERN_NOT_SUPPORTED);
+        report("thread-exception-set-bad-access", thread_set_exception_ports(
             thread, EXC_MASK_BAD_ACCESS, port, EXCEPTION_DEFAULT, ARM_THREAD_STATE)
-            == KERN_NOT_SUPPORTED);
+            == KERN_SUCCESS);
+        count = EXC_TYPES_COUNT;
+        kr = thread_get_exception_ports(thread, EXC_MASK_BAD_ACCESS,
+            masks, &count, ports, behaviors, flavors);
+        report("thread-exception-get-roundtrip", kr == KERN_SUCCESS && count == 1 &&
+            masks[0] == EXC_MASK_BAD_ACCESS && ports[0] == port &&
+            behaviors[0] == EXCEPTION_DEFAULT && flavors[0] == ARM_THREAD_STATE);
+        if(kr == KERN_SUCCESS && count == 1 && MACH_PORT_VALID(ports[0])) {
+            mach_port_deallocate(mach_task_self(), ports[0]);
+        }
         report("thread-exception-swap-unsupported", thread_swap_exception_ports(
             thread, EXC_MASK_BAD_ACCESS, port, EXCEPTION_DEFAULT, ARM_THREAD_STATE,
             masks, &count, ports, behaviors, flavors) == KERN_NOT_SUPPORTED);
+        report("thread-exception-clear", thread_set_exception_ports(
+            thread, EXC_MASK_BAD_ACCESS, MACH_PORT_NULL, 0, 0) == KERN_SUCCESS);
+        count = EXC_TYPES_COUNT;
+        report("thread-exception-get-cleared", thread_get_exception_ports(
+            thread, EXC_MASK_BAD_ACCESS, masks, &count, ports, behaviors, flavors)
+            == KERN_SUCCESS && count == 0);
         mach_port_deallocate(mach_task_self(), thread);
         mach_port_urefs_t refs = 0;
         report("exception-send-right-intact", mach_port_get_refs(mach_task_self(),
@@ -398,10 +418,153 @@ static void test_exception_ports(void) {
     mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
 
+struct bad_access_server_ctx {
+    mach_port_t port;
+    thread_t target_thread;
+    uintptr_t guard_addr;
+    uint32_t *redirect_slot;
+    int saw_exception;
+    int saw_far_match;
+    int set_state_ok;
+};
+
+static void *bad_access_server_main(void *arg) {
+    struct bad_access_server_ctx *ctx = (struct bad_access_server_ctx *)arg;
+    struct __attribute__((packed, aligned(4))) {
+        mach_msg_header_t head;
+        mach_msg_body_t body;
+        mach_msg_port_descriptor_t thread;
+        mach_msg_port_descriptor_t task;
+        NDR_record_t ndr;
+        exception_type_t exception;
+        mach_msg_type_number_t codeCnt;
+        int32_t code[2];
+        mach_msg_trailer_t trailer;
+    } req;
+    memset(&req, 0, sizeof(req));
+    kern_return_t mr = mach_msg(&req.head,
+        MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_TIMEOUT,
+        0, sizeof(req), ctx->port, 5000, MACH_PORT_NULL);
+    if(mr != MACH_MSG_SUCCESS) return NULL;
+    if(req.head.msgh_id == 2401 &&
+       (req.head.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 &&
+       req.body.msgh_descriptor_count == 2 &&
+       req.thread.name == ctx->target_thread &&
+       req.task.name == mach_task_self() &&
+       req.exception == EXC_BAD_ACCESS &&
+       req.codeCnt == 2 && req.code[0] == KERN_PROTECTION_FAILURE &&
+       (uint32_t)req.code[1] == (uint32_t)ctx->guard_addr) {
+        ctx->saw_exception = 1;
+    }
+    arm_exception_state_t exc;
+    mach_msg_type_number_t exc_cnt = ARM_EXCEPTION_STATE_COUNT;
+    if(thread_get_state(req.thread.name, ARM_EXCEPTION_STATE,
+            (thread_state_t)&exc, &exc_cnt) == KERN_SUCCESS &&
+       exc_cnt == ARM_EXCEPTION_STATE_COUNT &&
+       exc.__far == (uint32_t)ctx->guard_addr) {
+        ctx->saw_far_match = 1;
+    }
+    arm_thread_state_t ts;
+    mach_msg_type_number_t ts_cnt = ARM_THREAD_STATE_COUNT;
+    kern_return_t reply_code = KERN_FAILURE;
+    if(ctx->saw_exception && ctx->saw_far_match &&
+       thread_get_state(req.thread.name, ARM_THREAD_STATE,
+            (thread_state_t)&ts, &ts_cnt) == KERN_SUCCESS &&
+       ts_cnt == ARM_THREAD_STATE_COUNT) {
+        /* Redirect whichever register holds guard_addr to redirect_slot. */
+        for(unsigned i = 0; i < 13; ++i) {
+            if(ts.__r[i] == (uint32_t)ctx->guard_addr) {
+                ts.__r[i] = (uint32_t)(uintptr_t)ctx->redirect_slot;
+            }
+        }
+        if(thread_set_state(req.thread.name, ARM_THREAD_STATE,
+                (thread_state_t)&ts, ts_cnt) == KERN_SUCCESS) {
+            ctx->set_state_ok = 1;
+            reply_code = KERN_SUCCESS;
+        }
+    }
+    mig_reply_error_t rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.Head.msgh_bits = MACH_MSGH_BITS(MACH_MSGH_BITS_REMOTE(req.head.msgh_bits), 0);
+    rep.Head.msgh_size = sizeof(rep);
+    rep.Head.msgh_remote_port = req.head.msgh_remote_port;
+    rep.Head.msgh_local_port = MACH_PORT_NULL;
+    rep.Head.msgh_id = req.head.msgh_id + 100;
+    rep.NDR = NDR_record;
+    rep.RetCode = reply_code;
+    (void)mach_msg(&rep.Head, MACH_SEND_MSG, sizeof(rep), 0,
+        MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+    if(MACH_PORT_VALID(req.thread.name)) {
+        (void)mach_port_deallocate(mach_task_self(), req.thread.name);
+    }
+    if(MACH_PORT_VALID(req.task.name)) {
+        (void)mach_port_deallocate(mach_task_self(), req.task.name);
+    }
+    return NULL;
+}
+
+__attribute__((noinline))
+static uint32_t read_faulting_word(volatile uint32_t *ptr) {
+    return *ptr;
+}
+
+static void test_bad_access_delivery(void) {
+    void *page = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    report("bad-access-mmap-prot-none", page != MAP_FAILED);
+    if(page == MAP_FAILED) return;
+
+    mach_port_t port = MACH_PORT_NULL;
+    kern_return_t kr = mach_port_allocate(mach_task_self(),
+        MACH_PORT_RIGHT_RECEIVE, &port);
+    if(kr == KERN_SUCCESS) {
+        kr = mach_port_insert_right(mach_task_self(), port, port,
+            MACH_MSG_TYPE_MAKE_SEND);
+    }
+    report("bad-access-port", kr == KERN_SUCCESS);
+    if(kr != KERN_SUCCESS) {
+        munmap(page, 4096);
+        return;
+    }
+
+    uint32_t redirect_value = 0x5A17C0DEu;
+    thread_t self = mach_thread_self();
+    struct bad_access_server_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.port = port;
+    ctx.target_thread = self;
+    ctx.guard_addr = (uintptr_t)page + 0x1f8;
+    ctx.redirect_slot = &redirect_value;
+
+    pthread_t server = 0;
+    int pcr = pthread_create(&server, NULL, bad_access_server_main, &ctx);
+    report("bad-access-server-thread", pcr == 0);
+    if(pcr == 0) {
+        kr = thread_set_exception_ports(self, EXC_MASK_BAD_ACCESS, port,
+            EXCEPTION_DEFAULT, ARM_THREAD_STATE);
+        report("bad-access-install-port", kr == KERN_SUCCESS);
+        uint32_t got = 0;
+        if(kr == KERN_SUCCESS) {
+            got = read_faulting_word((volatile uint32_t *)ctx.guard_addr);
+        }
+        pthread_join(server, NULL);
+        (void)thread_set_exception_ports(self, EXC_MASK_BAD_ACCESS,
+            MACH_PORT_NULL, 0, 0);
+        report("bad-access-saw-exception", ctx.saw_exception == 1);
+        report("bad-access-saw-far", ctx.saw_far_match == 1);
+        report("bad-access-set-state", ctx.set_state_ok == 1);
+        report("bad-access-recovered-value", got == redirect_value);
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    mach_port_deallocate(mach_task_self(), port);
+    mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    munmap(page, 4096);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_host_clock();
     test_exception_ports();
+    test_bad_access_delivery();
     mach_port_t receivePort = MACH_PORT_NULL, portSet = MACH_PORT_NULL;
     kern_return_t kr = call_port(3204, 1, MACH_PORT_RIGHT_RECEIVE,
         0, 0, &receivePort);
