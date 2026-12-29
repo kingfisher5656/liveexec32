@@ -47,6 +47,9 @@ extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 extern "C" void LC32UIKitRestoreClassicIPadWindowSize(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
+extern "C" bool LC32UIKitModernIPadRootKeepsPortrait(
+    UIWindow *window, UIViewController *controller,
+    UIInterfaceOrientation orientation);
 extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
     UIWindow *window, UIViewController *client, void (^rotate)(void));
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation side);
@@ -453,11 +456,24 @@ UIInterfaceOrientation WindowOrientation(UIWindow *window) {
         sel_registerName("interfaceOrientation"));
 }
 
+bool KeepsModernIPadRootPortrait(UIWindow *window, UIViewController *controller,
+        UIInterfaceOrientation orientation) {
+    if(!window || !controller || NativeRoot(window) != controller ||
+            NativePresented(controller)) return false;
+    Class cls = object_getClass(controller);
+    return RegisteredClass(cls) && UsesModernRotationPolicy(cls) &&
+        LC32UIKitModernIPadRootKeepsPortrait(window, controller, orientation);
+}
+
 void UpdateWindow(UIWindow *window, UIInterfaceOrientation orientation,
         bool initialOnly) {
     if(!pthread_main_np() || !startupFinished) return;
     UIViewController *controller = ControllerForWindow(window, true);
     if(!controller || !(OrientationBit(orientation) & DeclaredOrientations())) return;
+    if(KeepsModernIPadRootPortrait(window, controller, orientation)) {
+        if(WindowOrientation(window) == UIInterfaceOrientationPortrait) return;
+        orientation = UIInterfaceOrientationPortrait;
+    }
     UIView *view = NativeView(controller);
     if(!view || NativeWindow(view) != window) return;
     LC32LegacyRotationState *state = WindowState(window);
@@ -1510,7 +1526,23 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
 }
 - (void)lc32_updateToInterfaceOrientation:(UIInterfaceOrientation)orientation
         duration:(NSTimeInterval)duration force:(BOOL)force {
-    const bool keptSide = KeepsClassicIPadLandscapeSide(self, orientation);
+    const bool keptPortrait = KeepsModernIPadRootPortrait(
+        self, NativeRoot(self), orientation);
+    if(keptPortrait) {
+        static int remaining = 10;
+        if(remaining > 0) {
+            remaining--;
+            fprintf(stderr, "LC32: modern iPad root %s keeps portrait "
+                "(asked for %ld, scene %ld)\n",
+                object_getClassName(NativeRoot(self)),
+                (long)orientation, (long)self.windowScene.interfaceOrientation);
+        }
+        orientation = UIInterfaceOrientationPortrait;
+        duration = 0;
+        force = YES;
+    }
+    const bool keptSide = !keptPortrait &&
+        KeepsClassicIPadLandscapeSide(self, orientation);
     if(keptSide) {
         static int remaining = 10;
         if(remaining > 0) {
@@ -1576,11 +1608,11 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
 - (void)lc32_setRotatableClient:(UIViewController *)client
         toOrientation:(UIInterfaceOrientation)orientation updateStatusBar:(BOOL)updateStatusBar
         duration:(NSTimeInterval)duration force:(BOOL)force isRotating:(BOOL)rotating {
-    // The same scene re-sync also comes without a metrics update: when a
-    // window above the game goes away (Prince of Persia Classic HD's Game
-    // Center alert), the game window becomes key again and UIKit turns its
-    // root to the scene's side. Keep the landscape side here too.
-    if(client && client == ControllerForWindow(self, true) &&
+    if(client && KeepsModernIPadRootPortrait(self, client, orientation)) {
+        orientation = UIInterfaceOrientationPortrait;
+        duration = 0;
+        force = YES;
+    } else if(client && client == ControllerForWindow(self, true) &&
             KeepsClassicIPadLandscapeSide(self, orientation)) {
         static int remaining = 10;
         if(remaining > 0) {
@@ -1750,8 +1782,11 @@ void AdoptRootSwallowedByGuestWindow(UIWindow *window, UIViewController *root) {
         checkForDismissal:(BOOL)check isRotationDisabled:(BOOL *)disabled {
     BOOL allowed = [self lc32_shouldAutorotateToInterfaceOrientation:orientation
         checkForDismissal:check isRotationDisabled:disabled];
+    if(!allowed) return NO;
+    if(KeepsModernIPadRootPortrait(self, NativeRoot(self), orientation))
+        return NO;
     UIViewController *controller = ControllerForWindow(self);
-    if(!allowed || !controller) return allowed;
+    if(!controller) return allowed;
     return QueryRotation(self, controller, orientation);
 }
 

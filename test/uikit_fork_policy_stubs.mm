@@ -39,6 +39,10 @@ extern "C" long LC32UIKitGuestRootlessStatusBarSide(void) { return 0; }
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void) {
     return 0;
 }
+extern "C" bool LC32UIKitModernIPadRootKeepsPortrait(
+        UIWindow *, UIViewController *, UIInterfaceOrientation) {
+    return false;
+}
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void) { return 0; }
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation) {}
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *) { return false; }

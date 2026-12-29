@@ -1236,6 +1236,24 @@ public:
              */
             {0x0002cea0, 0x9500940c, 0xefd4f09e, 0xf64f4605, 0x0000f04f,
              "Land Air Sea Warfare HD skips dead synchronous install/coupon HTTP requests"},
+            /*
+             * Machines at War 3 1.0 (armv7 Thumb, PIE at 0x11001000):
+             * Same Isotope 244 synchronous URL helper (0xe83b4) as Land Air Sea
+             * Warfare HD. During applicationDidFinishLaunching: ->
+             * setRootViewController: -> -[EAGLView layoutSubviews], 0xd99f8
+             * calls 0xe83b4 synchronously on the main thread for
+             * http://www.isotope244.com/list.html?..., stalling in
+             * +[NSString stringWithContentsOfURL:encoding:error:] until iOS's
+             * 20 s launch watchdog kills the app. The only other caller of
+             * 0xe83b4 (0xd2f14) synchronously fetches dead host
+             * http://www.isotope244order.com/getcpn.asp (the background
+             * metrics.html and notify- threads use separate helpers at 0xe81d4
+             * and 0xe85e8). Replace the blx objc_msgSend at 0x110e8478 with
+             * "mov.w r0, #0" (0x0000f04f) so 0xe83b4 releases its temporary
+             * NSString and takes its normal offline failure path at 0xe856c.
+             */
+            {0x110e8478, 0x9500940c, 0xec96f03d, 0xf6454605, 0x0000f04f,
+             "Machines at War 3 skips dead synchronous install/coupon HTTP requests"},
         };
         constexpr size_t fixCount = sizeof(fixes) / sizeof(fixes[0]);
         static std::atomic<bool> logged[fixCount];

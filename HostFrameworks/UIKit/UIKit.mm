@@ -5985,6 +5985,81 @@ static bool LC32LegacyRootControllerTurnsLandscape(
         LC32PhoneCanvasHasLockedPortraitGLRoot(contentView, true));
 }
 
+static char LC32ModernIPadRootConstantPolicyKey;
+
+/* On iPadOS, a multitasking host ignores -shouldAutorotate and
+ * -supportedInterfaceOrientations on SDK 6-7 guest root controllers, rotating
+ * portrait-locked OpenGL renderers sideways (e.g. Machines at War 3, whose
+ * MainViewController returns constant NO / 0 while EAGLView allocates a
+ * portrait 768x1024 drawable and rotates its own projection from UIDevice).
+ * Keep such a constant-policy root in portrait when the guest's effective
+ * plist policy permits portrait and the controller's constant policy excludes
+ * the requested orientation. Cached per guest class; non-constant (dynamic)
+ * policies are left untouched. */
+extern "C" bool LC32UIKitModernIPadRootKeepsPortrait(
+        UIWindow *window, UIViewController *controller,
+        UIInterfaceOrientation orientation) {
+#if LC32_UIKIT_COMPATIBILITY
+    if(!pthread_main_np() || !window || !controller ||
+            orientation == UIInterfaceOrientationPortrait ||
+            !LC32MaskForInterfaceOrientation(orientation))
+        return false;
+    const uint32_t sdk = LC32GetGuestExecutableSDKVersion();
+    if(sdk < 0x60000 || sdk >= 0x80000 ||
+            !LC32NativeLegacyRotationEnabled() ||
+            LC32IsKeyboardWindow(window))
+        return false;
+    const LC32LegacyCanvasPolicy &canvas = LC32GuestLegacyCanvasPolicy();
+    if(!canvas.padHost || canvas.phoneCanvasHost) return false;
+    if(!LC32ObjectUsesGuestClass(controller)) return false;
+    const UIInterfaceOrientationMask declared =
+        LC32GuestInterfacePolicy().declaredOrientations;
+    if(!(declared & UIInterfaceOrientationMaskPortrait)) return false;
+
+    const Class cls = object_getClass(controller);
+    NSNumber *cached = objc_getAssociatedObject(
+        (id)cls, &LC32ModernIPadRootConstantPolicyKey);
+    long long policyValue = -1;
+    if(cached) {
+        policyValue = cached.longLongValue;
+    } else {
+        if(LC32SuppressGuestOrientationQuery ||
+                !Dynarmic_guest_thread_is_registered())
+            return false;
+        const SEL supportedSel = @selector(supportedInterfaceOrientations);
+        const SEL shouldSel = @selector(shouldAutorotate);
+        u32 constant = 0;
+        if(LC32GuestClassHierarchyDefinesSelector(cls, supportedSel)) {
+            if(LC32GuestMethodReturnsConstant(cls, supportedSel, constant)) {
+                if(constant == 0) {
+                    policyValue = 0;
+                } else if(constant & UIInterfaceOrientationMaskPortrait) {
+                    policyValue = (long long)constant;
+                }
+            }
+        } else if((declared & ~UIInterfaceOrientationMaskPortrait) == 0 &&
+                LC32GuestClassHierarchyDefinesSelector(cls, shouldSel) &&
+                LC32GuestMethodReturnsConstant(cls, shouldSel, constant) &&
+                constant == 0) {
+            policyValue = 0;
+        }
+        objc_setAssociatedObject((id)cls,
+            &LC32ModernIPadRootConstantPolicyKey, @(policyValue),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if(policyValue < 0) return false;
+    if(policyValue == 0) return true;
+    const UIInterfaceOrientationMask mask =
+        (UIInterfaceOrientationMask)policyValue;
+    return (mask & LC32MaskForInterfaceOrientation(orientation)) == 0;
+#else
+    (void)window;
+    (void)controller;
+    (void)orientation;
+    return false;
+#endif
+}
+
 LC32LegacyIPadGeometryMode LC32LegacyPhoneCanvasGeometryMode(
         UIViewController *controller) {
     if(LC32ControllerIsMoviePlayer(controller)) {
