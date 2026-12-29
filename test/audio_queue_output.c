@@ -282,6 +282,21 @@ int main(int argc, char **argv) {
         (int)startStatus);
 
     if(startStatus == noErr) {
+        UInt32 runningAfterStart = 0;
+        UInt32 runningAfterStartSize = sizeof(runningAfterStart);
+        OSStatus runningStartStatus = AudioQueueGetProperty(output,
+            kAudioQueueProperty_IsRunning, &runningAfterStart,
+            &runningAfterStartSize);
+        const int runningImmediately = runningStartStatus == noErr &&
+            runningAfterStartSize == sizeof(runningAfterStart) &&
+            runningAfterStart != 0;
+        passed &= runningImmediately;
+        printf("audio-queue-output-running-after-start: %s "
+               "(%d running=%u size=%u)\n",
+            runningImmediately ? "PASS" : "FAIL",
+            (int)runningStartStatus, (unsigned int)runningAfterStart,
+            (unsigned int)runningAfterStartSize);
+
         pump_run_loop(&state, kOutputBufferCount + 1, 1, 3.0);
         const UInt32 expectedMask = (1u << kOutputBufferCount) - 1u;
         const int callbacksValid = state.callbackCount >=
@@ -308,6 +323,20 @@ int main(int argc, char **argv) {
         const UInt32 listenerCountBeforeStop = state.listenerCount;
         passed &= report_status("audio-queue-output-stop",
             AudioQueueStop(output, true));
+        UInt32 runningAfterStop = 1;
+        UInt32 runningAfterStopSize = sizeof(runningAfterStop);
+        OSStatus runningStopStatus = AudioQueueGetProperty(output,
+            kAudioQueueProperty_IsRunning, &runningAfterStop,
+            &runningAfterStopSize);
+        const int stoppedImmediately = runningStopStatus == noErr &&
+            runningAfterStopSize == sizeof(runningAfterStop) &&
+            runningAfterStop == 0;
+        passed &= stoppedImmediately;
+        printf("audio-queue-output-stopped-after-stop: %s "
+               "(%d running=%u size=%u)\n",
+            stoppedImmediately ? "PASS" : "FAIL",
+            (int)runningStopStatus, (unsigned int)runningAfterStop,
+            (unsigned int)runningAfterStopSize);
         pump_run_loop(&state, state.callbackCount,
             listenerCountBeforeStop + 1, 1.0);
         const int stopListenerValid =
@@ -318,6 +347,37 @@ int main(int argc, char **argv) {
                "(callbacks=%u)\n",
             stopListenerValid ? "PASS" : "FAIL",
             (unsigned int)state.listenerCount);
+
+        /* Verify rapid start -> immediate IsRunning -> immediate stop clears
+         * pending state before any asynchronous running notification arrives. */
+        fill_buffer(state.buffers[0], 0);
+        OSStatus rapidEnqueue = AudioQueueEnqueueBuffer(output,
+            state.buffers[0], 0, NULL);
+        OSStatus rapidStart = rapidEnqueue == noErr
+            ? AudioQueueStart(output, NULL) : rapidEnqueue;
+        UInt32 rapidRunning = 0;
+        UInt32 rapidSize = sizeof(rapidRunning);
+        OSStatus rapidGetStart = rapidStart == noErr
+            ? AudioQueueGetProperty(output, kAudioQueueProperty_IsRunning,
+                &rapidRunning, &rapidSize)
+            : rapidStart;
+        OSStatus rapidStop = rapidStart == noErr
+            ? AudioQueueStop(output, true) : rapidStart;
+        UInt32 rapidStopped = 1;
+        rapidSize = sizeof(rapidStopped);
+        OSStatus rapidGetStop = rapidStop == noErr
+            ? AudioQueueGetProperty(output, kAudioQueueProperty_IsRunning,
+                &rapidStopped, &rapidSize)
+            : rapidStop;
+        const int rapidValid = rapidEnqueue == noErr && rapidStart == noErr &&
+            rapidGetStart == noErr && rapidRunning != 0 &&
+            rapidStop == noErr && rapidGetStop == noErr && rapidStopped == 0;
+        passed &= rapidValid;
+        printf("audio-queue-output-rapid-start-stop: %s "
+               "(enq=%d start=%d get1=%d/%u stop=%d get2=%d/%u)\n",
+            rapidValid ? "PASS" : "FAIL", (int)rapidEnqueue, (int)rapidStart,
+            (int)rapidGetStart, (unsigned int)rapidRunning, (int)rapidStop,
+            (int)rapidGetStop, (unsigned int)rapidStopped);
     } else {
         if(requireCallback) passed = 0;
         printf("audio-queue-output-callback-reenqueue: %s "

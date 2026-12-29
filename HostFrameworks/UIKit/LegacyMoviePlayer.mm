@@ -16,6 +16,8 @@ extern "C" bool LC32ViewIsInTurnedFullScreenRootlessWindow(UIView *view);
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window);
 extern "C" UIView *LC32GuestLandscapeCanvasView(UIWindow *window);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
+extern "C" UIWindow *LC32UIKitTakePendingWindowAdd(UIView *subview);
+extern "C" bool LC32UIKitSetSuppressPendingWindowAddCancel(bool suppress);
 /* UIKit.mm: the guest's fixed 320x480 (or 320x568) phone screen, when the
  * game is letterboxed into one. */
 extern "C" bool LC32UIKitFixedLandscapePhoneScreen(
@@ -1827,25 +1829,50 @@ void LC32LegacyMovieProxyUpdateContainment(UIView *self, SEL cmd,
  * MediaPlayer's containment teardown asserts main thread and throws
  * NSInternalInconsistencyException. Hop off-main removals to the main queue
  * while retaining the controller until removal completes. */
-void LC32LegacyMovieProxyRemoveFromSuperview(UIView *self, SEL cmd) {
-    if(!NSThread.isMainThread) {
-        UIView *expectedSuperview = self.superview;
-        if(!expectedSuperview) return;
-        id player = [self respondsToSelector:@selector(controller)]
-            ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller)) : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            (void)player;
-            if(self.superview == expectedSuperview)
-                [self removeFromSuperview];
-        });
-        return;
-    }
+static void LC32InvokeOriginalMovieProxyRemoveFromSuperview(
+        UIView *self, SEL cmd) {
     if(LC32OriginalMovieProxyRemoveFromSuperview) {
-        ((void (*)(id, SEL))LC32OriginalMovieProxyRemoveFromSuperview)(self, cmd);
+        ((void (*)(id, SEL))LC32OriginalMovieProxyRemoveFromSuperview)(
+            self, cmd);
     } else if(LC32MovieProxyClass) {
         struct objc_super sup = {self, class_getSuperclass(LC32MovieProxyClass)};
         ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, cmd);
     }
+}
+
+void LC32LegacyMovieProxyRemoveFromSuperview(UIView *self, SEL cmd) {
+    UIWindow *pendingWindow = LC32UIKitTakePendingWindowAdd(self);
+    if(!NSThread.isMainThread) {
+        UIView *expectedSuperview = self.superview ?: pendingWindow;
+        if(!expectedSuperview) return;
+        id player = [self respondsToSelector:@selector(controller)]
+            ? ((id (*)(id, SEL))objc_msgSend)(self, @selector(controller)) : nil;
+        UIResponder *next = self.nextResponder;
+        static SEL allowsWeak = sel_registerName("allowsWeakReference");
+        UIViewController *owner =
+            [next isKindOfClass:UIViewController.class] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(next, allowsWeak)
+                ? (UIViewController *)next : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            (void)player;
+            (void)owner;
+            if(self.superview == expectedSuperview ||
+                    (pendingWindow && self.window == pendingWindow)) {
+                struct SuppressGuard {
+                    bool prev;
+                    SuppressGuard()
+                        : prev(LC32UIKitSetSuppressPendingWindowAddCancel(
+                              true)) {}
+                    ~SuppressGuard() {
+                        LC32UIKitSetSuppressPendingWindowAddCancel(prev);
+                    }
+                } guard;
+                LC32InvokeOriginalMovieProxyRemoveFromSuperview(self, cmd);
+            }
+        });
+        return;
+    }
+    LC32InvokeOriginalMovieProxyRemoveFromSuperview(self, cmd);
 }
 
 void LC32LegacyMovieProxyLayoutSubviews(UIView *self, SEL cmd) {

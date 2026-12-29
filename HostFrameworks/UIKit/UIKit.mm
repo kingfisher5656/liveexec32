@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <dispatch/dispatch.h>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10445,7 +10446,60 @@ static void LC32FitPostponedNibGLRoot(UIWindow *window, UIView *view) {
         canvas.width, canvas.height, size.width, size.height);
 }
 
-static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
+static char LC32PendingWindowAddKey;
+static std::atomic<uint64_t> LC32NextPendingWindowAddToken{0};
+static std::atomic<uint32_t> LC32PendingWindowAddCount{0};
+static std::mutex LC32PendingWindowAddMutex;
+static thread_local bool LC32SuppressPendingWindowAddCancel = false;
+
+extern "C" bool LC32UIKitSetSuppressPendingWindowAddCancel(bool suppress) {
+    const bool previous = LC32SuppressPendingWindowAddCancel;
+    LC32SuppressPendingWindowAddCancel = suppress;
+    return previous;
+}
+
+/* Cancels any queued off-main -[UIWindow addSubview:] for subview and returns
+ * the target window if one was still pending (used by LegacyMoviePlayer.mm's
+ * off-main -removeFromSuperview hook so a quick add+remove cannot leave the
+ * movie view attached). */
+extern "C" UIWindow *LC32UIKitTakePendingWindowAdd(UIView *subview) {
+    if(!subview ||
+            LC32PendingWindowAddCount.load(std::memory_order_acquire) == 0)
+        return nil;
+    NSArray *pending = nil;
+    {
+        std::lock_guard<std::mutex> lock(LC32PendingWindowAddMutex);
+        pending = objc_getAssociatedObject(subview, &LC32PendingWindowAddKey);
+        if(pending) {
+#if !__has_feature(objc_arc)
+            [pending retain];
+#endif
+            objc_setAssociatedObject(subview, &LC32PendingWindowAddKey, nil,
+                OBJC_ASSOCIATION_RETAIN);
+            LC32PendingWindowAddCount.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    if(!pending) return nil;
+    UIWindow *window = pending.count >= 2 ? (UIWindow *)pending[1] : nil;
+    UIWindow *result = [window isKindOfClass:UIWindow.class] ? window : nil;
+#if !__has_feature(objc_arc)
+    if(result) [[result retain] autorelease];
+    [pending release];
+#endif
+    return result;
+}
+
+static void (*LC32OriginalViewRemoveFromSuperview)(id, SEL);
+
+static void LC32ViewRemoveFromSuperview(id self, SEL _cmd) {
+    if(!LC32SuppressPendingWindowAddCancel &&
+            LC32PendingWindowAddCount.load(std::memory_order_acquire) != 0) {
+        (void)LC32UIKitTakePendingWindowAdd((UIView *)self);
+    }
+    LC32OriginalViewRemoveFromSuperview(self, _cmd);
+}
+
+static void LC32WindowAddSubviewOnMain(id self, SEL _cmd, UIView *subview) {
     UIWindow *window = (UIWindow *)self;
     LC32LegacyIPadContainerController *container =
         window.guest_selfOrNull && LC32GuestUsesFixedLandscapePhoneCanvas()
@@ -10464,6 +10518,62 @@ static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
     } else if(postponedNib && LC32GuestUsesClassicIPadScreen()) {
         LC32RotateClassicIPadGLRootAtLaunch(window, false);
     }
+}
+
+/* Legacy games that drive their render loop on a background thread (e.g.
+ * Gameloft's Brothers in Arms -[MoviePlayer initWithFile:]) call
+ * -[UIWindow addSubview:] with a UIViewController's view off-main. Modern
+ * UIKit asserts main thread in -[_UIAfterCACommitQueue _enqueueCommitResponse:
+ * forPhase:] during -[UIViewController viewDidMoveToWindow:
+ * shouldAppearOrDisappear:]. Hop off-main guest window subview insertions to
+ * the main queue with a generation token so a subsequent on-main add or
+ * -removeFromSuperview supersedes the queued insert cleanly. */
+static void LC32WindowAddSubview(id self, SEL _cmd, UIView *subview) {
+    UIWindow *window = (UIWindow *)self;
+    if(!pthread_main_np()) {
+        if(!subview || !window.guest_selfOrNull) {
+            LC32OriginalWindowAddSubview(self, _cmd, subview);
+            return;
+        }
+        const uint64_t token = ++LC32NextPendingWindowAddToken;
+        @autoreleasepool {
+            NSArray *entry = @[@(token), window];
+            std::lock_guard<std::mutex> lock(LC32PendingWindowAddMutex);
+            if(!objc_getAssociatedObject(subview, &LC32PendingWindowAddKey)) {
+                LC32PendingWindowAddCount.fetch_add(
+                    1, std::memory_order_release);
+            }
+            objc_setAssociatedObject(subview, &LC32PendingWindowAddKey, entry,
+                OBJC_ASSOCIATION_RETAIN);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            bool active = false;
+            {
+                std::lock_guard<std::mutex> lock(LC32PendingWindowAddMutex);
+                NSArray *current = objc_getAssociatedObject(
+                    subview, &LC32PendingWindowAddKey);
+                active = current && current.count >= 1 &&
+                    [current[0] unsignedLongLongValue] == token;
+            }
+            if(!active) return;
+            LC32WindowAddSubviewOnMain(window, _cmd, subview);
+            {
+                std::lock_guard<std::mutex> lock(LC32PendingWindowAddMutex);
+                NSArray *current = objc_getAssociatedObject(
+                    subview, &LC32PendingWindowAddKey);
+                if(current && current.count >= 1 &&
+                        [current[0] unsignedLongLongValue] == token) {
+                    objc_setAssociatedObject(subview, &LC32PendingWindowAddKey,
+                        nil, OBJC_ASSOCIATION_RETAIN);
+                    LC32PendingWindowAddCount.fetch_sub(
+                        1, std::memory_order_release);
+                }
+            }
+        });
+        return;
+    }
+    if(subview) (void)LC32UIKitTakePendingWindowAdd(subview);
+    LC32WindowAddSubviewOnMain(self, _cmd, subview);
 }
 
 /* Tapsonic builds its gameplay EAGLView with -initWithCoder:nil. Old UIKit
@@ -10519,6 +10629,13 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
     if(viewSetFrame) {
         LC32OriginalViewSetFrame = (void (*)(id, SEL, CGRect))
             method_setImplementation(viewSetFrame, (IMP)LC32ViewSetFrame);
+    }
+    Method viewRemoveFromSuperview = class_getInstanceMethod(
+        UIView.class, @selector(removeFromSuperview));
+    if(viewRemoveFromSuperview) {
+        LC32OriginalViewRemoveFromSuperview = (void (*)(id, SEL))
+            method_setImplementation(viewRemoveFromSuperview,
+                                     (IMP)LC32ViewRemoveFromSuperview);
     }
     Method original = class_getInstanceMethod(self,
                                                @selector(makeKeyAndVisible));
@@ -10643,6 +10760,18 @@ static id LC32ViewInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 }
 
 @end
+
+#else // !LC32_UIKIT_COMPATIBILITY
+
+extern "C" UIWindow *LC32UIKitTakePendingWindowAdd(UIView *subview) {
+    (void)subview;
+    return nil;
+}
+
+extern "C" bool LC32UIKitSetSuppressPendingWindowAddCancel(bool suppress) {
+    (void)suppress;
+    return false;
+}
 
 #endif // LC32_UIKIT_COMPATIBILITY
 

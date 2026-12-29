@@ -179,6 +179,10 @@ struct AudioQueueEntry {
     u32 activeUsers = 0;
     u32 activeCallbacks = 0;
     bool disposing = false;
+    bool offlineRender = false;
+    bool startPending = false;
+    u64 startGeneration = 0;
+    std::chrono::steady_clock::time_point startPendingUntil{};
     std::mutex buffersMutex;
     std::unordered_map<u32, std::shared_ptr<AudioQueueBufferEntry>>
         buffersByGuest;
@@ -1252,6 +1256,11 @@ void AudioQueuePropertyListenerBridge(
     if(!callbackUse ||
        !listener->enabled.load(std::memory_order_acquire)) {
         return;
+    }
+
+    if(property == kAudioQueueProperty_IsRunning) {
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        entry->startPending = false;
     }
 
     const u32 arguments[] = {
@@ -3877,7 +3886,8 @@ OSStatus DispatchAudioQueueEnqueueBuffer(
 OSStatus DispatchAudioQueueSetOfflineRenderFormat(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 3)) return kAudio_ParamError;
-    AudioQueueUse queueUse(FindAudioQueue(SlotU32(call, 0)));
+    auto entry = FindAudioQueue(SlotU32(call, 0));
+    AudioQueueUse queueUse(entry);
     if(!queueUse) return kAudio_ParamError;
     AudioStreamBasicDescription format = {};
     if(SlotU32(call, 1)) {
@@ -3900,9 +3910,18 @@ OSStatus DispatchAudioQueueSetOfflineRenderFormat(
             return kAudio_ParamError;
     }
     AudioToolboxGuestHostCallQuiescence quiescence;
-    return AudioQueueSetOfflineRenderFormat(queueUse.queue(),
+    const OSStatus status = AudioQueueSetOfflineRenderFormat(queueUse.queue(),
         SlotU32(call, 1) ? &format : nullptr, layout.empty() ? nullptr :
             reinterpret_cast<const AudioChannelLayout *>(layout.data()));
+    if(status == noErr) {
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        entry->offlineRender = SlotU32(call, 1) != 0;
+        if(entry->offlineRender) {
+            ++entry->startGeneration;
+            entry->startPending = false;
+        }
+    }
+    return status;
 }
 
 OSStatus DispatchAudioQueueOfflineRender(const LC32AudioToolboxCall &call) {
@@ -4000,6 +4019,22 @@ OSStatus DispatchAudioQueueGetProperty(
     UInt32 returnedSize = requestedSize;
     const OSStatus status = AudioQueueGetProperty(queue, property,
         requestedSize ? bytes.data() : nullptr, &returnedSize);
+    if(property == kAudioQueueProperty_IsRunning && status == noErr &&
+       returnedSize == sizeof(UInt32) && requestedSize >= sizeof(UInt32)) {
+        UInt32 isRunning = 0;
+        memcpy(&isRunning, bytes.data(), sizeof(isRunning));
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        if(isRunning != 0) {
+            entry->startPending = false;
+        } else if(entry->startPending) {
+            if(std::chrono::steady_clock::now() < entry->startPendingUntil) {
+                isRunning = 1;
+                memcpy(bytes.data(), &isRunning, sizeof(isRunning));
+            } else {
+                entry->startPending = false;
+            }
+        }
+    }
     if(!WriteGuestU32(SlotU32(call, 3), returnedSize))
         return kAudio_ParamError;
     if(status == noErr && returnedSize &&
@@ -4392,7 +4427,33 @@ OSStatus DispatchAudioQueueStart(const LC32AudioToolboxCall &call) {
         }
     }
 
+    const bool immediateOutputStart =
+        entry->direction == AudioQueueDirection::Output &&
+        startTime == nullptr;
+    u64 startGeneration = 0;
+    if(immediateOutputStart) {
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        startGeneration = ++entry->startGeneration;
+    }
+
     const OSStatus status = AudioQueueStart(queue, startTime);
+    if(status == noErr && immediateOutputStart) {
+        /* Modern CoreAudio starts output AudioQueues asynchronously over XPC,
+         * so kAudioQueueProperty_IsRunning can stay 0 for ~15-40 ms after
+         * AudioQueueStart(q, NULL) succeeds. Legacy engines that poll
+         * IsRunning on the next 60 Hz frame (e.g. Brothers in Arms) otherwise
+         * assume playback stopped and tear down and recreate the queue forever.
+         * Treat an immediate output start as running for a short grace window
+         * until native reports 1 or any stop/pause/reset/dispose runs. */
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        if(entry->startGeneration == startGeneration &&
+           !entry->offlineRender && !entry->disposing) {
+            entry->startPending = true;
+            entry->startPendingUntil =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(250);
+        }
+    }
     if(status != noErr) {
         OSStatus converterError = noErr;
         UInt32 converterErrorSize = sizeof(converterError);
@@ -4418,6 +4479,8 @@ OSStatus DispatchAudioQueueStop(const LC32AudioToolboxCall &call) {
         std::lock_guard<std::mutex> lock(entry->stateMutex);
         if(entry->disposed.load(std::memory_order_relaxed) ||
            entry->disposing || !entry->queue) return kAudio_ParamError;
+        ++entry->startGeneration;
+        entry->startPending = false;
         if(entry->activeCallbacks &&
            AudioQueueGuestCallbackIsOnCurrentThread(SlotU32(call, 0))) {
             ScheduleDeferredAudioQueueControl(entry, immediate);
@@ -4436,7 +4499,13 @@ OSStatus DispatchAudioQueuePause(const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 1)) return kAudio_ParamError;
     auto entry = FindAudioQueue(SlotU32(call, 0));
     AudioQueueUse queueUse(entry);
-    return queueUse ? AudioQueuePause(queueUse.queue()) : kAudio_ParamError;
+    if(!queueUse) return kAudio_ParamError;
+    {
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        ++entry->startGeneration;
+        entry->startPending = false;
+    }
+    return AudioQueuePause(queueUse.queue());
 }
 
 OSStatus DispatchAudioQueueReset(const LC32AudioToolboxCall &call) {
@@ -4444,6 +4513,11 @@ OSStatus DispatchAudioQueueReset(const LC32AudioToolboxCall &call) {
     auto entry = FindAudioQueue(SlotU32(call, 0));
     AudioQueueUse queueUse(entry);
     if(!queueUse) return kAudio_ParamError;
+    {
+        std::lock_guard<std::mutex> lock(entry->stateMutex);
+        ++entry->startGeneration;
+        entry->startPending = false;
+    }
     if(AudioQueueGuestCallbackIsOnCurrentThread(entry->token)) {
         // The logical guest callback may be on the callback executor rather
         // than CoreAudio's thread. Waiting for that native callback here
@@ -4502,6 +4576,8 @@ OSStatus DispatchAudioQueueDispose(const LC32AudioToolboxCall &call) {
         }
         entry->disposing = true;
         entry->disposed.store(true, std::memory_order_release);
+        ++entry->startGeneration;
+        entry->startPending = false;
         queue = entry->queue;
     }
 
