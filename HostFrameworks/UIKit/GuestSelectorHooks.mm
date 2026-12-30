@@ -291,14 +291,36 @@ static void LC32LogGuestAudioSessionActive(BOOL active, BOOL ok, NSError *error,
     LC32LogGuestAudio(label, session);
 }
 
+extern "C" bool LC32SuspendOpenALBeforeAudioSessionDeactivation(void);
+extern "C" void LC32ResumeOpenALAfterAudioSessionActivation(void);
+
+/* On iOS 8-25, AVAudioSessionErrorCodeIsBusy ('!act') still deactivates the
+ * session even though setActive:NO returns NO; only roll back on other errors. */
+static constexpr NSInteger kLC32AudioSessionErrorIsBusy = 0x21616374;
+
+static void LC32FinishGuestAudioSessionActive(BOOL active, BOOL ok,
+        NSError *error, bool suspendedOpenAL) {
+    if(active && ok) {
+        LC32ResumeOpenALAfterAudioSessionActivation();
+    } else if(!active && !ok && suspendedOpenAL &&
+              (!error || error.code != kLC32AudioSessionErrorIsBusy)) {
+        LC32ResumeOpenALAfterAudioSessionActivation();
+    }
+}
+
 static BOOL LC32GuestAudioSessionSetActive(id session, SEL, BOOL active,
         NSError * __autoreleasing *error) {
-    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    bool suspendedOpenAL = false;
+    if(!active) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
+    }
     const SEL original = @selector(setActive:error:);
     NSError * __autoreleasing localError = nil;
     const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSError * __autoreleasing *))
         LC32NativeHostMethod(session, original))(
             session, original, active, &localError);
+    LC32FinishGuestAudioSessionActive(active, ok, localError, suspendedOpenAL);
     if(error) *error = localError;
     LC32LogGuestAudioSessionActive(active, ok, localError, session);
     return ok;
@@ -306,12 +328,17 @@ static BOOL LC32GuestAudioSessionSetActive(id session, SEL, BOOL active,
 
 static BOOL LC32GuestAudioSessionSetActiveWithOptions(id session, SEL,
         BOOL active, NSUInteger options, NSError * __autoreleasing *error) {
-    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    bool suspendedOpenAL = false;
+    if(!active) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
+    }
     const SEL original = sel_registerName("setActive:withOptions:error:");
     NSError * __autoreleasing localError = nil;
     const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSUInteger,
         NSError * __autoreleasing *))LC32NativeHostMethod(session, original))(
             session, original, active, options, &localError);
+    LC32FinishGuestAudioSessionActive(active, ok, localError, suspendedOpenAL);
     if(error) *error = localError;
     LC32LogGuestAudioSessionActive(active, ok, localError, session);
     return ok;
@@ -319,12 +346,17 @@ static BOOL LC32GuestAudioSessionSetActiveWithOptions(id session, SEL,
 
 static BOOL LC32GuestAudioSessionSetActiveWithFlags(id session, SEL,
         BOOL active, NSInteger flags, NSError * __autoreleasing *error) {
-    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    bool suspendedOpenAL = false;
+    if(!active) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
+    }
     const SEL original = sel_registerName("setActive:withFlags:error:");
     NSError * __autoreleasing localError = nil;
     const BOOL ok = ((BOOL (*)(id, SEL, BOOL, NSInteger,
         NSError * __autoreleasing *))LC32NativeHostMethod(session, original))(
             session, original, active, flags, &localError);
+    LC32FinishGuestAudioSessionActive(active, ok, localError, suspendedOpenAL);
     if(error) *error = localError;
     LC32LogGuestAudioSessionActive(active, ok, localError, session);
     return ok;

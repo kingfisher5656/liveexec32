@@ -99,10 +99,23 @@ static void checkUnderlyingFile(AudioFileID original) {
         memcmp(output, samples, sizeof(samples)) == 0);
 }
 
+static void checkTell(const char *name, ExtAudioFileRef wrapper, SInt64 expected) {
+    struct {
+        uint32_t before;
+        SInt64 offset;
+        uint32_t after;
+    } guard = {0x2468ace0, -1, 0x13579bdf};
+    if(statusOK(name, ExtAudioFileTell(wrapper, &guard.offset))) {
+        check(name, guard.before == 0x2468ace0 && guard.after == 0x13579bdf &&
+            guard.offset == expected);
+    }
+}
+
 static void readWrapper(AudioFileID original) {
     ExtAudioFileRef wrapper = wrap(original, false);
     if(!wrapper) return;
     checkWrapperFormats(wrapper);
+    checkTell("wrap-tell-initial", wrapper, 0);
     int16_t output[6] = {0};
     AudioBufferList buffers = {1, {{1, sizeof(output), output}}};
     UInt32 frames = 6;
@@ -110,7 +123,9 @@ static void readWrapper(AudioFileID original) {
         check("wrap-read-samples", frames == 6 &&
             memcmp(output, samples, sizeof(samples)) == 0);
     }
+    checkTell("wrap-tell-after-read", wrapper, 6);
     statusOK("wrap-seek", ExtAudioFileSeek(wrapper, 2));
+    checkTell("wrap-tell-after-seek", wrapper, 2);
     memset(output, 0, sizeof(output));
     buffers.mBuffers[0].mDataByteSize = sizeof(output);
     frames = 2;
@@ -118,7 +133,22 @@ static void readWrapper(AudioFileID original) {
         check("wrap-seek-samples", frames == 2 && output[0] == samples[2] &&
             output[1] == samples[3]);
     }
+    checkTell("wrap-tell-after-seek-read", wrapper, 4);
+#ifndef LC32_EXT_AUDIO_NATIVE_CHECK
+    SInt64 *nullOffset = NULL;
+    ExtAudioFileRef nullExtFile = NULL;
+    check("wrap-tell-null-output-rejected",
+        ExtAudioFileTell(wrapper, nullOffset) != noErr);
+    SInt64 unusedOffset = 99;
+    check("wrap-tell-null-file-rejected",
+        ExtAudioFileTell(nullExtFile, &unusedOffset) != noErr && unusedOffset == 99);
+#endif
     statusOK("wrap-dispose-reading", ExtAudioFileDispose(wrapper));
+#ifndef LC32_EXT_AUDIO_NATIVE_CHECK
+    SInt64 disposedOffset = 77;
+    check("wrap-tell-disposed-rejected",
+        ExtAudioFileTell(wrapper, &disposedOffset) != noErr && disposedOffset == 77);
+#endif
     checkUnderlyingFile(original);
 }
 

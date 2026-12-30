@@ -1674,6 +1674,42 @@ bool LC32LegacyLayerPreservesPortraitCanvas(CALayer *layer) {
         CATransform3DIsIdentity(layer.sublayerTransform);
 }
 
+bool LC32LayerHasLandscapePhoneCanvasSize(CALayer *layer) {
+    const CGRect bounds = layer.bounds;
+    constexpr CGFloat epsilon = 0.5;
+    return fabs(bounds.size.width - LC32GuestPhoneCanvasLongEdge()) < epsilon &&
+        fabs(bounds.size.height - LC32GuestPhoneCanvasShortEdge()) < epsilon;
+}
+
+/* Pre-rootViewController landscape games (e.g. Final Fantasy I) sometimes
+ * create a 480x320 CAEAGLLayer and apply a pure ±90° transform so its frame
+ * fills the 320x480 portrait UIWindow directly. */
+bool LC32LegacyLayerIsQuarterTurnedPortraitCanvas(CALayer *layer) {
+    if(!layer || LC32ObjectUsesGuestClass(layer)) return false;
+    const CGRect bounds = layer.bounds;
+    constexpr CGFloat epsilon = 0.5;
+    if(fabs(bounds.origin.x) >= epsilon || fabs(bounds.origin.y) >= epsilon ||
+            !LC32LayerHasLandscapePhoneCanvasSize(layer) ||
+            !CATransform3DIsIdentity(layer.sublayerTransform) ||
+            !CATransform3DIsAffine(layer.transform)) {
+        return false;
+    }
+    const CGAffineTransform t =
+        CATransform3DGetAffineTransform(layer.transform);
+    constexpr CGFloat tfEps = 0.0001;
+    if(fabs(t.a) >= tfEps || fabs(t.d) >= tfEps ||
+            fabs(fabs(t.b) - 1) >= tfEps || fabs(fabs(t.c) - 1) >= tfEps ||
+            fabs(t.b * t.c + 1) >= tfEps ||
+            fabs(t.tx) >= epsilon || fabs(t.ty) >= epsilon) {
+        return false;
+    }
+    const CGRect frame = layer.frame;
+    return fabs(frame.origin.x) < epsilon &&
+        fabs(frame.origin.y) < epsilon &&
+        fabs(frame.size.width - LC32GuestPhoneCanvasShortEdge()) < epsilon &&
+        fabs(frame.size.height - LC32GuestPhoneCanvasLongEdge()) < epsilon;
+}
+
 bool LC32FindLegacyNestedPortraitRenderer(
         CALayer *layer, Class rendererClass, bool portraitAncestors,
         unsigned depth, unsigned &remainingLayers, CALayer *&renderer) {
@@ -1686,7 +1722,9 @@ bool LC32FindLegacyNestedPortraitRenderer(
     const bool portraitChain = portraitAncestors &&
         LC32LegacyLayerPreservesPortraitCanvas(layer);
     if([layer isKindOfClass:rendererClass]) {
-        if(!portraitChain || renderer) return false;
+        const bool quarterTurned = portraitAncestors &&
+            LC32LegacyLayerIsQuarterTurnedPortraitCanvas(layer);
+        if((!portraitChain && !quarterTurned) || renderer) return false;
         renderer = layer;
     }
     for(CALayer *child in layer.sublayers) {
@@ -1696,13 +1734,6 @@ bool LC32FindLegacyNestedPortraitRenderer(
         }
     }
     return true;
-}
-
-bool LC32LayerHasLandscapePhoneCanvasSize(CALayer *layer) {
-    const CGRect bounds = layer.bounds;
-    constexpr CGFloat epsilon = 0.5;
-    return fabs(bounds.size.width - LC32GuestPhoneCanvasLongEdge()) < epsilon &&
-        fabs(bounds.size.height - LC32GuestPhoneCanvasShortEdge()) < epsilon;
 }
 
 /* Fallback for rootless fixed-landscape phone games that render into a direct
@@ -4798,9 +4829,12 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             }
         }
     }
-    if(!portraitRenderer || !LC32TransformNearlyEquals(
-            portraitRenderer.affineTransform,
-            CGAffineTransformIdentity)) {
+    const bool quarterTurnedRenderer = rootlessPhoneCanvas &&
+        LC32LegacyLayerIsQuarterTurnedPortraitCanvas(portraitRenderer);
+    if(!portraitRenderer || (!quarterTurnedRenderer &&
+            !LC32TransformNearlyEquals(
+                portraitRenderer.affineTransform,
+                CGAffineTransformIdentity))) {
         LC32ReconcileRootlessWindowPlacement(window, windowLayer, true);
         LC32RestoreLegacyDirectWindowSublayerTransform(
             window, windowLayer, savedTransform);
@@ -4820,8 +4854,15 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     const long gameSide = rootlessPhoneCanvas &&
             LC32UIKitRootlessStatusBarOrientationFollowsGuest(window)
         ? LC32UIKitGuestRootlessStatusBarSide() : 0;
+    const UIInterfaceOrientation rendererSide = quarterTurnedRenderer
+        ? (portraitRenderer.affineTransform.b > 0
+            ? UIInterfaceOrientationLandscapeRight
+            : UIInterfaceOrientationLandscapeLeft)
+        : UIInterfaceOrientationUnknown;
     const UIInterfaceOrientation orientation =
-        UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)gameSide)
+        rendererSide != UIInterfaceOrientationUnknown
+            ? rendererSide
+        : UIInterfaceOrientationIsLandscape((UIInterfaceOrientation)gameSide)
             ? (UIInterfaceOrientation)gameSide
         : (rootlessPhoneCanvas && !directRootState.boolValue)
             ? LC32LegacyTargetOrientation(nativeRoot)
@@ -4916,7 +4957,8 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
         LC32WindowHasGuestPortraitCanvasSize(windowLayer);
     const UIInterfaceOrientation sceneSide =
         window.windowScene.interfaceOrientation;
-    const bool followsScene = (sceneSized || canvasSized) &&
+    const bool followsScene = !quarterTurnedRenderer &&
+        (sceneSized || canvasSized) &&
         !LC32ObjectUsesGuestClass(window) &&
         UIInterfaceOrientationIsLandscape(sceneSide) &&
         !LC32UIKitGuestFixedCanvasDeviceOrientation(nullptr);
@@ -4925,7 +4967,8 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
     if(rootlessPhoneCanvas && !portraitRootlessWindow) {
         LC32FitRootlessWindowPlacement(window, windowLayer);
     } else if(portraitRootlessWindow &&
-            ((followsScene && sceneSized && ancestorsTurned) ||
+            (((followsScene || quarterTurnedRenderer) &&
+              sceneSized && ancestorsTurned) ||
              LC32RootlessWindowNeedsTurnedPlacement(window, windowLayer))) {
         /* With UIKit's layers still turned for another side, the fit adds
          * the half turn they lack, or removes ours when they match. */
@@ -4936,7 +4979,7 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             followsScene ? sceneSide : orientation);
         /* A presentation counter-turned against our previous turn would now
          * show upside down; fit it against the new one. */
-        if((sceneSized || canvasSized || gameSide) &&
+        if((sceneSized || canvasSized || gameSide || quarterTurnedRenderer) &&
                 !LC32TransformNearlyEquals(
                     before, LC32NativeViewTransform(window)))
             LC32FitPresentedViewsInTurnedRootlessWindow(window, 0);
@@ -10384,9 +10427,17 @@ extern "C" bool LC32UIKitReportsLaunchTurnFromPortrait(
 /* GuestSelectorHooks.mm, after a guest -setTransform: on any view. */
 extern "C" void LC32UIKitDidSetGuestTransform(id object) {
     if(!pthread_main_np()) return;
+    UIView *view = (UIView *)object;
+    UIWindow *window = LC32NativeViewWindow(view);
+    if(window && LC32WindowUsesRootlessPhoneCanvas(window)) {
+        CALayer *layer = LC32NativeViewLayer(view);
+        static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
+        if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
+            LC32ScheduleRootlessWindowLayerLayout(window);
+        }
+    }
     if(!LC32GameProfileUnityViewTurn() && !LC32AllowsAutomaticUnityViewTurn())
         return;
-    UIView *view = (UIView *)object;
     UIView *canvas = LC32NativeViewSuperview(view);
     if(![canvas isKindOfClass:LC32LegacyCanvasWrapperView.class]) return;
     LC32LegacyIPadContainerController *container =

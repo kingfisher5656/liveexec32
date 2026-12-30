@@ -166,6 +166,15 @@ static void LC32OpenALDeliverEvent(const LC32OpenALEvent *event) {
     if (proc) proc(event->sid, event->identifier, userData);
 }
 
+/* Returns the native current context and whether the host temporarily
+ * detached a context across AudioSession deactivation (words[1] != 0). */
+static ALCcontext *LC32OpenALWatcherCurrentContext(bool *hostSuspended) {
+    LC32_OPENAL_PACKET();
+    LC32_OPENAL_CALL(alcGetCurrentContext);
+    *hostSuspended = (packet.words[1] != 0);
+    return (ALCcontext *)(uintptr_t)packet.words[0];
+}
+
 static void *LC32OpenALWatchSources(void *unused) {
     (void)unused;
     pthread_setname_np("LC32 OpenAL source notifications");
@@ -174,10 +183,18 @@ static void *LC32OpenALWatchSources(void *unused) {
         unsigned count = 0;
         bool active = false;
         pthread_mutex_lock(&LC32OpenALWatchLock);
+        bool hostSuspended = false;
         ALCcontext *context = LC32OpenALWatchedSources ?
-            alcGetCurrentContext() : NULL;
+            LC32OpenALWatcherCurrentContext(&hostSuspended) : NULL;
         for (LC32OpenALWatchedSource *source = LC32OpenALWatchedSources;
-                source && context; source = source->next) {
+                source; source = source->next) {
+            if (!context) {
+                if (hostSuspended &&
+                        (source->check || source->state == AL_PLAYING)) {
+                    active = true;
+                }
+                continue;
+            }
             if (source->context != context) continue;
             if (source->check || source->state == AL_PLAYING) {
                 count = LC32OpenALCollectEvents(source, events, count,

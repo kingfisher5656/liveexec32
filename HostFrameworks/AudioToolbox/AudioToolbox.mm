@@ -1558,11 +1558,17 @@ OSStatus EnsureNativeAudioSessionInitialized() {
 }
 
 extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void);
+extern "C" bool LC32SuspendOpenALBeforeAudioSessionDeactivation(void);
+extern "C" void LC32ResumeOpenALAfterAudioSessionActivation(void);
 
 id SharedAVAudioSession();
 
 OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
-    if(!active) LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+    bool suspendedOpenAL = false;
+    if(!active) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
+    }
     /* NotifyOthersOnDeactivation is the only legacy flag; it maps to
      * AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation (1). */
     const NSUInteger options =
@@ -1572,6 +1578,7 @@ OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
     id session = SharedAVAudioSession();
     SEL optionsSelector = sel_registerName("setActive:withOptions:error:");
     SEL selector = sel_registerName("setActive:error:");
+    OSStatus status;
     if(session && options &&
        [session respondsToSelector:optionsSelector]) {
         NSError *error = nil;
@@ -1579,22 +1586,32 @@ OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
             reinterpret_cast<BOOL (*)(id, SEL, BOOL, NSUInteger,
                 NSError **)>(objc_msgSend)(session, optionsSelector,
                     active, options, &error);
-        if(succeeded) return noErr;
-        return error ? static_cast<OSStatus>(error.code)
-                     : kAudioSessionUnspecifiedError;
-    }
-    if(session && [session respondsToSelector:selector]) {
+        status = succeeded ? noErr
+            : (error ? static_cast<OSStatus>(error.code)
+                     : kAudioSessionUnspecifiedError);
+    } else if(session && [session respondsToSelector:selector]) {
         NSError *error = nil;
         const BOOL succeeded =
             reinterpret_cast<BOOL (*)(id, SEL, BOOL, NSError **)>(
                 objc_msgSend)(session, selector, active, &error);
-        if(succeeded) return noErr;
-        return error ? static_cast<OSStatus>(error.code)
-                     : kAudioSessionUnspecifiedError;
+        status = succeeded ? noErr
+            : (error ? static_cast<OSStatus>(error.code)
+                     : kAudioSessionUnspecifiedError);
+    } else {
+        status = flags ? AudioSessionSetActiveWithFlags(active, flags)
+                       : AudioSessionSetActive(active);
     }
-
-    return flags ? AudioSessionSetActiveWithFlags(active, flags)
-                 : AudioSessionSetActive(active);
+    /* On iOS 8-25, AVAudioSessionErrorCodeIsBusy ('!act') means the session
+     * WAS deactivated despite returning NO; keep OpenAL suspended until the
+     * subsequent activation. */
+    constexpr OSStatus kAudioSessionErrorIsBusy = 0x21616374; /* '!act' */
+    if(active && status == noErr) {
+        LC32ResumeOpenALAfterAudioSessionActivation();
+    } else if(!active && status != noErr &&
+              status != kAudioSessionErrorIsBusy && suspendedOpenAL) {
+        LC32ResumeOpenALAfterAudioSessionActivation();
+    }
+    return status;
 }
 
 OSStatus DispatchAudioServicesPlaySound(const LC32AudioToolboxCall &call,
@@ -5243,6 +5260,26 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
                 return static_cast<u32>(kAudio_ParamError);
             return static_cast<u32>(ExtAudioFileSeek(entry->file,
                 static_cast<SInt64>(call.slots[1])));
+        }
+        case LC32AudioToolboxOpExtAudioFileTell: {
+            if(!RequireSlots(call, 2) || !SlotU32(call, 1))
+                return static_cast<u32>(kAudio_ParamError);
+            auto entry = FindExtAudioFile(SlotU32(call, 0));
+            if(!entry) return static_cast<u32>(kAudio_ParamError);
+            SInt64 frameOffset = 0;
+            OSStatus status;
+            {
+                std::lock_guard<std::mutex> lock(entry->mutex);
+                if(!entry->file)
+                    return static_cast<u32>(kAudio_ParamError);
+                status = ExtAudioFileTell(entry->file, &frameOffset);
+            }
+            if(status != noErr) return static_cast<u32>(status);
+            if(!WriteGuestBytes(SlotU32(call, 1), sizeof(frameOffset),
+                    &frameOffset)) {
+                return static_cast<u32>(kAudio_ParamError);
+            }
+            return static_cast<u32>(noErr);
         }
         case LC32AudioToolboxOpAudioSessionGetProperty:
             return static_cast<u32>(

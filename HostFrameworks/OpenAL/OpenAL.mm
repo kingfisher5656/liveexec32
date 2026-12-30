@@ -10,6 +10,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -48,6 +49,9 @@ std::vector<HandleEntry> gHandles;
 std::unordered_map<void *, uint32_t> gDeviceTokens;
 std::unordered_map<void *, uint32_t> gContextTokens;
 std::atomic<uint32_t> gSilentCurrentContextToken{0};
+/* Lock order: always acquire gAudioSessionSuspendMutex outside gHandleMutex. */
+std::mutex gAudioSessionSuspendMutex;
+uint32_t gAudioSessionSuspendedContextToken = 0;
 
 static bool UseSilentSimulatorContext() {
 #if TARGET_OS_SIMULATOR
@@ -147,6 +151,31 @@ static bool LookupHandle(uint32_t token, HandleKind kind, void **pointer,
     *pointer = entry.pointer;
     if (captureFormat != nullptr) *captureFormat = entry.captureFormat;
     return true;
+}
+
+static uint32_t FindTrackedHandleToken(void *pointer, HandleKind kind) {
+    if (pointer == nullptr) return 0;
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    const auto &reverse = ReverseHandles(kind);
+    const auto it = reverse.find(pointer);
+    if (it == reverse.end()) return 0;
+    size_t index = 0;
+    uint32_t generation = 0;
+    if (!DecodeHandleToken(it->second, &index, &generation) ||
+        index >= gHandles.size()) {
+        return 0;
+    }
+    const HandleEntry &entry = gHandles[index];
+    if (entry.pointer != pointer || entry.kind != kind ||
+        entry.generation != generation) {
+        return 0;
+    }
+    return it->second;
+}
+
+static bool HasTrackedContexts() {
+    std::lock_guard<std::mutex> lock(gHandleMutex);
+    return !gContextTokens.empty();
 }
 
 static void ForgetHandle(uint32_t token, HandleKind kind) {
@@ -876,8 +905,8 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
         }
         case LC32_OPENAL_OP_alcMakeContextCurrent: {
             const uint32_t token = w[0];
-            ALCcontext *context = ContextForToken(token, &valid);
             if (UseSilentSimulatorContext()) {
+                (void)ContextForToken(token, &valid);
                 // Simulator RemoteIO can synchronously time out and abort while
                 // making Apple's OpenAL context current from LiveContainer.
                 // AL operations use our clocked silent renderer instead.
@@ -885,6 +914,9 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                 if (valid) gSilentCurrentContextToken.store(token);
                 w[0] = valid ? ALC_TRUE : ALC_FALSE;
             } else {
+                std::lock_guard<std::mutex> lock(gAudioSessionSuspendMutex);
+                ALCcontext *context = ContextForToken(token, &valid);
+                if (valid) gAudioSessionSuspendedContextToken = 0;
                 w[0] = valid ? alcMakeContextCurrent(context) : ALC_FALSE;
             }
             break;
@@ -907,10 +939,14 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
         }
         case LC32_OPENAL_OP_alcDestroyContext: {
             const uint32_t token = w[0];
+            std::lock_guard<std::mutex> lock(gAudioSessionSuspendMutex);
             ALCcontext *context = ContextForToken(token, &valid);
             if (valid && context != nullptr) {
+                if (gAudioSessionSuspendedContextToken == token) {
+                    gAudioSessionSuspendedContextToken = 0;
+                }
                 if(UseSilentSimulatorContext()) {
-                    std::lock_guard<std::mutex> lock(gSilentMutex);
+                    std::lock_guard<std::mutex> silentLock(gSilentMutex);
                     gSilentContexts.erase(token);
                 }
                 alcDestroyContext(context);
@@ -936,8 +972,10 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                     w[0] = token;
                 }
             } else {
+                std::lock_guard<std::mutex> lock(gAudioSessionSuspendMutex);
                 w[0] = RegisterHandle(alcGetCurrentContext(),
                                       HandleKind::Context);
+                w[1] = gAudioSessionSuspendedContextToken != 0 ? 1u : 0u;
             }
             break;
         case LC32_OPENAL_OP_alcGetContextsDevice: {
@@ -1095,6 +1133,37 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
     }
 
     return WriteGuest(guestPacket, &packet, sizeof(packet)) ? 1u : 0u;
+}
+
+extern "C" bool LC32SuspendOpenALBeforeAudioSessionDeactivation(void) {
+    if (UseSilentSimulatorContext()) return false;
+    std::lock_guard<std::mutex> lock(gAudioSessionSuspendMutex);
+    if (!HasTrackedContexts()) return false;
+    ALCcontext *current = alcGetCurrentContext();
+    if (current == nullptr) return false;
+    const uint32_t token = FindTrackedHandleToken(current, HandleKind::Context);
+    if (token == 0) return false;
+    if (alcMakeContextCurrent(nullptr) != ALC_TRUE) return false;
+    gAudioSessionSuspendedContextToken = token;
+    fprintf(stderr,
+        "LC32 audio: suspended OpenAL context 0x%x before audio session deactivation\n",
+        token);
+    return true;
+}
+
+extern "C" void LC32ResumeOpenALAfterAudioSessionActivation(void) {
+    if (UseSilentSimulatorContext()) return;
+    std::lock_guard<std::mutex> lock(gAudioSessionSuspendMutex);
+    const uint32_t token = gAudioSessionSuspendedContextToken;
+    if (token == 0) return;
+    gAudioSessionSuspendedContextToken = 0;
+    bool valid = false;
+    ALCcontext *context = ContextForToken(token, &valid);
+    if (!valid || context == nullptr) return;
+    const ALCboolean ok = alcMakeContextCurrent(context);
+    fprintf(stderr,
+        "LC32 audio: resumed OpenAL context 0x%x after audio session activation (ok=%d)\n",
+        token, ok == ALC_TRUE ? 1 : 0);
 }
 
 #pragma clang diagnostic pop

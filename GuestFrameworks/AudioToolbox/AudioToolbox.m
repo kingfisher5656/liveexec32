@@ -3504,3 +3504,11 @@ OSStatus ExtAudioFileSeek(ExtAudioFileRef file, SInt64 frameOffset) {
         LC32_AUDIO_U32((uintptr_t)file),
         (uint64_t)frameOffset);
 }
+
+OSStatus ExtAudioFileTell(ExtAudioFileRef file, SInt64 *outFrameOffset) {
+    if(!file || !outFrameOffset) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpExtAudioFileTell,
+        LC32_AUDIO_U32((uintptr_t)file),
+        LC32_AUDIO_U32((uintptr_t)outFrameOffset));
+}
