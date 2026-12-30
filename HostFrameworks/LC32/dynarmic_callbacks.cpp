@@ -2266,12 +2266,15 @@ public:
                 ((u64)cpu->Regs()[base + 1] << 32));
             hostSelector = number == 1006;
         }
+        const u32 mutexWaitAddr =
+            (number == SYS_psynch_mutexwait) ? cpu->Regs()[0] : 0;
         const uint64_t start = mach_absolute_time();
         CallSVCImpl(swi);
         const uint64_t ticks = mach_absolute_time() - start;
         LC32ProfileAddSVC(guestYieldSlept
             ? LC32ProfileYieldSleepNumber : number, insideRun, ticks);
         guestYieldSlept = false;
+        if (mutexWaitAddr) LC32ProfileNoteSlowMutexWait(mutexWaitAddr, ticks);
         if (hostKey) LC32ProfileAddHostCall(hostKey, hostSelector, ticks);
         if (insideRun) LC32ProfileNoteFpscr(cpu->Fpscr());
     }

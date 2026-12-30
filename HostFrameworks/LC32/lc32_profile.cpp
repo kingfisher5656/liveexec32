@@ -23,6 +23,7 @@
 int LC32ProfileActive = 0;
 extern "C" uint64_t LC32GuestMappedBytesForProfile(void);
 extern "C" void LC32_OpenGLES_ProfileReport(double seconds);
+extern "C" void LC32_AudioToolbox_ProfileReport(double seconds);
 extern "C" void LC32SlabStatsForProfile(void);
 extern "C" void LC32RetiredGuestMemoryForProfile(uint64_t *count, uint64_t *bytes);
 extern "C" void LC32DescribeGuestPageForProfile(uint32_t address, char *buffer, size_t size);
@@ -99,6 +100,14 @@ bool IsBlockingCall(int number) {
 std::mutex registryMutex;
 std::mutex slowPageMutex;              // slow-access page histogram
 std::unordered_map<uint32_t, uint64_t> slowPages; // page | 1 for writes
+struct SlowMutexWaitStats {
+    uint64_t count = 0;
+    uint64_t mainCount = 0;
+    uint64_t totalTicks = 0;
+    uint64_t maxTicks = 0;
+};
+std::mutex slowMutexWaitMutex;
+std::unordered_map<uint32_t, SlowMutexWaitStats> slowMutexWaits;
 std::vector<ThreadStats *> registry;
 std::atomic<uint64_t> frames{0};
 mach_timebase_info_data_t timebase;
@@ -231,6 +240,34 @@ void Report(double seconds) {
             "%llu mappings, %.0f MB\n", (unsigned long long)retiredCount,
             retiredBytes / MB);
         LC32_OpenGLES_ProfileReport(seconds);
+        LC32_AudioToolbox_ProfileReport(seconds);
+        {
+            std::vector<std::pair<uint32_t, SlowMutexWaitStats>> mutexWaits;
+            {
+                std::lock_guard<std::mutex> waitLock(slowMutexWaitMutex);
+                mutexWaits.assign(slowMutexWaits.begin(), slowMutexWaits.end());
+                slowMutexWaits.clear();
+            }
+            if(!mutexWaits.empty()) {
+                std::sort(mutexWaits.begin(), mutexWaits.end(),
+                    [](const auto &a, const auto &b) {
+                        return a.second.totalTicks > b.second.totalTicks;
+                    });
+                std::string text = "LC32PROF   slow #301 mutex waits (>=5ms):";
+                for(size_t i = 0; i < mutexWaits.size() && i < 6; ++i) {
+                    char item[96];
+                    snprintf(item, sizeof(item),
+                        " 0x%08x %.1fms(max=%.1fms,n=%llu,main=%llu)",
+                        mutexWaits[i].first,
+                        Ms(mutexWaits[i].second.totalTicks),
+                        Ms(mutexWaits[i].second.maxTicks),
+                        (unsigned long long)mutexWaits[i].second.count,
+                        (unsigned long long)mutexWaits[i].second.mainCount);
+                    text += item;
+                }
+                fprintf(stderr, "%s\n", text.c_str());
+            }
+        }
     }
     std::lock_guard<std::mutex> lock(registryMutex);
     {
@@ -540,4 +577,19 @@ extern "C" void LC32ProfileNoteFpscr(uint32_t fpscr) {
 
 extern "C" void LC32ProfileAddExclusiveWrite(void) {
     if(LC32ProfileActive) exclusiveWrites.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" void LC32ProfileNoteSlowMutexWait(uint32_t mutexAddress, uint64_t ticks) {
+    if(!LC32ProfileActive || !mutexAddress || Ms(ticks) < 5.0) return;
+    const bool isMain = pthread_main_np() != 0;
+    std::lock_guard<std::mutex> lock(slowMutexWaitMutex);
+    auto it = slowMutexWaits.find(mutexAddress);
+    if(it == slowMutexWaits.end()) {
+        if(slowMutexWaits.size() >= 32) return;
+        it = slowMutexWaits.emplace(mutexAddress, SlowMutexWaitStats{}).first;
+    }
+    it->second.count += 1;
+    if(isMain) it->second.mainCount += 1;
+    it->second.totalTicks += ticks;
+    if(ticks > it->second.maxTicks) it->second.maxTicks = ticks;
 }

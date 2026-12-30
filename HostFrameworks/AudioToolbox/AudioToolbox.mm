@@ -2,6 +2,7 @@
 @import Foundation;
 
 #include "bridge.h"
+#include "../LC32/lc32_profile.h"
 #include "../../GuestFrameworks/AudioToolbox/LC32AudioToolboxBridge.h"
 
 #include <objc/message.h>
@@ -155,6 +156,199 @@ enum class AudioQueueDirection : uint8_t {
 
 struct AudioQueueEntry;
 
+bool AudioQueueSkipActualStartTimeEnabled() {
+    static const bool enabled = [] {
+        const char *env = getenv("LC32_AUDIOQUEUE_SKIP_ACTUAL_START_TIME");
+        if(!env || !env[0]) return false;
+        const bool on = strcmp(env, "0") != 0 &&
+            strcasecmp(env, "false") != 0 &&
+            strcasecmp(env, "no") != 0 &&
+            strcasecmp(env, "off") != 0;
+        if(on) {
+            fprintf(stderr,
+                "LC32: AudioQueue skipping outActualStartTime on plain PCM "
+                "output enqueues (LC32_AUDIOQUEUE_SKIP_ACTUAL_START_TIME=1)\n");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+double AudioQueueTicksToMs(uint64_t ticks) {
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info = {1, 1};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    return static_cast<double>(ticks) * tb.numer / tb.denom / 1e6;
+}
+
+struct AudioQueueSpikeSample {
+    double elapsedSec = 0;
+    double totalMs = 0;
+    double setupMs = 0;
+    double lockMs = 0;
+    double copyMs = 0;
+    double nativeMs = 0;
+    double wbMs = 0;
+    int32_t inFlightBefore = 0;
+    OSStatus status = noErr;
+    AudioTimeStampFlags actualFlags = 0;
+    double leadMs = 0;
+};
+
+struct AudioQueueProfileState {
+    std::mutex mutex;
+    uint64_t firstEventTicks = 0;
+    uint64_t enqCalls = 0;
+    uint64_t enqWithParamsCalls = 0;
+    uint64_t enqErrors = 0;
+    uint64_t enqTotalTicks = 0, enqMaxTotalTicks = 0;
+    uint64_t enqSetupTicks = 0, enqMaxSetupTicks = 0;
+    uint64_t enqLockTicks = 0, enqMaxLockTicks = 0;
+    uint64_t enqCopyTicks = 0, enqMaxCopyTicks = 0;
+    uint64_t enqNativeTicks = 0, enqMaxNativeTicks = 0;
+    uint64_t enqWbTicks = 0, enqMaxWbTicks = 0;
+    uint64_t ge5 = 0, ge16 = 0, ge33 = 0, ge50 = 0, ge100 = 0;
+    uint64_t tsValid = 0, tsInvalid = 0;
+    bool hasLead = false;
+    double minLeadMs = 0, maxLeadMs = 0;
+    uint64_t cbCount = 0;
+    uint64_t cbDryCount = 0;
+    uint64_t cbBridgeTicks = 0, cbMaxBridgeTicks = 0;
+    uint64_t cbPickupTicks = 0, cbMaxPickupTicks = 0;
+    uint64_t cbGapMaxTicks = 0;
+    uint64_t cbScopeTicks = 0;
+    static constexpr size_t kMaxSpikes = 4;
+    size_t spikeCount = 0;
+    AudioQueueSpikeSample spikes[kMaxSpikes] = {};
+};
+
+AudioQueueProfileState audioQueueProfile;
+
+void RecordAudioQueueEnqueueProfile(
+        uint64_t nowTicks, bool withParameters,
+        uint64_t totalTicks, uint64_t setupTicks, uint64_t lockTicks,
+        uint64_t copyTicks, uint64_t nativeTicks, uint64_t wbTicks,
+        int32_t inFlightBefore, OSStatus status, bool hadActualStartSlot,
+        const AudioTimeStamp &actualStart) {
+    if(!LC32ProfileActive) return;
+    const double totalMs = AudioQueueTicksToMs(totalTicks);
+    double leadMs = 0;
+    bool leadValid = false;
+    if(hadActualStartSlot && status == noErr &&
+       (actualStart.mFlags & kAudioTimeStampHostTimeValid)) {
+        leadValid = true;
+        if(actualStart.mHostTime >= nowTicks) {
+            leadMs = AudioQueueTicksToMs(actualStart.mHostTime - nowTicks);
+        } else {
+            leadMs = -AudioQueueTicksToMs(nowTicks - actualStart.mHostTime);
+        }
+    }
+    std::lock_guard<std::mutex> lock(audioQueueProfile.mutex);
+    if(!audioQueueProfile.firstEventTicks)
+        audioQueueProfile.firstEventTicks = nowTicks;
+    ++audioQueueProfile.enqCalls;
+    if(withParameters) ++audioQueueProfile.enqWithParamsCalls;
+    if(status != noErr) ++audioQueueProfile.enqErrors;
+    audioQueueProfile.enqTotalTicks += totalTicks;
+    if(totalTicks > audioQueueProfile.enqMaxTotalTicks)
+        audioQueueProfile.enqMaxTotalTicks = totalTicks;
+    audioQueueProfile.enqSetupTicks += setupTicks;
+    if(setupTicks > audioQueueProfile.enqMaxSetupTicks)
+        audioQueueProfile.enqMaxSetupTicks = setupTicks;
+    audioQueueProfile.enqLockTicks += lockTicks;
+    if(lockTicks > audioQueueProfile.enqMaxLockTicks)
+        audioQueueProfile.enqMaxLockTicks = lockTicks;
+    audioQueueProfile.enqCopyTicks += copyTicks;
+    if(copyTicks > audioQueueProfile.enqMaxCopyTicks)
+        audioQueueProfile.enqMaxCopyTicks = copyTicks;
+    audioQueueProfile.enqNativeTicks += nativeTicks;
+    if(nativeTicks > audioQueueProfile.enqMaxNativeTicks)
+        audioQueueProfile.enqMaxNativeTicks = nativeTicks;
+    audioQueueProfile.enqWbTicks += wbTicks;
+    if(wbTicks > audioQueueProfile.enqMaxWbTicks)
+        audioQueueProfile.enqMaxWbTicks = wbTicks;
+    if(totalMs >= 5.0) ++audioQueueProfile.ge5;
+    if(totalMs >= 16.0) ++audioQueueProfile.ge16;
+    if(totalMs >= 33.0) ++audioQueueProfile.ge33;
+    if(totalMs >= 50.0) ++audioQueueProfile.ge50;
+    if(totalMs >= 100.0) ++audioQueueProfile.ge100;
+    if(hadActualStartSlot && status == noErr) {
+        if(leadValid) {
+            ++audioQueueProfile.tsValid;
+            if(!audioQueueProfile.hasLead) {
+                audioQueueProfile.hasLead = true;
+                audioQueueProfile.minLeadMs = leadMs;
+                audioQueueProfile.maxLeadMs = leadMs;
+            } else {
+                if(leadMs < audioQueueProfile.minLeadMs)
+                    audioQueueProfile.minLeadMs = leadMs;
+                if(leadMs > audioQueueProfile.maxLeadMs)
+                    audioQueueProfile.maxLeadMs = leadMs;
+            }
+        } else {
+            ++audioQueueProfile.tsInvalid;
+        }
+    }
+    if(totalMs >= 10.0) {
+        AudioQueueSpikeSample sample;
+        sample.elapsedSec = AudioQueueTicksToMs(
+            nowTicks - audioQueueProfile.firstEventTicks) / 1000.0;
+        sample.totalMs = totalMs;
+        sample.setupMs = AudioQueueTicksToMs(setupTicks);
+        sample.lockMs = AudioQueueTicksToMs(lockTicks);
+        sample.copyMs = AudioQueueTicksToMs(copyTicks);
+        sample.nativeMs = AudioQueueTicksToMs(nativeTicks);
+        sample.wbMs = AudioQueueTicksToMs(wbTicks);
+        sample.inFlightBefore = inFlightBefore;
+        sample.status = status;
+        sample.actualFlags = actualStart.mFlags;
+        sample.leadMs = leadMs;
+        if(audioQueueProfile.spikeCount < AudioQueueProfileState::kMaxSpikes) {
+            audioQueueProfile.spikes[audioQueueProfile.spikeCount++] = sample;
+        } else {
+            size_t minIdx = 0;
+            for(size_t i = 1; i < AudioQueueProfileState::kMaxSpikes; ++i) {
+                if(audioQueueProfile.spikes[i].totalMs <
+                   audioQueueProfile.spikes[minIdx].totalMs) {
+                    minIdx = i;
+                }
+            }
+            if(sample.totalMs > audioQueueProfile.spikes[minIdx].totalMs) {
+                audioQueueProfile.spikes[minIdx] = sample;
+            }
+        }
+    }
+}
+
+void RecordAudioQueueCallbackBridgeProfile(
+        bool dry, uint64_t gapTicks, uint64_t bridgeTicks) {
+    if(!LC32ProfileActive) return;
+    std::lock_guard<std::mutex> lock(audioQueueProfile.mutex);
+    ++audioQueueProfile.cbCount;
+    if(dry) ++audioQueueProfile.cbDryCount;
+    audioQueueProfile.cbBridgeTicks += bridgeTicks;
+    if(bridgeTicks > audioQueueProfile.cbMaxBridgeTicks)
+        audioQueueProfile.cbMaxBridgeTicks = bridgeTicks;
+    if(gapTicks > audioQueueProfile.cbGapMaxTicks)
+        audioQueueProfile.cbGapMaxTicks = gapTicks;
+}
+
+void RecordAudioQueueCallbackPickupProfile(uint64_t pickupTicks) {
+    if(!LC32ProfileActive) return;
+    std::lock_guard<std::mutex> lock(audioQueueProfile.mutex);
+    audioQueueProfile.cbPickupTicks += pickupTicks;
+    if(pickupTicks > audioQueueProfile.cbMaxPickupTicks)
+        audioQueueProfile.cbMaxPickupTicks = pickupTicks;
+}
+
+void RecordAudioQueueCallbackScopeProfile(uint64_t scopeTicks) {
+    if(!LC32ProfileActive) return;
+    std::lock_guard<std::mutex> lock(audioQueueProfile.mutex);
+    audioQueueProfile.cbScopeTicks += scopeTicks;
+}
+
 struct AudioQueuePropertyListenerEntry {
     std::weak_ptr<AudioQueueEntry> queueEntry;
     uintptr_t nativeCookie = 0;
@@ -180,6 +374,7 @@ struct AudioQueueEntry {
     u32 activeCallbacks = 0;
     bool disposing = false;
     bool offlineRender = false;
+    bool isLinearPCM = false;
     bool startPending = false;
     u64 startGeneration = 0;
     std::chrono::steady_clock::time_point startPendingUntil{};
@@ -193,6 +388,9 @@ struct AudioQueueEntry {
     std::mutex timelinesMutex;
     std::unordered_map<u32, AudioQueueTimelineRef> timelines;
     u32 nextTimelineToken = 1;
+    std::atomic<int32_t> enqueuedOutputCount{0};
+    std::atomic<uint64_t> lastCallbackSubmitTicks{0};
+    std::atomic<uint64_t> lastCallbackEntryTicks{0};
 };
 
 enum class RemoteIOOutputBufferState : uint8_t {
@@ -1034,7 +1232,11 @@ void MarkOutputAudioQueueBuffersAvailable(
     for(const auto &buffer : buffers) {
         if(!buffer) continue;
         std::lock_guard<std::mutex> lock(buffer->stateMutex);
-        buffer->outputEnqueued = false;
+        if(buffer->outputEnqueued) {
+            buffer->outputEnqueued = false;
+            entry->enqueuedOutputCount.fetch_sub(
+                1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1213,6 +1415,15 @@ void AudioQueueOutputCallbackBridge(
     AudioQueueCallbackUse callbackUse(entry);
     if(!callbackUse) return;
 
+    const uint64_t entryTicks = LC32ProfileNow();
+    uint64_t gapTicks = 0;
+    if(LC32ProfileActive) {
+        const uint64_t prevTicks = entry->lastCallbackEntryTicks.exchange(
+            entryTicks, std::memory_order_relaxed);
+        if(prevTicks && entryTicks > prevTicks)
+            gapTicks = entryTicks - prevTicks;
+    }
+
     std::shared_ptr<AudioQueueBufferEntry> buffer;
     {
         std::lock_guard<std::mutex> lock(entry->buffersMutex);
@@ -1221,9 +1432,15 @@ void AudioQueueOutputCallbackBridge(
         buffer = iterator->second;
     }
     if(!buffer) return;
+    bool dry = false;
     {
         std::lock_guard<std::mutex> lock(buffer->stateMutex);
-        buffer->outputEnqueued = false;
+        if(buffer->outputEnqueued) {
+            buffer->outputEnqueued = false;
+            const int32_t remaining = entry->enqueuedOutputCount.fetch_sub(
+                1, std::memory_order_relaxed) - 1;
+            dry = remaining <= 0;
+        }
     }
 
     const u32 arguments[] = {
@@ -1232,9 +1449,20 @@ void AudioQueueOutputCallbackBridge(
         entry->token,
         buffer->guestBuffer,
     };
-    if(!InvokeGuestAudioQueueFunction(
-            entry->guestCallbackThunk, arguments,
-            sizeof(arguments) / sizeof(arguments[0]))) {
+    const uint64_t submitTicks = LC32ProfileNow();
+    if(LC32ProfileActive) {
+        entry->lastCallbackSubmitTicks.store(
+            submitTicks, std::memory_order_relaxed);
+    }
+    const bool delivered = InvokeGuestAudioQueueFunction(
+        entry->guestCallbackThunk, arguments,
+        sizeof(arguments) / sizeof(arguments[0]));
+    if(LC32ProfileActive) {
+        const uint64_t endTicks = mach_absolute_time();
+        RecordAudioQueueCallbackBridgeProfile(
+            dry, gapTicks, endTicks > submitTicks ? endTicks - submitTicks : 0);
+    }
+    if(!delivered) {
         fprintf(stderr,
             "LC32: could not deliver AudioQueue output callback 0x%x\n",
             entry->guestCallback);
@@ -3611,6 +3839,7 @@ OSStatus DispatchAudioQueueNew(
     auto entry = std::make_shared<AudioQueueEntry>();
     entry->token = AllocateAudioQueueToken();
     entry->direction = direction;
+    entry->isLinearPCM = format.mFormatID == kAudioFormatLinearPCM;
     entry->guestCallback = SlotU32(call, 1);
     entry->guestCallbackThunk = SlotU32(call, 2);
     entry->guestUserData = SlotU32(call, 3);
@@ -3738,6 +3967,7 @@ OSStatus DispatchAudioQueueAllocateBuffer(
 
 OSStatus DispatchAudioQueueEnqueueBuffer(
         const LC32AudioToolboxCall &call, bool withParameters = false) {
+    const uint64_t tStart = LC32ProfileNow();
     if(!RequireSlots(call, withParameters ? 5 : 4)) return kAudio_ParamError;
     auto entry = FindAudioQueue(SlotU32(call, 0));
     AudioQueueUse queueUse(entry);
@@ -3807,11 +4037,19 @@ OSStatus DispatchAudioQueueEnqueueBuffer(
             queue, buffer->nativeBuffer, 0, nullptr);
     }
 
+    const uint64_t tBeforeLock = LC32ProfileNow();
     std::unique_lock<std::mutex> bufferLock(buffer->stateMutex);
+    const uint64_t tAfterLock = LC32ProfileNow();
     if(buffer->outputEnqueued) {
         return kAudioQueueErr_BufferInQueue;
     }
     buffer->outputEnqueued = true;
+    const int32_t inFlightBefore = entry->enqueuedOutputCount.fetch_add(
+        1, std::memory_order_relaxed);
+    auto releaseOutputEnqueued = [&] {
+        buffer->outputEnqueued = false;
+        entry->enqueuedOutputCount.fetch_sub(1, std::memory_order_relaxed);
+    };
 
     const u32 packetCount = SlotU32(call, 2);
     const u32 guestPacketDescriptions = SlotU32(call, 3);
@@ -3834,7 +4072,7 @@ OSStatus DispatchAudioQueueEnqueueBuffer(
        packetCount > kMaximumPropertyBytes /
             sizeof(AudioStreamPacketDescription) ||
        embeddedPacketCount > buffer->packetDescriptionCapacity) {
-        buffer->outputEnqueued = false;
+        releaseOutputEnqueued();
         return kAudio_ParamError;
     }
 
@@ -3843,7 +4081,7 @@ OSStatus DispatchAudioQueueEnqueueBuffer(
         packetDescriptions.reset(new(std::nothrow)
             AudioStreamPacketDescription[externalPacketCount]);
         if(!packetDescriptions) {
-            buffer->outputEnqueued = false;
+            releaseOutputEnqueued();
             return kAudio_MemFullError;
         }
     }
@@ -3861,26 +4099,47 @@ OSStatus DispatchAudioQueueEnqueueBuffer(
             static_cast<size_t>(embeddedPacketCount) *
                 sizeof(AudioStreamPacketDescription),
             buffer->nativeBuffer->mPacketDescriptions)))) {
-        buffer->outputEnqueued = false;
+        releaseOutputEnqueued();
         return kAudio_ParamError;
     }
 
+    const uint64_t tBeforeNative = LC32ProfileNow();
     buffer->nativeBuffer->mAudioDataByteSize = mirror.audioDataByteSize;
     buffer->nativeBuffer->mPacketDescriptionCount = embeddedPacketCount;
+    const bool skipActualStart = withParameters &&
+        AudioQueueSkipActualStartTimeEnabled() &&
+        entry->isLinearPCM &&
+        externalPacketCount == 0 && embeddedPacketCount == 0 &&
+        options.trimStart == 0 && options.trimEnd == 0 &&
+        options.parameterCount == 0 && options.startTime == 0 &&
+        options.actualStartTime != 0;
     const OSStatus status = withParameters
         ? AudioQueueEnqueueBufferWithParameters(queue, buffer->nativeBuffer,
             externalPacketCount, packetDescriptions.get(),
             options.trimStart, options.trimEnd, options.parameterCount,
             parameters.empty() ? nullptr : parameters.data(),
             options.startTime ? &start : nullptr,
-            options.actualStartTime ? &actualStart : nullptr)
+            (options.actualStartTime && !skipActualStart)
+                ? &actualStart : nullptr)
         : AudioQueueEnqueueBuffer(queue, buffer->nativeBuffer,
             externalPacketCount, packetDescriptions.get());
-    if(status != noErr) buffer->outputEnqueued = false;
+    const uint64_t tAfterNative = LC32ProfileNow();
+    if(status != noErr) releaseOutputEnqueued();
+    OSStatus finalStatus = status;
     if(status == noErr && options.actualStartTime &&
-       !WriteGuestBytes(options.actualStartTime, sizeof(actualStart), &actualStart))
-        return kAudio_ParamError;
-    return status;
+       !WriteGuestBytes(options.actualStartTime, sizeof(actualStart), &actualStart)) {
+        finalStatus = kAudio_ParamError;
+    }
+    if(LC32ProfileActive) {
+        const uint64_t tEnd = mach_absolute_time();
+        RecordAudioQueueEnqueueProfile(
+            tEnd, withParameters,
+            tEnd - tStart, tBeforeLock - tStart, tAfterLock - tBeforeLock,
+            tBeforeNative - tAfterLock, tAfterNative - tBeforeNative,
+            tEnd - tAfterNative, inFlightBefore, finalStatus,
+            withParameters && options.actualStartTime != 0, actualStart);
+    }
+    return finalStatus;
 }
 
 OSStatus DispatchAudioQueueSetOfflineRenderFormat(
@@ -4115,11 +4374,24 @@ OSStatus DispatchAudioQueueSetParameter(
 
 OSStatus DispatchAudioQueueCallbackScope(
         const LC32AudioToolboxCall &call, bool entering) {
+    const uint64_t tStart = LC32ProfileNow();
     if(!RequireSlots(call, 1) || !SlotU32(call, 0))
         return kAudio_ParamError;
     const u32 token = SlotU32(call, 0);
     if(entering) {
         ++audioQueueGuestCallbacksOnCurrentThread[token];
+        if(LC32ProfileActive) {
+            if(auto entry = FindAudioQueue(token)) {
+                const uint64_t submitTicks =
+                    entry->lastCallbackSubmitTicks.exchange(
+                        0, std::memory_order_relaxed);
+                if(submitTicks && tStart > submitTicks) {
+                    RecordAudioQueueCallbackPickupProfile(
+                        tStart - submitTicks);
+                }
+            }
+            RecordAudioQueueCallbackScopeProfile(mach_absolute_time() - tStart);
+        }
         return noErr;
     }
 
@@ -4133,6 +4405,9 @@ OSStatus DispatchAudioQueueCallbackScope(
         --iterator->second;
     } else {
         audioQueueGuestCallbacksOnCurrentThread.erase(iterator);
+    }
+    if(LC32ProfileActive) {
+        RecordAudioQueueCallbackScopeProfile(mach_absolute_time() - tStart);
     }
     return noErr;
 }
@@ -5189,4 +5464,165 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
             return static_cast<u32>(DispatchAudioServicesPlaySound(call, true));
     }
     return static_cast<u32>(kAudio_ParamError);
+}
+
+extern "C" void LC32_AudioToolbox_ProfileReport(double seconds) {
+    if(seconds <= 0) return;
+    AudioQueueProfileState snapshot;
+    {
+        std::lock_guard<std::mutex> lock(audioQueueProfile.mutex);
+        if(!audioQueueProfile.enqCalls && !audioQueueProfile.cbCount) return;
+        snapshot.enqCalls = audioQueueProfile.enqCalls;
+        snapshot.enqWithParamsCalls = audioQueueProfile.enqWithParamsCalls;
+        snapshot.enqErrors = audioQueueProfile.enqErrors;
+        snapshot.enqTotalTicks = audioQueueProfile.enqTotalTicks;
+        snapshot.enqMaxTotalTicks = audioQueueProfile.enqMaxTotalTicks;
+        snapshot.enqSetupTicks = audioQueueProfile.enqSetupTicks;
+        snapshot.enqMaxSetupTicks = audioQueueProfile.enqMaxSetupTicks;
+        snapshot.enqLockTicks = audioQueueProfile.enqLockTicks;
+        snapshot.enqMaxLockTicks = audioQueueProfile.enqMaxLockTicks;
+        snapshot.enqCopyTicks = audioQueueProfile.enqCopyTicks;
+        snapshot.enqMaxCopyTicks = audioQueueProfile.enqMaxCopyTicks;
+        snapshot.enqNativeTicks = audioQueueProfile.enqNativeTicks;
+        snapshot.enqMaxNativeTicks = audioQueueProfile.enqMaxNativeTicks;
+        snapshot.enqWbTicks = audioQueueProfile.enqWbTicks;
+        snapshot.enqMaxWbTicks = audioQueueProfile.enqMaxWbTicks;
+        snapshot.ge5 = audioQueueProfile.ge5;
+        snapshot.ge16 = audioQueueProfile.ge16;
+        snapshot.ge33 = audioQueueProfile.ge33;
+        snapshot.ge50 = audioQueueProfile.ge50;
+        snapshot.ge100 = audioQueueProfile.ge100;
+        snapshot.tsValid = audioQueueProfile.tsValid;
+        snapshot.tsInvalid = audioQueueProfile.tsInvalid;
+        snapshot.hasLead = audioQueueProfile.hasLead;
+        snapshot.minLeadMs = audioQueueProfile.minLeadMs;
+        snapshot.maxLeadMs = audioQueueProfile.maxLeadMs;
+        snapshot.cbCount = audioQueueProfile.cbCount;
+        snapshot.cbDryCount = audioQueueProfile.cbDryCount;
+        snapshot.cbBridgeTicks = audioQueueProfile.cbBridgeTicks;
+        snapshot.cbMaxBridgeTicks = audioQueueProfile.cbMaxBridgeTicks;
+        snapshot.cbPickupTicks = audioQueueProfile.cbPickupTicks;
+        snapshot.cbMaxPickupTicks = audioQueueProfile.cbMaxPickupTicks;
+        snapshot.cbGapMaxTicks = audioQueueProfile.cbGapMaxTicks;
+        snapshot.cbScopeTicks = audioQueueProfile.cbScopeTicks;
+        snapshot.spikeCount = audioQueueProfile.spikeCount;
+        for(size_t i = 0; i < snapshot.spikeCount; ++i)
+            snapshot.spikes[i] = audioQueueProfile.spikes[i];
+
+        audioQueueProfile.enqCalls = 0;
+        audioQueueProfile.enqWithParamsCalls = 0;
+        audioQueueProfile.enqErrors = 0;
+        audioQueueProfile.enqTotalTicks = 0;
+        audioQueueProfile.enqMaxTotalTicks = 0;
+        audioQueueProfile.enqSetupTicks = 0;
+        audioQueueProfile.enqMaxSetupTicks = 0;
+        audioQueueProfile.enqLockTicks = 0;
+        audioQueueProfile.enqMaxLockTicks = 0;
+        audioQueueProfile.enqCopyTicks = 0;
+        audioQueueProfile.enqMaxCopyTicks = 0;
+        audioQueueProfile.enqNativeTicks = 0;
+        audioQueueProfile.enqMaxNativeTicks = 0;
+        audioQueueProfile.enqWbTicks = 0;
+        audioQueueProfile.enqMaxWbTicks = 0;
+        audioQueueProfile.ge5 = 0;
+        audioQueueProfile.ge16 = 0;
+        audioQueueProfile.ge33 = 0;
+        audioQueueProfile.ge50 = 0;
+        audioQueueProfile.ge100 = 0;
+        audioQueueProfile.tsValid = 0;
+        audioQueueProfile.tsInvalid = 0;
+        audioQueueProfile.hasLead = false;
+        audioQueueProfile.minLeadMs = 0;
+        audioQueueProfile.maxLeadMs = 0;
+        audioQueueProfile.cbCount = 0;
+        audioQueueProfile.cbDryCount = 0;
+        audioQueueProfile.cbBridgeTicks = 0;
+        audioQueueProfile.cbMaxBridgeTicks = 0;
+        audioQueueProfile.cbPickupTicks = 0;
+        audioQueueProfile.cbMaxPickupTicks = 0;
+        audioQueueProfile.cbGapMaxTicks = 0;
+        audioQueueProfile.cbScopeTicks = 0;
+        audioQueueProfile.spikeCount = 0;
+    }
+
+    auto rateMs = [&](uint64_t ticks) {
+        return AudioQueueTicksToMs(ticks) / seconds;
+    };
+    fprintf(stderr,
+        "LC32PROF   audioqueue%s: enq %.1f/s (params %.1f/s, err %llu) | "
+        "total %.1fms/s (max %.1fms) = setup %.1f(max %.1f) + "
+        "lock %.1f(max %.1f) + copy %.1f(max %.1f) + native %.1f(max %.1f) + "
+        "wb %.1f(max %.1f) | >=5:%llu >=16:%llu >=33:%llu >=50:%llu >=100:%llu\n",
+        AudioQueueSkipActualStartTimeEnabled() ? " [notime]" : "",
+        snapshot.enqCalls / seconds,
+        snapshot.enqWithParamsCalls / seconds,
+        (unsigned long long)snapshot.enqErrors,
+        rateMs(snapshot.enqTotalTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxTotalTicks),
+        rateMs(snapshot.enqSetupTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxSetupTicks),
+        rateMs(snapshot.enqLockTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxLockTicks),
+        rateMs(snapshot.enqCopyTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxCopyTicks),
+        rateMs(snapshot.enqNativeTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxNativeTicks),
+        rateMs(snapshot.enqWbTicks),
+        AudioQueueTicksToMs(snapshot.enqMaxWbTicks),
+        (unsigned long long)snapshot.ge5,
+        (unsigned long long)snapshot.ge16,
+        (unsigned long long)snapshot.ge33,
+        (unsigned long long)snapshot.ge50,
+        (unsigned long long)snapshot.ge100);
+    if(snapshot.hasLead) {
+        fprintf(stderr,
+            "LC32PROF   audioqueue cb: %.1f/s (dry %llu, gapMax %.1fms) | "
+            "bridge %.1fms/s (max %.1fms), pickup %.1fms/s (max %.1fms), "
+            "scope %.1fms/s | ts valid=%llu invalid=%llu lead=[%.1f, %.1f]ms\n",
+            snapshot.cbCount / seconds,
+            (unsigned long long)snapshot.cbDryCount,
+            AudioQueueTicksToMs(snapshot.cbGapMaxTicks),
+            rateMs(snapshot.cbBridgeTicks),
+            AudioQueueTicksToMs(snapshot.cbMaxBridgeTicks),
+            rateMs(snapshot.cbPickupTicks),
+            AudioQueueTicksToMs(snapshot.cbMaxPickupTicks),
+            rateMs(snapshot.cbScopeTicks),
+            (unsigned long long)snapshot.tsValid,
+            (unsigned long long)snapshot.tsInvalid,
+            snapshot.minLeadMs, snapshot.maxLeadMs);
+    } else {
+        fprintf(stderr,
+            "LC32PROF   audioqueue cb: %.1f/s (dry %llu, gapMax %.1fms) | "
+            "bridge %.1fms/s (max %.1fms), pickup %.1fms/s (max %.1fms), "
+            "scope %.1fms/s | ts valid=%llu invalid=%llu\n",
+            snapshot.cbCount / seconds,
+            (unsigned long long)snapshot.cbDryCount,
+            AudioQueueTicksToMs(snapshot.cbGapMaxTicks),
+            rateMs(snapshot.cbBridgeTicks),
+            AudioQueueTicksToMs(snapshot.cbMaxBridgeTicks),
+            rateMs(snapshot.cbPickupTicks),
+            AudioQueueTicksToMs(snapshot.cbMaxPickupTicks),
+            rateMs(snapshot.cbScopeTicks),
+            (unsigned long long)snapshot.tsValid,
+            (unsigned long long)snapshot.tsInvalid);
+    }
+    if(snapshot.spikeCount > 0) {
+        std::sort(snapshot.spikes, snapshot.spikes + snapshot.spikeCount,
+            [](const AudioQueueSpikeSample &a, const AudioQueueSpikeSample &b) {
+                return a.totalMs > b.totalMs;
+            });
+        std::string line = "LC32PROF   audioqueue spikes (>=10ms):";
+        for(size_t i = 0; i < snapshot.spikeCount; ++i) {
+            const auto &s = snapshot.spikes[i];
+            char item[192];
+            snprintf(item, sizeof(item),
+                " t=%.1fs tot=%.1f(s=%.1f l=%.1f c=%.1f n=%.1f w=%.1f) "
+                "inF=%d st=%d fl=%u lead=%.1f;",
+                s.elapsedSec, s.totalMs, s.setupMs, s.lockMs, s.copyMs,
+                s.nativeMs, s.wbMs, s.inFlightBefore, static_cast<int>(s.status),
+                static_cast<unsigned>(s.actualFlags), s.leadMs);
+            line += item;
+        }
+        fprintf(stderr, "%s\n", line.c_str());
+    }
 }

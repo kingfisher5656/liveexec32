@@ -737,6 +737,9 @@ static NSString *LC32SummaryForGameValue(NSString *key, NSString *value) {
         }
         return [NSString stringWithFormat:@"Audio %@ ms", value];
     }
+    if([key isEqualToString:@"LC32_AUDIOQUEUE_SKIP_ACTUAL_START_TIME"])
+        return [value hasPrefix:@"0"] ? @"AudioQueue start time on"
+            : @"AudioQueue start time off";
     return key;
 }
 

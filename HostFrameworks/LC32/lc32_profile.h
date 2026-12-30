@@ -28,6 +28,7 @@ void LC32ProfileNoteFpscr(uint32_t fpscr);           /* guest FPSCR seen at a sy
 /* A bridged host call: key is a host function pointer, or a SEL when
  * isSelector is set. */
 void LC32ProfileAddHostCall(const void *key, int isSelector, uint64_t ticks);
+void LC32ProfileNoteSlowMutexWait(uint32_t mutexAddress, uint64_t ticks);
 
 #ifdef __cplusplus
 }

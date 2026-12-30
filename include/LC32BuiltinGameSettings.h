@@ -67,6 +67,16 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * Opt in to the adaptive RemoteIO queue (starts at 3, grows up to ~80 ms
      * on underruns) while keeping other games at low fixed 3-buffer latency. */
     {"com.gameloft.nova3", "LC32_REMOTEIO_LATENCY_MS", "auto"},
+    /* Super Hexagon 1.3.0 (Adobe AIR 13.0.0.83): calls
+     * AudioQueueEnqueueBufferWithParameters(..., &actualStart) inside its
+     * 2-buffer (46.4 ms) AudioQueue callback while holding CorePlayer+472
+     * soundLock. On iOS 27 hardware, requesting outActualStartTime causes
+     * AudioQueueEnqueueBufferWithParameters to stall 50-82 ms every ~0.53 s,
+     * draining the 2-buffer ring (audio hitches) and blocking the main thread
+     * on soundLock for 60-80 ms (~53 fps). AIR explicitly checks
+     * (actualStart.mFlags & kAudioTimeStampHostTimeValid) and falls back
+     * cleanly to 0 ms delay when mFlags == 0, restoring locked 60 fps. */
+    {"com.distractionware.superhexagon", "LC32_AUDIOQUEUE_SKIP_ACTUAL_START_TIME", "1"},
 };
 
 static inline const char *LC32BuiltinGameSettingValue(
