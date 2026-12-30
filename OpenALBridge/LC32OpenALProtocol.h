@@ -116,6 +116,7 @@ enum {
     LC32_OPENAL_OP_alcCaptureStart,
     LC32_OPENAL_OP_alcCaptureStop,
     LC32_OPENAL_OP_alcCaptureSamples,
+    LC32_OPENAL_OP_alBufferDataStatic,
 
     LC32_OPENAL_OP_COUNT
 };
@@ -136,15 +137,15 @@ enum {
 #if defined(__cplusplus)
 static_assert(sizeof(uint32_t) == 4, "OpenAL protocol requires 32-bit words");
 static_assert(sizeof(LC32OpenALPacket) == 32, "OpenAL packet layout changed");
-static_assert(LC32_OPENAL_OP_COUNT == 94, "OpenAL opcode table changed");
+static_assert(LC32_OPENAL_OP_COUNT == 95, "OpenAL opcode table changed");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(uint32_t) == 4, "OpenAL protocol requires 32-bit words");
 _Static_assert(sizeof(LC32OpenALPacket) == 32, "OpenAL packet layout changed");
-_Static_assert(LC32_OPENAL_OP_COUNT == 94, "OpenAL opcode table changed");
+_Static_assert(LC32_OPENAL_OP_COUNT == 95, "OpenAL opcode table changed");
 #else
 typedef char LC32OpenALUInt32MustBeFourBytes[(sizeof(uint32_t) == 4) ? 1 : -1];
 typedef char LC32OpenALPacketMustBe32Bytes[(sizeof(LC32OpenALPacket) == 32) ? 1 : -1];
-typedef char LC32OpenALMustHave93Opcodes[(LC32_OPENAL_OP_COUNT == 94) ? 1 : -1];
+typedef char LC32OpenALMustHave94Opcodes[(LC32_OPENAL_OP_COUNT == 95) ? 1 : -1];
 #endif
 
 #endif /* LC32_OPENAL_PROTOCOL_H */

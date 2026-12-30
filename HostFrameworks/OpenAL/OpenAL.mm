@@ -401,6 +401,122 @@ static void EmptyBufferUpload(std::vector<uint8_t> *bytes, ALenum format) {
     }
 }
 
+struct StaticBufferEntry {
+    uint32_t guestAddress = 0;
+    ALenum format = AL_NONE;
+    ALsizei size = 0;
+    ALsizei freq = 0;
+    uint64_t hashLo = 0;
+    uint64_t hashHi = 0;
+};
+
+std::mutex gStaticBuffersMutex;
+std::unordered_map<ALCdevice *, std::unordered_map<ALuint, StaticBufferEntry>>
+    gStaticBuffers;
+
+static void HashStaticBufferBytes(const uint8_t *data, size_t size,
+                                  uint64_t *outLo, uint64_t *outHi) {
+    uint64_t h1 = UINT64_C(0xcbf29ce484222325);
+    uint64_t h2 = UINT64_C(0x9e3779b97f4a7c15) ^ static_cast<uint64_t>(size);
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t word = 0;
+        memcpy(&word, data + i, sizeof(word));
+        h1 ^= word;
+        h1 *= UINT64_C(0x100000001b3);
+        h2 ^= word + UINT64_C(0x9e3779b97f4a7c15);
+        h2 = (h2 << 27) | (h2 >> 37);
+        h2 *= UINT64_C(0x94d049bb133111eb);
+    }
+    for (; i < size; ++i) {
+        const uint64_t b = data[i];
+        h1 ^= b;
+        h1 *= UINT64_C(0x100000001b3);
+        h2 ^= (b << ((i & 7u) * 8u)) ^ UINT64_C(0x517cc1b727220a95);
+        h2 *= UINT64_C(0x94d049bb133111eb);
+    }
+    h1 ^= h1 >> 33;
+    h2 ^= h2 >> 33;
+    *outLo = h1;
+    *outHi = h2;
+}
+
+static ALCdevice *CurrentOpenALDevice() {
+    ALCcontext *context = alcGetCurrentContext();
+    return context ? alcGetContextsDevice(context) : nullptr;
+}
+
+static void TrackStaticBuffer(ALCdevice *device, ALuint bid,
+                              uint32_t guestAddress, ALenum format,
+                              ALsizei size, ALsizei freq,
+                              uint64_t hashLo, uint64_t hashHi) {
+    if (!device || !bid) return;
+    std::lock_guard<std::mutex> lock(gStaticBuffersMutex);
+    gStaticBuffers[device][bid] = {
+        guestAddress, format, size, freq, hashLo, hashHi
+    };
+}
+
+static void ForgetStaticBuffer(ALCdevice *device, ALuint bid) {
+    if (!device || !bid) return;
+    std::lock_guard<std::mutex> lock(gStaticBuffersMutex);
+    auto devIt = gStaticBuffers.find(device);
+    if (devIt == gStaticBuffers.end()) return;
+    devIt->second.erase(bid);
+    if (devIt->second.empty()) gStaticBuffers.erase(devIt);
+}
+
+static void ForgetStaticBuffersForDevice(ALCdevice *device) {
+    if (!device) return;
+    std::lock_guard<std::mutex> lock(gStaticBuffersMutex);
+    gStaticBuffers.erase(device);
+}
+
+static void RefreshStaticBuffer(ALCdevice *device, ALuint bid) {
+    if (!device || !bid) return;
+    StaticBufferEntry entry;
+    {
+        std::lock_guard<std::mutex> lock(gStaticBuffersMutex);
+        auto devIt = gStaticBuffers.find(device);
+        if (devIt == gStaticBuffers.end()) return;
+        auto bufIt = devIt->second.find(bid);
+        if (bufIt == devIt->second.end()) return;
+        entry = bufIt->second;
+    }
+    if (entry.size <= 0 || !entry.guestAddress || !alIsBuffer(bid)) return;
+
+    std::vector<uint8_t> bytes;
+    if (!ReadGuestArray(entry.guestAddress, entry.size, &bytes)) return;
+    uint64_t newLo = 0, newHi = 0;
+    HashStaticBufferBytes(bytes.data(), bytes.size(), &newLo, &newHi);
+    if (newLo == entry.hashLo && newHi == entry.hashHi) return;
+
+    alBufferData(bid, entry.format, bytes.data(), entry.size, entry.freq);
+
+    std::lock_guard<std::mutex> lock(gStaticBuffersMutex);
+    auto devIt = gStaticBuffers.find(device);
+    if (devIt == gStaticBuffers.end()) return;
+    auto bufIt = devIt->second.find(bid);
+    if (bufIt == devIt->second.end()) return;
+    StaticBufferEntry &current = bufIt->second;
+    if (current.guestAddress == entry.guestAddress &&
+        current.format == entry.format &&
+        current.size == entry.size &&
+        current.freq == entry.freq) {
+        current.hashLo = newLo;
+        current.hashHi = newHi;
+    }
+}
+
+static void RefreshStaticBuffers(const ALuint *bids, ALsizei count) {
+    if (!bids || count <= 0) return;
+    ALCdevice *device = CurrentOpenALDevice();
+    if (!device) return;
+    for (ALsizei i = 0; i < count; ++i) {
+        RefreshStaticBuffer(device, bids[i]);
+    }
+}
+
 static ALCdevice *DeviceForToken(uint32_t token, bool *valid,
                                  ALenum *captureFormat = nullptr) {
     void *pointer = nullptr;
@@ -422,6 +538,7 @@ static ALCcontext *ContextForToken(uint32_t token, bool *valid) {
 bool IsPlaybackWork(uint32_t opcode) {
     switch(opcode) {
         case LC32_OPENAL_OP_alBufferData:
+        case LC32_OPENAL_OP_alBufferDataStatic:
         case LC32_OPENAL_OP_alDeleteBuffers:
         case LC32_OPENAL_OP_alDeleteSources:
         case LC32_OPENAL_OP_alGenBuffers:
@@ -455,7 +572,8 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
     bool valid = false;
 
     if(UseSilentSimulatorContext() && opcode > LC32_OPENAL_OP_INVALID &&
-       opcode < LC32_OPENAL_OP_alcCreateContext) {
+       (opcode < LC32_OPENAL_OP_alcCreateContext ||
+        opcode == LC32_OPENAL_OP_alBufferDataStatic)) {
         return DispatchSilentAL(opcode, packet) &&
             WriteGuest(guestPacket, &packet, sizeof(packet)) ? 1u : 0u;
     }
@@ -645,21 +763,42 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
                        static_cast<ALenum>(w[1]), values.data());
             break;
         }
-        case LC32_OPENAL_OP_alSourcei:
-            alSourcei(static_cast<ALuint>(w[0]), static_cast<ALenum>(w[1]),
-                      static_cast<ALint>(w[2]));
+        case LC32_OPENAL_OP_alSourcei: {
+            const ALuint source = static_cast<ALuint>(w[0]);
+            const ALenum param = static_cast<ALenum>(w[1]);
+            const ALint value = static_cast<ALint>(w[2]);
+            if (param == AL_BUFFER && value != 0 && alIsSource(source)) {
+                ALint state = AL_INITIAL;
+                alGetSourcei(source, AL_SOURCE_STATE, &state);
+                if (state != AL_PLAYING && state != AL_PAUSED) {
+                    RefreshStaticBuffer(CurrentOpenALDevice(),
+                                        static_cast<ALuint>(value));
+                }
+            }
+            alSourcei(source, param, value);
             break;
+        }
         case LC32_OPENAL_OP_alSource3i:
             alSource3i(static_cast<ALuint>(w[0]), static_cast<ALenum>(w[1]),
                 static_cast<ALint>(w[2]), static_cast<ALint>(w[3]),
                 static_cast<ALint>(w[4]));
             break;
         case LC32_OPENAL_OP_alSourceiv: {
+            const ALuint source = static_cast<ALuint>(w[0]);
+            const ALenum param = static_cast<ALenum>(w[1]);
             std::vector<ALint> values;
-            if (!ReadGuestArray(w[2], SourceVectorCount(w[1]), &values))
+            if (!ReadGuestArray(w[2], SourceVectorCount(param), &values))
                 return 0;
-            alSourceiv(static_cast<ALuint>(w[0]),
-                       static_cast<ALenum>(w[1]), values.data());
+            if (param == AL_BUFFER && !values.empty() && values[0] != 0 &&
+                alIsSource(source)) {
+                ALint state = AL_INITIAL;
+                alGetSourcei(source, AL_SOURCE_STATE, &state);
+                if (state != AL_PLAYING && state != AL_PAUSED) {
+                    RefreshStaticBuffer(CurrentOpenALDevice(),
+                                        static_cast<ALuint>(values[0]));
+                }
+            }
+            alSourceiv(source, param, values.data());
             break;
         }
         case LC32_OPENAL_OP_alGetSourcef: {
@@ -746,6 +885,9 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             if (opcode == LC32_OPENAL_OP_alSourceQueueBuffers) {
                 std::vector<ALuint> buffers;
                 if (!ReadGuestArray(w[2], count, &buffers)) return 0;
+                if (alIsSource(source)) {
+                    RefreshStaticBuffers(buffers.data(), count);
+                }
                 alSourceQueueBuffers(source, count, buffers.data());
             } else {
                 size_t ignored = 0;
@@ -770,22 +912,52 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             std::vector<ALuint> buffers;
             if (!ReadGuestArray(w[1], count, &buffers)) return 0;
             alDeleteBuffers(count, buffers.data());
+            if (ALCdevice *device = CurrentOpenALDevice()) {
+                for (ALuint bid : buffers) {
+                    if (bid && !alIsBuffer(bid)) {
+                        ForgetStaticBuffer(device, bid);
+                    }
+                }
+            }
             break;
         }
         case LC32_OPENAL_OP_alIsBuffer:
             w[0] = alIsBuffer(static_cast<ALuint>(w[0]));
             break;
-        case LC32_OPENAL_OP_alBufferData: {
+        case LC32_OPENAL_OP_alBufferData:
+        case LC32_OPENAL_OP_alBufferDataStatic: {
+            const bool isStatic =
+                opcode == LC32_OPENAL_OP_alBufferDataStatic;
+            const ALuint bid = static_cast<ALuint>(w[0]);
             const ALenum format = static_cast<ALenum>(w[1]);
+            const uint32_t guestAddress = w[2];
             const ALsizei size = static_cast<ALsizei>(w[3]);
+            const ALsizei freq = static_cast<ALsizei>(w[4]);
             size_t byteCount = 0;
             if (!TransferSize<uint8_t>(size, &byteCount)) return 0;
             std::vector<uint8_t> bytes;
-            if (!ReadGuestArray(w[2], size, &bytes)) return 0;
+            if (!ReadGuestArray(guestAddress, size, &bytes)) return 0;
+            uint64_t hashLo = 0, hashHi = 0;
+            if (isStatic && size > 0) {
+                HashStaticBufferBytes(bytes.data(), bytes.size(),
+                                      &hashLo, &hashHi);
+            }
             if (size == 0) EmptyBufferUpload(&bytes, format);
-            alBufferData(static_cast<ALuint>(w[0]), format, bytes.data(),
-                         static_cast<ALsizei>(bytes.size()),
-                         static_cast<ALsizei>(w[4]));
+            alBufferData(bid, format, bytes.data(),
+                         static_cast<ALsizei>(bytes.size()), freq);
+            if (ALCdevice *device = CurrentOpenALDevice()) {
+                if (!isStatic || size == 0 || !guestAddress || freq <= 0) {
+                    ForgetStaticBuffer(device, bid);
+                } else if (alIsBuffer(bid)) {
+                    ALint actualSize = -1, actualFreq = -1;
+                    alGetBufferi(bid, AL_SIZE, &actualSize);
+                    alGetBufferi(bid, AL_FREQUENCY, &actualFreq);
+                    if (actualSize == size && actualFreq == freq) {
+                        TrackStaticBuffer(device, bid, guestAddress, format,
+                                          size, freq, hashLo, hashHi);
+                    }
+                }
+            }
             break;
         }
         case LC32_OPENAL_OP_alBufferf:
@@ -1013,6 +1185,7 @@ uint32_t LC32_OpenAL_Dispatch(uint32_t opcode, uint32_t guestPacket,
             const ALCboolean result = valid && device != nullptr
                 ? alcCloseDevice(device) : ALC_FALSE;
             if (result == ALC_TRUE) {
+                ForgetStaticBuffersForDevice(device);
                 if(UseSilentSimulatorContext()) {
                     std::lock_guard<std::mutex> lock(gSilentMutex);
                     gSilentDevices.erase(device);

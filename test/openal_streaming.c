@@ -105,7 +105,47 @@ int main(void) {
     alSourcei(UINT32_MAX, AL_BUFFER, 0);
     CHECK(alGetError() == AL_INVALID_VALUE && alGetError() == AL_NO_ERROR, "first-error-sticky");
     alSourceStop(source);
+    alSourcef(source, AL_PITCH, 1.0f);
     alSourcei(source, AL_BUFFER, 0);
+    /* Static-buffer streaming: bind once with alBufferDataStatic, then mutate
+     * the guest PCM in place and requeue without calling alBufferDataStatic
+     * again (Final Fantasy II pattern). */
+    typedef void (*BufferDataStaticProc)(ALint, ALenum, const ALvoid *,
+                                         ALsizei, ALsizei);
+    BufferDataStaticProc bufferDataStatic =
+        (BufferDataStaticProc)alcGetProcAddress(NULL, "alBufferDataStatic");
+    CHECK(bufferDataStatic != NULL, "resolve-alBufferDataStatic");
+    if(bufferDataStatic) {
+        int16_t staticPcm[800];
+        for(unsigned i = 0; i < 800; ++i) staticPcm[i] = (int16_t)(i * 10);
+        bufferDataStatic((ALint)buffers[0], AL_FORMAT_MONO16,
+                         staticPcm, sizeof(staticPcm), 8000);
+        CHECK(alGetError() == AL_NO_ERROR, "static-buffer-initial-bind");
+        alSourceQueueBuffers(source, 1, buffers);
+        alSourcePlay(source);
+        wait_ms(200);
+        ALuint unq = 0;
+        alSourceUnqueueBuffers(source, 1, &unq);
+        CHECK(unq == buffers[0] && alGetError() == AL_NO_ERROR,
+              "static-buffer-unqueue");
+        for(unsigned i = 0; i < 800; ++i) staticPcm[i] = (int16_t)(-10000);
+        alSourceQueueBuffers(source, 1, buffers);
+        alSourcePlay(source);
+        wait_ms(200);
+        alSourceUnqueueBuffers(source, 1, &unq);
+        CHECK(unq == buffers[0] && alGetError() == AL_NO_ERROR,
+              "static-buffer-inplace-refresh-requeue");
+        /* Re-attaching via AL_BUFFER after another in-place mutation also works. */
+        alSourcei(source, AL_BUFFER, 0);
+        for(unsigned i = 0; i < 800; ++i) staticPcm[i] = (int16_t)(12345);
+        alSourcei(source, AL_BUFFER, (ALint)buffers[0]);
+        alSourcePlay(source);
+        wait_ms(200);
+        alSourceStop(source);
+        alSourcei(source, AL_BUFFER, 0);
+        CHECK(alGetError() == AL_NO_ERROR, "static-buffer-reattach-refresh");
+        alBufferData(buffers[0], AL_FORMAT_MONO16, pcm, sizeof(pcm), 8000);
+    }
     alSourceQueueBuffers(source, 1, buffers);
     alBufferData(buffers[1], AL_FORMAT_MONO16, pcm, sizeof(pcm), 16000);
     alSourceQueueBuffers(source, 1, buffers + 1);

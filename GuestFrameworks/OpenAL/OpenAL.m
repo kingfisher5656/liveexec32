@@ -365,10 +365,18 @@ LC32_OPENAL_VOID1(alcCaptureStart, ALCdevice *, device, LC32_OPENAL_PTR(device))
 LC32_OPENAL_VOID1(alcCaptureStop, ALCdevice *, device, LC32_OPENAL_PTR(device))
 LC32_OPENAL_VOID3(alcCaptureSamples, ALCdevice *, device, LC32_OPENAL_PTR(device), ALCvoid *, buffer, LC32_OPENAL_PTR(buffer), ALCsizei, samples, LC32_OPENAL_WORD(samples))
 
-/* The extension promises static storage; the bridge deliberately copies it. */
+/* Forward with its own opcode so the host remembers the guest buffer address
+ * and refreshes modified PCM when a streaming game requeues the buffer
+ * without calling alBufferDataStatic again (e.g. Final Fantasy II). */
 void alBufferDataStatic(ALint bid, ALenum format, const ALvoid *data,
                         ALsizei size, ALsizei freq) {
-    alBufferData((ALuint)bid, format, data, size, freq);
+    LC32_OPENAL_PACKET();
+    packet.words[0] = LC32_OPENAL_WORD((ALuint)bid);
+    packet.words[1] = LC32_OPENAL_WORD(format);
+    packet.words[2] = LC32_OPENAL_PTR(data);
+    packet.words[3] = LC32_OPENAL_WORD(size);
+    packet.words[4] = LC32_OPENAL_WORD(freq);
+    LC32_OPENAL_CALL(alBufferDataStatic);
 }
 
 /* Apple extension: a mixer-rate hint. The host mixer chooses its own rate. */

@@ -2519,6 +2519,26 @@ OSStatus AudioConverterReset(AudioConverterRef inAudioConverter) {
         LC32_AUDIO_U32((uintptr_t)inAudioConverter));
 }
 
+OSStatus AudioConverterConvertBuffer(
+        AudioConverterRef inAudioConverter,
+        UInt32 inInputDataSize,
+        const void *inInputData,
+        UInt32 *ioOutputDataSize,
+        void *outOutputData) {
+    if(!inAudioConverter || !ioOutputDataSize) return kAudio_ParamError;
+    if((inInputDataSize && !inInputData) ||
+       (*ioOutputDataSize && !outOutputData)) {
+        return kAudio_ParamError;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterConvertBuffer,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inInputDataSize),
+        LC32_AUDIO_U32((uintptr_t)inInputData),
+        LC32_AUDIO_U32((uintptr_t)ioOutputDataSize),
+        LC32_AUDIO_U32((uintptr_t)outOutputData));
+}
+
 OSStatus AudioConverterFillComplexBuffer(
         AudioConverterRef inAudioConverter,
         AudioConverterComplexInputDataProc inInputDataProc,

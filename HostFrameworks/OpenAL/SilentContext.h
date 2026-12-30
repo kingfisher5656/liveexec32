@@ -322,7 +322,8 @@ static bool DispatchSilentAL(uint32_t opcode, LC32OpenALPacket &packet) {
         }
         case LC32_OPENAL_OP_alIsSource: w[0] = c.sources.count(w[0]) != 0; break;
         case LC32_OPENAL_OP_alIsBuffer: w[0] = w[0] == 0 || d.buffers.count(w[0]) != 0; break;
-        case LC32_OPENAL_OP_alBufferData: {
+        case LC32_OPENAL_OP_alBufferData:
+        case LC32_OPENAL_OP_alBufferDataStatic: {
             auto it = d.buffers.find(w[0]);
             if(it == d.buffers.end()) { c.fail(AL_INVALID_NAME); break; }
             if(SilentBufferInUse(c.device, w[0])) { c.fail(AL_INVALID_OPERATION); break; }

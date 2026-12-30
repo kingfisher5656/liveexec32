@@ -426,5 +426,53 @@ int main(void) {
     passed &= disposePassed;
     printf("audio-converter-dispose: %s (%d)\n",
         disposePassed ? "PASS" : "FAIL", (int)disposeStatus);
+
+    /* AudioConverterConvertBuffer tests (direct PCM conversion + error paths). */
+    OSStatus (*convertBuffer)(AudioConverterRef, UInt32, const void *,
+        UInt32 *, void *) = AudioConverterConvertBuffer;
+    const SInt16 directInput[4] = { 1234, -5678, 32767, -32768 };
+    SInt16 directOutput[4] = { 0, 0, 0, 0 };
+    UInt32 directOutputSize = sizeof(directOutput);
+    const OSStatus invalidConvertStatus = convertBuffer(
+        invalidConverter, sizeof(directInput), directInput,
+        &directOutputSize, directOutput);
+    AudioConverterRef directConverter = NULL;
+    const OSStatus directNewStatus = AudioConverterNew(
+        &format, &format, &directConverter);
+    OSStatus directConvertStatus = kAudio_ParamError;
+    OSStatus directNullSizeStatus = noErr;
+    OSStatus directTooSmallStatus = noErr;
+    SInt16 sentinelOutput[2] = { 0x1111, 0x2222 };
+    UInt32 smallSize = sizeof(SInt16);
+    if(directNewStatus == noErr && directConverter) {
+        directNullSizeStatus = convertBuffer(
+            directConverter, sizeof(directInput), directInput, NULL,
+            directOutput);
+        directOutputSize = sizeof(directOutput);
+        directConvertStatus = convertBuffer(
+            directConverter, sizeof(directInput), directInput,
+            &directOutputSize, directOutput);
+        directTooSmallStatus = convertBuffer(
+            directConverter, sizeof(directInput), directInput,
+            &smallSize, sentinelOutput);
+        passed &= AudioConverterDispose(directConverter) == noErr;
+    }
+    const int directConvertPassed =
+        invalidConvertStatus == kAudio_ParamError &&
+        directNewStatus == noErr &&
+        directNullSizeStatus == kAudio_ParamError &&
+        directConvertStatus == noErr &&
+        directOutputSize == sizeof(directInput) &&
+        memcmp(directOutput, directInput, sizeof(directInput)) == 0 &&
+        directTooSmallStatus != noErr &&
+        sentinelOutput[1] == 0x2222;
+    passed &= directConvertPassed;
+    printf("audio-converter-convert-buffer: %s "
+           "(invalid=%d new=%d nullSize=%d status=%d outSize=%u tooSmall=%d)\n",
+        directConvertPassed ? "PASS" : "FAIL",
+        (int)invalidConvertStatus, (int)directNewStatus,
+        (int)directNullSizeStatus, (int)directConvertStatus,
+        (unsigned int)directOutputSize, (int)directTooSmallStatus);
+
     return !passed;
 }

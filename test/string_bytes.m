@@ -23,6 +23,71 @@
 static NSString *const longUnicodeLiteral =
     @"\u03b1" LC32_STRING_REPEAT_128(LC32_STRING_CHUNK) "\0\u03c9";
 
+static BOOL testMakeConstantString(void) {
+    char bufA[32];
+    char bufB[32];
+    strcpy(bufA, "ff2_bgm_title.caf");
+    strcpy(bufB, "ff2_bgm_title.caf");
+
+    CFStringRef s1 = __CFStringMakeConstantString(bufA);
+    CFStringRef s2 = __CFStringMakeConstantString(bufB);
+    strcpy(bufA, "OVERWRITTEN_DATA!");
+    strcpy(bufB, "SECOND_OVERWRITE!");
+
+    BOOL internPassed = s1 && s1 == s2 &&
+        CFStringGetLength(s1) == 17 &&
+        [(NSString *)s1 isEqualToString:@"ff2_bgm_title.caf"];
+    /* Constant strings are immortal: retain/release must not destroy them. */
+    if(s1) {
+        CFRetain(s1);
+        CFRelease(s1);
+        CFRelease(s1);
+        CFRelease(s1);
+        internPassed = internPassed &&
+            [(NSString *)s1 isEqualToString:@"ff2_bgm_title.caf"];
+    }
+
+    CFStringRef empty1 = __CFStringMakeConstantString("");
+    CFStringRef empty2 = __CFStringMakeConstantString("");
+    BOOL emptyPassed = empty1 && empty1 == empty2 &&
+        CFStringGetLength(empty1) == 0 &&
+        [(NSString *)empty1 isEqualToString:@""];
+
+    CFStringRef nullResult = __CFStringMakeConstantString(NULL);
+    BOOL nullPassed = nullResult == NULL;
+
+    /* Non-7-bit byte 0xe9 maps to ISO-8859-1 U+00E9 in 0x7c8 constant strings. */
+    const char latin1Const[] = { (char)0xe9, 0 };
+    CFStringRef nonAscii = __CFStringMakeConstantString(latin1Const);
+    BOOL nonAsciiPassed = nonAscii && CFStringGetLength(nonAscii) == 1 &&
+        CFStringGetCharacterAtIndex(nonAscii, 0) == 0x00e9;
+
+    /* Multipage C string exercises detached host copy path. */
+    const size_t longLen = 5000;
+    char *longBuf = malloc(longLen + 1);
+    BOOL longPassed = NO;
+    if(longBuf) {
+        memset(longBuf, 'Z', longLen);
+        longBuf[0] = 'A';
+        longBuf[longLen - 1] = 'Q';
+        longBuf[longLen] = '\0';
+        CFStringRef longStr = __CFStringMakeConstantString(longBuf);
+        memset(longBuf, 'X', longLen);
+        free(longBuf);
+        longPassed = longStr &&
+            CFStringGetLength(longStr) == (CFIndex)longLen &&
+            CFStringGetCharacterAtIndex(longStr, 0) == 'A' &&
+            CFStringGetCharacterAtIndex(longStr, (CFIndex)longLen - 1) == 'Q';
+    }
+
+    BOOL passed = internPassed && emptyPassed && nullPassed &&
+        nonAsciiPassed && longPassed;
+    printf("cfstring-make-constant: %s (intern=%d empty=%d null=%d nonAscii=%d long=%d)\n",
+           passed ? "PASS" : "FAIL",
+           internPassed, emptyPassed, nullPassed, nonAsciiPassed, longPassed);
+    return passed;
+}
+
 static BOOL testLongUnicodeLiteral(void) {
     const NSUInteger payloadLength = 128 * 36;
     const NSUInteger expectedLength = payloadLength + 3;
@@ -242,10 +307,12 @@ int main(void) {
     const BOOL wideCStringPassed = testLegacyWideCStringPadding();
     const BOOL deprecatedCStringPassed = testDeprecatedCString();
     const BOOL dataInputPassed = testDataInputBytes();
+    const BOOL makeConstantPassed = testMakeConstantString();
 
     [pool drain];
     return !(utf8Passed && latin1Passed && charactersPassed &&
              allCharactersPassed && utf32Passed && emptyUTF32Passed &&
              noCopyPassed && longUnicodePassed && wideCStringPassed &&
-             deprecatedCStringPassed && dataInputPassed);
+             deprecatedCStringPassed && dataInputPassed &&
+             makeConstantPassed);
 }

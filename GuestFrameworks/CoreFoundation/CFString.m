@@ -1,8 +1,113 @@
 #import <CoreFoundation/CoreFoundation+LC32.h>
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct LC32ConstantStringEntry {
+    LC32ConstantStringProxy proxy;
+    struct LC32ConstantStringEntry *next;
+    uint32_t hash;
+    char bytes[];
+} LC32ConstantStringEntry;
+
+static pthread_mutex_t LC32ConstantStringMutex = PTHREAD_MUTEX_INITIALIZER;
+static LC32ConstantStringEntry **LC32ConstantStringBuckets = NULL;
+static size_t LC32ConstantStringBucketCount = 0;
+static size_t LC32ConstantStringCount = 0;
+
+static uint32_t LC32ConstantStringHash(const char *bytes, size_t length) {
+    uint32_t hash = 2166136261u;
+    for(size_t i = 0; i < length; ++i) {
+        hash ^= (unsigned char)bytes[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+static void LC32ConstantStringMaybeGrow(void) {
+    if(LC32ConstantStringBucketCount &&
+       LC32ConstantStringCount * 4 < LC32ConstantStringBucketCount * 3) {
+        return;
+    }
+    const size_t newCount = LC32ConstantStringBucketCount
+        ? LC32ConstantStringBucketCount * 2 : 64;
+    if(newCount <= LC32ConstantStringBucketCount ||
+       newCount > SIZE_MAX / sizeof(*LC32ConstantStringBuckets)) {
+        return;
+    }
+    LC32ConstantStringEntry **newBuckets =
+        calloc(newCount, sizeof(*newBuckets));
+    if(!newBuckets) return;
+
+    const size_t mask = newCount - 1;
+    for(size_t i = 0; i < LC32ConstantStringBucketCount; ++i) {
+        LC32ConstantStringEntry *entry = LC32ConstantStringBuckets[i];
+        while(entry) {
+            LC32ConstantStringEntry *next = entry->next;
+            const size_t slot = entry->hash & mask;
+            entry->next = newBuckets[slot];
+            newBuckets[slot] = entry;
+            entry = next;
+        }
+    }
+    free(LC32ConstantStringBuckets);
+    LC32ConstantStringBuckets = newBuckets;
+    LC32ConstantStringBucketCount = newCount;
+}
+
+CFStringRef __CFStringMakeConstantString(const char *cStr) {
+    if(!cStr) return NULL;
+    const size_t length = strlen(cStr);
+    if(length > INT32_MAX ||
+       length > SIZE_MAX - sizeof(LC32ConstantStringEntry) - 1) {
+        return NULL;
+    }
+    const uint32_t hash = LC32ConstantStringHash(cStr, length);
+
+    pthread_mutex_lock(&LC32ConstantStringMutex);
+    if(LC32ConstantStringBucketCount) {
+        const size_t slot = hash & (LC32ConstantStringBucketCount - 1);
+        for(LC32ConstantStringEntry *entry = LC32ConstantStringBuckets[slot];
+            entry; entry = entry->next) {
+            if(entry->hash == hash && entry->proxy.length == length &&
+               memcmp(entry->bytes, cStr, length) == 0) {
+                pthread_mutex_unlock(&LC32ConstantStringMutex);
+                return (CFStringRef)&entry->proxy;
+            }
+        }
+    }
+
+    LC32ConstantStringMaybeGrow();
+    if(!LC32ConstantStringBucketCount) {
+        pthread_mutex_unlock(&LC32ConstantStringMutex);
+        return NULL;
+    }
+
+    LC32ConstantStringEntry *entry =
+        malloc(sizeof(LC32ConstantStringEntry) + length + 1);
+    if(!entry) {
+        pthread_mutex_unlock(&LC32ConstantStringMutex);
+        return NULL;
+    }
+    entry->proxy.isa = __CFConstantStringClassReference;
+    entry->proxy.flags = 0x7c8;
+    entry->proxy.bytes = entry->bytes;
+    entry->proxy.length = (uint32_t)length;
+    entry->hash = hash;
+    memcpy(entry->bytes, cStr, length);
+    entry->bytes[length] = '\0';
+
+    const size_t slot = hash & (LC32ConstantStringBucketCount - 1);
+    entry->next = LC32ConstantStringBuckets[slot];
+    LC32ConstantStringBuckets[slot] = entry;
+    LC32ConstantStringCount++;
+    pthread_mutex_unlock(&LC32ConstantStringMutex);
+    return (CFStringRef)&entry->proxy;
+}
 
 static Boolean LC32CFStringValidLength(CFIndex length) {
     return length >= 0 && (uint64_t)length <= INT32_MAX;

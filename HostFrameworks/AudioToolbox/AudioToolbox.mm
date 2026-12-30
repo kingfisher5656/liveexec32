@@ -2872,6 +2872,76 @@ OSStatus DispatchAudioConverterReset(
     return status;
 }
 
+OSStatus DispatchAudioConverterConvertBuffer(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5) || !SlotU32(call, 3)) {
+        return kAudio_ParamError;
+    }
+    auto entry = FindAudioConverter(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+    if(ActiveAudioConverterFillScope::Contains(entry.get())) {
+        return kAudio_ParamError;
+    }
+
+    const u32 inputSize = SlotU32(call, 1);
+    const u32 guestInput = SlotU32(call, 2);
+    const u32 guestOutputSize = SlotU32(call, 3);
+    const u32 guestOutput = SlotU32(call, 4);
+
+    u32 outputCapacity = 0;
+    if(!ReadGuestU32(guestOutputSize, outputCapacity) ||
+       inputSize > kMaximumAudioBytes ||
+       outputCapacity > kMaximumAudioBytes ||
+       (inputSize && (!guestInput ||
+        static_cast<uint64_t>(guestInput) + inputSize >
+            static_cast<uint64_t>(UINT32_MAX) + 1)) ||
+       (outputCapacity && (!guestOutput ||
+        static_cast<uint64_t>(guestOutput) + outputCapacity >
+            static_cast<uint64_t>(UINT32_MAX) + 1))) {
+        return kAudio_ParamError;
+    }
+
+    try {
+        std::vector<uint8_t> inputStorage(inputSize);
+        if(inputSize && !ReadGuestBytes(guestInput, inputSize,
+                inputStorage.data())) {
+            return kAudio_ParamError;
+        }
+        std::vector<uint8_t> outputStorage(outputCapacity);
+        uint8_t emptyInput = 0;
+        uint8_t emptyOutput = 0;
+        const void *hostInput = inputSize
+            ? inputStorage.data() : (guestInput ? &emptyInput : nullptr);
+        void *hostOutput = outputCapacity
+            ? outputStorage.data() : (guestOutput ? &emptyOutput : nullptr);
+
+        UInt32 outputSize = outputCapacity;
+        OSStatus status;
+        {
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            if(!entry->converter) return kAudio_ParamError;
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            status = AudioConverterConvertBuffer(
+                entry->converter, inputSize, hostInput,
+                &outputSize, hostOutput);
+        }
+        if(status == noErr && outputSize > outputCapacity) {
+            return kAudio_ParamError;
+        }
+        if(outputSize <= outputCapacity &&
+           !WriteGuestU32(guestOutputSize, outputSize)) {
+            return kAudio_ParamError;
+        }
+        if(status == noErr && outputSize &&
+           !WriteGuestBytes(guestOutput, outputSize, outputStorage.data())) {
+            return kAudio_ParamError;
+        }
+        return status;
+    } catch(const std::bad_alloc &) {
+        return kAudio_MemFullError;
+    }
+}
+
 OSStatus DispatchAudioConverterFillComplexBuffer(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 6) || !SlotU32(call, 1) ||
@@ -5414,6 +5484,9 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioConverterReset:
             return static_cast<u32>(
                 DispatchAudioConverterReset(call));
+        case LC32AudioToolboxOpAudioConverterConvertBuffer:
+            return static_cast<u32>(
+                DispatchAudioConverterConvertBuffer(call));
         case LC32AudioToolboxOpAudioConverterFillComplexBuffer:
             return static_cast<u32>(
                 DispatchAudioConverterFillComplexBuffer(call));
