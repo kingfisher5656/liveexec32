@@ -1252,6 +1252,8 @@ void LC32LegacyMoviePlayerSetFullscreenAnimated(id self, SEL cmd,
         self, cmd, fullscreen, animated);
 }
 
+void LC32AttachRootlessIPadDirectMovieTapSkip(UIView *view);
+
 void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     LC32SetMoviePlayerStopped(self, false);
     objc_setAssociatedObject(self, LC32MoviePlayerPreparedKey, @YES,
@@ -1268,6 +1270,10 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
     if(!startedOffMain) {
         LC32FitUnsizedControllerMovie(self, false);
         LC32TurnMovieInGameCanvas(self);
+        if([self respondsToSelector:@selector(view)]) {
+            LC32AttachRootlessIPadDirectMovieTapSkip(
+                ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)));
+        }
         // Once, as the app starts it: never over a later stop or relayout.
         LC32FillGuestCanvasWithMovie(self);
         LC32KeepMovieContainerTurned(self);
@@ -1277,6 +1283,11 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
         dispatch_get_main_queue(), ^{
             LC32FitUnsizedControllerMovie(weakPlayer, true);
             LC32TurnMovieInGameCanvas(weakPlayer);
+            if(weakPlayer && [weakPlayer respondsToSelector:@selector(view)]) {
+                LC32AttachRootlessIPadDirectMovieTapSkip(
+                    ((UIView *(*)(id, SEL))objc_msgSend)(
+                        weakPlayer, @selector(view)));
+            }
             if(startedOffMain) LC32KeepMovieContainerTurned(weakPlayer);
             LC32ShowStandaloneMovie(weakPlayer);
         });
@@ -1797,6 +1808,19 @@ void LC32UpdateMovieProxyContainmentOnMain(UIView *self, SEL cmd,
         __weak id weakPlayer = player;
         dispatch_async(dispatch_get_main_queue(), ^{
             LC32TurnMovieInGameCanvas(weakPlayer);
+        });
+    }
+    /* An MPMoviePlayerViewController's view added straight to a rootless iPad
+     * UIWindow (e.g. Brothers in Arms 2 HD) runs AVPlayerViewController inline
+     * without showing Done/playback controls even when controlStyle != None.
+     * Defer to the next run-loop turn so any synchronous setControlStyle:0 or
+     * setFullscreen:YES right after addSubview: settles first. */
+    if(!leaving && effectiveWindow && superview == effectiveWindow &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad) {
+        __weak UIView *weakView = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LC32AttachRootlessIPadDirectMovieTapSkip(weakView);
         });
     }
 }
@@ -2611,6 +2635,80 @@ void LC32FinishEmbeddedPresenterRestore(UIView *view, int remaining) {
     }
     LC32RestoreEmbeddedPresenterGeometry(view, true);
 }
+
+void LC32InstallRootlessIPadMovieTapSkip(UIView *view, id player,
+                                         UIViewController *controller,
+                                         const char *placement) {
+    if([player respondsToSelector:@selector(setControlStyle:)]) {
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
+            player, @selector(setControlStyle:), 0 /* None */);
+    }
+    LC32LegacyMovieSkipTarget *target = [LC32LegacyMovieSkipTarget new];
+    target.lc32_player = player;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:target action:@selector(lc32_skip:)];
+    tap.delegate = target;
+    tap.cancelsTouchesInView = NO;
+    view.userInteractionEnabled = YES;
+    [view addGestureRecognizer:tap];
+    objc_setAssociatedObject(view, LC32MovieSkipTargetKey, target,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIViewController *playback =
+        [player respondsToSelector:@selector(playerViewController)]
+        ? ((UIViewController *(*)(id, SEL))objc_msgSend)(
+            player, @selector(playerViewController)) : nil;
+    UIView *playbackView = playback.viewIfLoaded;
+    if(playbackView && [playbackView isDescendantOfView:view] &&
+            playbackView.userInteractionEnabled) {
+        playbackView.userInteractionEnabled = NO;
+    }
+    fprintf(stderr, "LC32: %s %s in rootless iPad window, tap skips\n",
+        placement, object_getClassName(controller));
+}
+
+/* An MPMoviePlayerViewController whose view is added straight to a rootless
+ * iPad UIWindow (e.g. Brothers in Arms 2 HD, SDK 4.0: sets controlStyle =
+ * Fullscreen and fullscreen = YES before addSubview:, with no custom Skip
+ * button) runs AVPlayerViewController inline inside _MPMoviePlayerProxyView.
+ * AVKit never displays a Done button or playback controls in that inline
+ * container, yet still intercepts taps. When the app left user interaction and
+ * controls enabled without entering AVKit fullscreen, drop the hidden controls
+ * and let a tap skip the movie. */
+void LC32AttachRootlessIPadDirectMovieTapSkip(UIView *view) {
+    if(!view || LC32GetGuestExecutableSDKVersion() >= 0x80000 ||
+            UIDevice.currentDevice.userInterfaceIdiom !=
+                UIUserInterfaceIdiomPad ||
+            !view.userInteractionEnabled ||
+            objc_getAssociatedObject(view, LC32MovieSkipTargetKey) ||
+            objc_getAssociatedObject(view, LC32MovieTurnedInGameCanvasKey))
+        return;
+    UIWindow *window = view.window;
+    if(!window || view.superview != window ||
+            [window isKindOfClass:LC32LegacyMovieOverlayWindow.class] ||
+            LC32WindowIsLandscapeGamePortraitCanvas(window))
+        return;
+    UIViewController *root = window.rootViewController;
+    Class syntheticRoot = NSClassFromString(@"LC32LegacyWindowRootController");
+    if(root && (!syntheticRoot || ![root isKindOfClass:syntheticRoot])) return;
+    UIResponder *next = view.nextResponder;
+    Class movieController = NSClassFromString(@"MPMoviePlayerViewController");
+    if(!movieController || ![next isKindOfClass:movieController]) return;
+    UIViewController *controller = (UIViewController *)next;
+    if(controller.presentingViewController) return;
+    id player = LC32MoviePlayerOfController(controller);
+    if(!player || LC32MoviePlayerWasStopped(player) ||
+            objc_getAssociatedObject(player, LC32MoviePlayerFinishedKey))
+        return;
+    if([player respondsToSelector:@selector(isFullscreen)] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(player, @selector(isFullscreen)))
+        return;
+    const bool userCanExit =
+        [player respondsToSelector:@selector(controlStyle)] &&
+        ((NSInteger (*)(id, SEL))objc_msgSend)(
+            player, @selector(controlStyle)) != 0 /* None */;
+    if(!userCanExit) return;
+    LC32InstallRootlessIPadMovieTapSkip(view, player, controller, "direct");
+}
 } // namespace
 
 /* LegacyAlerts.mm, before UIKit starts a dismissal: remember where the app
@@ -2723,31 +2821,7 @@ extern "C" void LC32UIKitAttachRootlessIPadMovieTapSkip(UIView *view) {
         ((NSInteger (*)(id, SEL))objc_msgSend)(
             player, @selector(controlStyle)) != 0 /* None */;
     if(!userCanExit) return;
-    if([player respondsToSelector:@selector(setControlStyle:)]) {
-        ((void (*)(id, SEL, NSInteger))objc_msgSend)(
-            player, @selector(setControlStyle:), 0 /* None */);
-    }
-    LC32LegacyMovieSkipTarget *target = [LC32LegacyMovieSkipTarget new];
-    target.lc32_player = player;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-        initWithTarget:target action:@selector(lc32_skip:)];
-    tap.delegate = target;
-    tap.cancelsTouchesInView = NO;
-    view.userInteractionEnabled = YES;
-    [view addGestureRecognizer:tap];
-    objc_setAssociatedObject(view, LC32MovieSkipTargetKey, target,
-        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIViewController *playback =
-        [player respondsToSelector:@selector(playerViewController)]
-        ? ((UIViewController *(*)(id, SEL))objc_msgSend)(
-            player, @selector(playerViewController)) : nil;
-    UIView *playbackView = playback.viewIfLoaded;
-    if(playbackView && [playbackView isDescendantOfView:view] &&
-            playbackView.userInteractionEnabled) {
-        playbackView.userInteractionEnabled = NO;
-    }
-    fprintf(stderr, "LC32: presented %s in rootless iPad window, tap skips\n",
-        object_getClassName(controller));
+    LC32InstallRootlessIPadMovieTapSkip(view, player, controller, "presented");
 }
 
 __attribute__((constructor)) static void LC32RegisterLegacyMoviePlayerHook() {
