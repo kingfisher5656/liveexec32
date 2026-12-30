@@ -208,6 +208,7 @@ typedef enum : uint32_t {
     LC32CoreFoundationOpDateFormatterCreateISO8601Formatter = 238,
     LC32CoreFoundationOpNumberFormatterGetDecimalInfoForCurrencyCode = 239,
     LC32CoreFoundationOpLocaleCreateCanonicalIdentifierFromScriptCodes = 240,
+    LC32CoreFoundationOpAbsoluteTimeGetGregorianDate = 241,
 
     /* CFSet operations used by the guest Security framework. */
     LC32CoreFoundationOpSetCreate = 300,

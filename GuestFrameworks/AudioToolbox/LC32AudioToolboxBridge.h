@@ -113,6 +113,10 @@ typedef enum : uint32_t {
     LC32AudioToolboxOpAudioSessionGetPropertySize = 72,
     LC32AudioToolboxOpExtAudioFileTell = 73,
     LC32AudioToolboxOpAudioConverterConvertBuffer = 74,
+    LC32AudioToolboxOpAudioConverterGetProperty = 75,
+    LC32AudioToolboxOpAudioConverterSetProperty = 76,
+    LC32AudioToolboxOpAudioFormatGetPropertyInfo = 77,
+    LC32AudioToolboxOpAudioFormatGetProperty = 78,
 } LC32AudioToolboxOpcode;
 
 #endif

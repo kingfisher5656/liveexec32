@@ -2519,6 +2519,70 @@ OSStatus AudioConverterReset(AudioConverterRef inAudioConverter) {
         LC32_AUDIO_U32((uintptr_t)inAudioConverter));
 }
 
+OSStatus AudioConverterGetProperty(
+        AudioConverterRef inAudioConverter,
+        AudioConverterPropertyID inPropertyID,
+        UInt32 *ioPropertyDataSize,
+        void *outPropertyData) {
+    if(!inAudioConverter || !ioPropertyDataSize) return kAudio_ParamError;
+    if(*ioPropertyDataSize && !outPropertyData) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterGetProperty,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
+OSStatus AudioConverterSetProperty(
+        AudioConverterRef inAudioConverter,
+        AudioConverterPropertyID inPropertyID,
+        UInt32 inPropertyDataSize,
+        const void *inPropertyData) {
+    if(!inAudioConverter) return kAudio_ParamError;
+    if(inPropertyDataSize && !inPropertyData) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioConverterSetProperty,
+        LC32_AUDIO_U32((uintptr_t)inAudioConverter),
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)inPropertyData));
+}
+
+OSStatus AudioFormatGetPropertyInfo(
+        AudioFormatPropertyID inPropertyID,
+        UInt32 inSpecifierSize,
+        const void *inSpecifier,
+        UInt32 *outPropertyDataSize) {
+    if(!outPropertyDataSize) return kAudio_ParamError;
+    if(inSpecifierSize && !inSpecifier) return kAudio_ParamError;
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFormatGetPropertyInfo,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)outPropertyDataSize));
+}
+
+OSStatus AudioFormatGetProperty(
+        AudioFormatPropertyID inPropertyID,
+        UInt32 inSpecifierSize,
+        const void *inSpecifier,
+        UInt32 *ioPropertyDataSize,
+        void *outPropertyData) {
+    if(inSpecifierSize && !inSpecifier) return kAudio_ParamError;
+    if(ioPropertyDataSize && *ioPropertyDataSize && !outPropertyData) {
+        return kAudio_ParamError;
+    }
+    return (OSStatus)LC32_AUDIO_CALL(
+        LC32AudioToolboxOpAudioFormatGetProperty,
+        LC32_AUDIO_U32(inPropertyID),
+        LC32_AUDIO_U32(inSpecifierSize),
+        LC32_AUDIO_U32((uintptr_t)inSpecifier),
+        LC32_AUDIO_U32((uintptr_t)ioPropertyDataSize),
+        LC32_AUDIO_U32((uintptr_t)outPropertyData));
+}
+
 OSStatus AudioConverterConvertBuffer(
         AudioConverterRef inAudioConverter,
         UInt32 inInputDataSize,

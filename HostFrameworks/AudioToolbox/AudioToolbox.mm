@@ -27,12 +27,21 @@ constexpr size_t kMaximumAudioBytes = 256u * 1024u * 1024u;
 constexpr u32 kMaximumAudioBuffers = 64;
 /* The RemoteIO sink defaults to a fixed three guest quanta (32 ms for 512
  * frames at 48 kHz) so existing games keep their low latency and A/V sync.
+ * Games that request a sub-10 ms hardware IO buffer duration (e.g. Final
+ * Fantasy IV's 5 ms / 220 frames at 44.1 kHz) otherwise get a 3-buffer ring
+ * (15 ms) smaller than a single iOS hardware AudioQueue slice (~21.3 ms at
+ * 48 kHz / 1024 frames), starving on every pull and going silent on device;
+ * whenever three quanta fall below 29 ms, size the minimum ring to ~40 ms
+ * (~2 hardware slices, capped at kRemoteIOOutputMaximumBufferCount) while
+ * leaving all >= ~10 ms games untouched at three buffers.
  * LC32_REMOTEIO_LATENCY_MS=auto (or adaptive) opts a game in to adaptive
- * growth (3 buffers, +2 per dry event up to ~80 ms) for games like N.O.V.A. 3
- * that starve at three buffers on device. A numeric value (10-1000) fixes the
- * target queue depth in milliseconds instead. */
+ * growth (starting at the minimum ring, +2 per dry event up to ~80 ms) for
+ * games like N.O.V.A. 3 that starve at three buffers on device. A numeric
+ * value (10-1000) fixes the target queue depth in milliseconds instead. */
 constexpr u32 kRemoteIOOutputMinimumBufferCount = 3;
 constexpr u32 kRemoteIOOutputMaximumBufferCount = 16;
+constexpr double kRemoteIOOutputMinimumDefaultMilliseconds = 29.0;
+constexpr double kRemoteIOOutputSubSliceTargetMilliseconds = 40.0;
 constexpr u32 kRemoteIOOutputDefaultLatencyMilliseconds = 80;
 constexpr u32 kRemoteIOOutputGrowthBuffers = 2;
 /* Starvation that follows a longer stall (a movie pausing the game's audio,
@@ -2027,6 +2036,14 @@ RemoteIOOutputLatency RemoteIOOutputLatencySetting() {
     return latency;
 }
 
+u32 ClampRemoteIOOutputBufferCount(double wantedBuffers) {
+    if(!(wantedBuffers > kRemoteIOOutputMinimumBufferCount))
+        return kRemoteIOOutputMinimumBufferCount;
+    if(wantedBuffers >= kRemoteIOOutputMaximumBufferCount)
+        return kRemoteIOOutputMaximumBufferCount;
+    return static_cast<u32>(ceil(wantedBuffers));
+}
+
 OSStatus ConfigureRemoteIOOutputEntry(
         RemoteIOOutputEntry &entry,
         const AudioStreamBasicDescription &inputFormat,
@@ -2085,21 +2102,31 @@ OSStatus ConfigureRemoteIOOutputEntry(
     entry.nativeBytesPerFrame = nativeFormat.mBytesPerFrame;
     entry.nativeBufferBytes = static_cast<u32>(nativeBufferBytes);
     entry.nonInterleaved = nonInterleaved;
+    const double minimumRingMilliseconds =
+        1000.0 * kRemoteIOOutputMinimumBufferCount * framesPerQuantum /
+        guestFormat.mSampleRate;
+    const u32 defaultBuffers =
+        minimumRingMilliseconds < kRemoteIOOutputMinimumDefaultMilliseconds
+            ? ClampRemoteIOOutputBufferCount(
+                  kRemoteIOOutputSubSliceTargetMilliseconds *
+                  guestFormat.mSampleRate / (1000.0 * framesPerQuantum))
+            : kRemoteIOOutputMinimumBufferCount;
     const RemoteIOOutputLatency latency = RemoteIOOutputLatencySetting();
     if(latency.mode == RemoteIOOutputLatencyMode::DefaultFixed) {
-        entry.bufferCount = kRemoteIOOutputMinimumBufferCount;
-        entry.queueLimit = kRemoteIOOutputMinimumBufferCount;
+        entry.bufferCount = defaultBuffers;
+        entry.queueLimit = defaultBuffers;
     } else {
-        const double wantedBuffers = latency.milliseconds *
-            guestFormat.mSampleRate / (1000.0 * framesPerQuantum);
-        entry.bufferCount = wantedBuffers <= kRemoteIOOutputMinimumBufferCount
-            ? kRemoteIOOutputMinimumBufferCount
-            : wantedBuffers >= kRemoteIOOutputMaximumBufferCount
-                ? kRemoteIOOutputMaximumBufferCount
-                : static_cast<u32>(ceil(wantedBuffers));
-        entry.queueLimit =
-            latency.mode == RemoteIOOutputLatencyMode::FixedMilliseconds
-                ? entry.bufferCount : kRemoteIOOutputMinimumBufferCount;
+        const u32 targetBuffers = ClampRemoteIOOutputBufferCount(
+            latency.milliseconds * guestFormat.mSampleRate /
+            (1000.0 * framesPerQuantum));
+        if(latency.mode == RemoteIOOutputLatencyMode::FixedMilliseconds) {
+            entry.bufferCount = targetBuffers;
+            entry.queueLimit = targetBuffers;
+        } else {
+            entry.bufferCount = targetBuffers < defaultBuffers
+                ? defaultBuffers : targetBuffers;
+            entry.queueLimit = defaultBuffers;
+        }
     }
     const double timeoutMilliseconds =
         3000.0 * framesPerQuantum / guestFormat.mSampleRate;
@@ -2872,6 +2899,383 @@ OSStatus DispatchAudioConverterReset(
     return status;
 }
 
+bool IsRawAudioConverterProperty(AudioConverterPropertyID property) {
+    switch(property) {
+        case kAudioConverterPropertyMinimumInputBufferSize:
+        case kAudioConverterPropertyMinimumOutputBufferSize:
+        case kAudioConverterPropertyMaximumInputPacketSize:
+        case kAudioConverterPropertyMaximumOutputPacketSize:
+        case kAudioConverterPropertyCalculateInputBufferSize:
+        case kAudioConverterPropertyCalculateOutputBufferSize:
+        case kAudioConverterPropertyInputCodecParameters:
+        case kAudioConverterPropertyOutputCodecParameters:
+        case kAudioConverterSampleRateConverterComplexity:
+        case kAudioConverterSampleRateConverterQuality:
+        case kAudioConverterSampleRateConverterInitialPhase:
+        case kAudioConverterCodecQuality:
+        case kAudioConverterPrimeMethod:
+        case kAudioConverterPrimeInfo:
+        case kAudioConverterChannelMap:
+        case kAudioConverterDecompressionMagicCookie:
+        case kAudioConverterCompressionMagicCookie:
+        case kAudioConverterEncodeBitRate:
+        case kAudioConverterEncodeAdjustableSampleRate:
+        case kAudioConverterInputChannelLayout:
+        case kAudioConverterOutputChannelLayout:
+        case kAudioConverterApplicableEncodeBitRates:
+        case kAudioConverterAvailableEncodeBitRates:
+        case kAudioConverterApplicableEncodeSampleRates:
+        case kAudioConverterAvailableEncodeSampleRates:
+        case kAudioConverterAvailableEncodeChannelLayoutTags:
+        case kAudioConverterCurrentOutputStreamDescription:
+        case kAudioConverterCurrentInputStreamDescription:
+        case kAudioConverterPropertyBitDepthHint:
+        case kAudioConverterPropertyPerformDownmix:
+        case kAudioConverterPropertyChannelMixMap:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsInOutAudioConverterGetProperty(AudioConverterPropertyID property) {
+    return property == kAudioConverterPropertyCalculateInputBufferSize ||
+        property == kAudioConverterPropertyCalculateOutputBufferSize;
+}
+
+OSStatus DispatchAudioConverterGetProperty(
+        const LC32AudioToolboxCall &call) {
+    static_assert(sizeof(AudioStreamBasicDescription) == 40);
+    static_assert(sizeof(AudioConverterPrimeInfo) == 8);
+    static_assert(sizeof(AudioValueRange) == 16);
+    static_assert(sizeof(AudioChannelDescription) == 20);
+    static_assert(sizeof(AudioChannelLayout) == 32);
+
+    if(!RequireSlots(call, 4) || !SlotU32(call, 2)) {
+        return kAudio_ParamError;
+    }
+    const AudioConverterPropertyID property = SlotU32(call, 1);
+    if(!IsRawAudioConverterProperty(property)) {
+        return kAudioConverterErr_PropertyNotSupported;
+    }
+    auto entry = FindAudioConverter(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+    if(ActiveAudioConverterFillScope::Contains(entry.get())) {
+        return kAudio_ParamError;
+    }
+
+    const u32 guestSize = SlotU32(call, 2);
+    const u32 guestData = SlotU32(call, 3);
+    u32 requestedSize = 0;
+    if(!ReadGuestU32(guestSize, requestedSize) ||
+       requestedSize > kMaximumPropertyBytes ||
+       (requestedSize && (!guestData ||
+        static_cast<uint64_t>(guestData) + requestedSize >
+            static_cast<uint64_t>(UINT32_MAX) + 1))) {
+        return kAudio_ParamError;
+    }
+
+    try {
+        std::vector<uint8_t> bytes(requestedSize);
+        if(IsInOutAudioConverterGetProperty(property) && requestedSize &&
+           !ReadGuestBytes(guestData, requestedSize, bytes.data())) {
+            return kAudio_ParamError;
+        }
+        uint8_t emptyData = 0;
+        void *hostData = requestedSize
+            ? bytes.data() : (guestData ? &emptyData : nullptr);
+        UInt32 returnedSize = requestedSize;
+        OSStatus status;
+        {
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            if(!entry->converter) return kAudio_ParamError;
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            status = AudioConverterGetProperty(
+                entry->converter, property, &returnedSize, hostData);
+        }
+        if(status == noErr && returnedSize > requestedSize) {
+            return kAudio_ParamError;
+        }
+        if(!WriteGuestU32(guestSize, returnedSize)) {
+            return kAudio_ParamError;
+        }
+        if(status == noErr && returnedSize &&
+           !WriteGuestBytes(guestData, returnedSize, bytes.data())) {
+            return kAudio_ParamError;
+        }
+        return status;
+    } catch(const std::bad_alloc &) {
+        return kAudio_MemFullError;
+    }
+}
+
+OSStatus DispatchAudioConverterSetProperty(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 4)) return kAudio_ParamError;
+    const AudioConverterPropertyID property = SlotU32(call, 1);
+    if(!IsRawAudioConverterProperty(property)) {
+        return kAudioConverterErr_PropertyNotSupported;
+    }
+    auto entry = FindAudioConverter(SlotU32(call, 0));
+    if(!entry) return kAudio_ParamError;
+    if(ActiveAudioConverterFillScope::Contains(entry.get())) {
+        return kAudio_ParamError;
+    }
+
+    const u32 byteCount = SlotU32(call, 2);
+    const u32 guestData = SlotU32(call, 3);
+    if(byteCount > kMaximumPropertyBytes ||
+       (byteCount && (!guestData ||
+        static_cast<uint64_t>(guestData) + byteCount >
+            static_cast<uint64_t>(UINT32_MAX) + 1))) {
+        return kAudio_ParamError;
+    }
+
+    try {
+        std::vector<uint8_t> bytes(byteCount);
+        if(byteCount && !ReadGuestBytes(guestData, byteCount, bytes.data())) {
+            return kAudio_ParamError;
+        }
+        AudioStreamBasicDescription asbd = {};
+        const bool isASBD =
+            (property == kAudioConverterCurrentInputStreamDescription ||
+             property == kAudioConverterCurrentOutputStreamDescription) &&
+            byteCount == sizeof(AudioStreamBasicDescription);
+        if(isASBD) {
+            memcpy(&asbd, bytes.data(), sizeof(asbd));
+            asbd.mReserved = 0;
+            memcpy(bytes.data(), &asbd, sizeof(asbd));
+        }
+        uint8_t emptyData = 0;
+        const void *hostData = byteCount
+            ? bytes.data() : (guestData ? &emptyData : nullptr);
+        OSStatus status;
+        {
+            std::lock_guard<std::mutex> lock(entry->mutex);
+            if(!entry->converter) return kAudio_ParamError;
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            status = AudioConverterSetProperty(
+                entry->converter, property, byteCount, hostData);
+            if(status == noErr &&
+               property == kAudioConverterCurrentInputStreamDescription &&
+               isASBD) {
+                entry->sourceNeedsPacketDescriptions =
+                    asbd.mBytesPerPacket == 0 || asbd.mFramesPerPacket == 0;
+            }
+        }
+        return status;
+    } catch(const std::bad_alloc &) {
+        return kAudio_MemFullError;
+    }
+}
+
+bool IsRawAudioFormatProperty(AudioFormatPropertyID property) {
+    switch(property) {
+        case kAudioFormatProperty_FormatInfo:
+        case kAudioFormatProperty_EncodeFormatIDs:
+        case kAudioFormatProperty_DecodeFormatIDs:
+        case kAudioFormatProperty_FormatIsVBR:
+        case kAudioFormatProperty_FormatIsExternallyFramed:
+        case kAudioFormatProperty_FormatEmploysDependentPackets:
+        case kAudioFormatProperty_FormatIsEncrypted:
+        case kAudioFormatProperty_Encoders:
+        case kAudioFormatProperty_Decoders:
+        case kAudioFormatProperty_AvailableEncodeBitRates:
+        case kAudioFormatProperty_AvailableEncodeSampleRates:
+        case kAudioFormatProperty_AvailableEncodeChannelLayoutTags:
+        case kAudioFormatProperty_AvailableEncodeNumberChannels:
+        case kAudioFormatProperty_AvailableDecodeNumberChannels:
+        case kAudioFormatProperty_ASBDFromESDS:
+        case kAudioFormatProperty_ChannelLayoutFromESDS:
+        case kAudioFormatProperty_ASBDFromMPEGPacket:
+        case kAudioFormatProperty_BitmapForLayoutTag:
+        case kAudioFormatProperty_NumberOfChannelsForLayout:
+        case kAudioFormatProperty_ChannelLayoutHash:
+        case kAudioFormatProperty_ValidateChannelLayout:
+        case kAudioFormatProperty_ChannelLayoutForTag:
+        case kAudioFormatProperty_TagForChannelLayout:
+        case kAudioFormatProperty_ChannelLayoutForBitmap:
+        case kAudioFormatProperty_TagsForNumberOfChannels:
+        case kAudioFormatProperty_ID3TagSize:
+#if TARGET_OS_IPHONE
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        case kAudioFormatProperty_HardwareCodecCapabilities:
+#pragma clang diagnostic pop
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsAudioFormatASBDSpecifierProperty(AudioFormatPropertyID property) {
+    switch(property) {
+        case kAudioFormatProperty_FormatIsVBR:
+        case kAudioFormatProperty_FormatIsExternallyFramed:
+        case kAudioFormatProperty_FormatEmploysDependentPackets:
+        case kAudioFormatProperty_AvailableEncodeChannelLayoutTags:
+        case kAudioFormatProperty_AvailableEncodeNumberChannels:
+        case kAudioFormatProperty_AvailableDecodeNumberChannels:
+            return true;
+        default:
+            return false;
+    }
+}
+
+OSStatus DispatchAudioFormatGetPropertyInfo(
+        const LC32AudioToolboxCall &call) {
+    static_assert(sizeof(AudioClassDescription) == 12);
+    if(!RequireSlots(call, 4) || !SlotU32(call, 3)) {
+        return kAudio_ParamError;
+    }
+    const AudioFormatPropertyID property = SlotU32(call, 0);
+    if(!IsRawAudioFormatProperty(property)) {
+        return kAudioFormatUnsupportedPropertyError;
+    }
+
+    const u32 specifierSize = SlotU32(call, 1);
+    const u32 guestSpecifier = SlotU32(call, 2);
+    const u32 guestOutSize = SlotU32(call, 3);
+    if(specifierSize > kMaximumPropertyBytes ||
+       (specifierSize && (!guestSpecifier ||
+        static_cast<uint64_t>(guestSpecifier) + specifierSize >
+            static_cast<uint64_t>(UINT32_MAX) + 1))) {
+        return kAudio_ParamError;
+    }
+
+    try {
+        std::vector<uint8_t> specifierBytes(specifierSize);
+        if(specifierSize &&
+           !ReadGuestBytes(guestSpecifier, specifierSize,
+               specifierBytes.data())) {
+            return kAudio_ParamError;
+        }
+        if(IsAudioFormatASBDSpecifierProperty(property) &&
+           specifierSize == sizeof(AudioStreamBasicDescription)) {
+            AudioStreamBasicDescription asbd = {};
+            memcpy(&asbd, specifierBytes.data(), sizeof(asbd));
+            asbd.mReserved = 0;
+            memcpy(specifierBytes.data(), &asbd, sizeof(asbd));
+        }
+        uint8_t emptySpecifier = 0;
+        const void *hostSpecifier = specifierSize
+            ? specifierBytes.data()
+            : (guestSpecifier ? &emptySpecifier : nullptr);
+        UInt32 dataSize = 0;
+        OSStatus status;
+        {
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            status = AudioFormatGetPropertyInfo(
+                property, specifierSize, hostSpecifier, &dataSize);
+        }
+        if(status == noErr && !WriteGuestU32(guestOutSize, dataSize)) {
+            return kAudio_ParamError;
+        }
+        return status;
+    } catch(const std::bad_alloc &) {
+        return kAudio_MemFullError;
+    }
+}
+
+OSStatus DispatchAudioFormatGetProperty(
+        const LC32AudioToolboxCall &call) {
+    if(!RequireSlots(call, 5)) return kAudio_ParamError;
+    const AudioFormatPropertyID property = SlotU32(call, 0);
+    if(!IsRawAudioFormatProperty(property)) {
+        return kAudioFormatUnsupportedPropertyError;
+    }
+
+    const u32 specifierSize = SlotU32(call, 1);
+    const u32 guestSpecifier = SlotU32(call, 2);
+    const u32 guestOutSize = SlotU32(call, 3);
+    const u32 guestOutData = SlotU32(call, 4);
+    if(specifierSize > kMaximumPropertyBytes ||
+       (specifierSize && (!guestSpecifier ||
+        static_cast<uint64_t>(guestSpecifier) + specifierSize >
+            static_cast<uint64_t>(UINT32_MAX) + 1))) {
+        return kAudio_ParamError;
+    }
+    if(property != kAudioFormatProperty_ValidateChannelLayout &&
+       !guestOutSize) {
+        return kAudio_ParamError;
+    }
+
+    u32 requestedSize = 0;
+    if(guestOutSize) {
+        if(!ReadGuestU32(guestOutSize, requestedSize) ||
+           requestedSize > kMaximumPropertyBytes ||
+           (requestedSize && (!guestOutData ||
+            static_cast<uint64_t>(guestOutData) + requestedSize >
+                static_cast<uint64_t>(UINT32_MAX) + 1))) {
+            return kAudio_ParamError;
+        }
+    }
+
+    try {
+        std::vector<uint8_t> specifierBytes(specifierSize);
+        if(specifierSize &&
+           !ReadGuestBytes(guestSpecifier, specifierSize,
+               specifierBytes.data())) {
+            return kAudio_ParamError;
+        }
+        if(IsAudioFormatASBDSpecifierProperty(property) &&
+           specifierSize == sizeof(AudioStreamBasicDescription)) {
+            AudioStreamBasicDescription asbd = {};
+            memcpy(&asbd, specifierBytes.data(), sizeof(asbd));
+            asbd.mReserved = 0;
+            memcpy(specifierBytes.data(), &asbd, sizeof(asbd));
+        }
+
+        std::vector<uint8_t> outBytes(requestedSize);
+        if(property == kAudioFormatProperty_FormatInfo && requestedSize) {
+            if(!ReadGuestBytes(guestOutData, requestedSize, outBytes.data())) {
+                return kAudio_ParamError;
+            }
+            if(requestedSize == sizeof(AudioStreamBasicDescription)) {
+                AudioStreamBasicDescription asbd = {};
+                memcpy(&asbd, outBytes.data(), sizeof(asbd));
+                asbd.mReserved = 0;
+                memcpy(outBytes.data(), &asbd, sizeof(asbd));
+            }
+        }
+
+        uint8_t emptySpecifier = 0;
+        uint8_t emptyOut = 0;
+        const void *hostSpecifier = specifierSize
+            ? specifierBytes.data()
+            : (guestSpecifier ? &emptySpecifier : nullptr);
+        void *hostOut = nullptr;
+        if(guestOutSize) {
+            hostOut = requestedSize
+                ? outBytes.data() : (guestOutData ? &emptyOut : nullptr);
+        }
+        UInt32 returnedSize = requestedSize;
+        OSStatus status;
+        {
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            status = AudioFormatGetProperty(
+                property, specifierSize, hostSpecifier,
+                guestOutSize ? &returnedSize : nullptr, hostOut);
+        }
+        if(guestOutSize) {
+            if(status == noErr && returnedSize > requestedSize) {
+                return kAudio_ParamError;
+            }
+            if(!WriteGuestU32(guestOutSize, returnedSize)) {
+                return kAudio_ParamError;
+            }
+            if(status == noErr && returnedSize &&
+               !WriteGuestBytes(guestOutData, returnedSize, outBytes.data())) {
+                return kAudio_ParamError;
+            }
+        }
+        return status;
+    } catch(const std::bad_alloc &) {
+        return kAudio_MemFullError;
+    }
+}
+
 OSStatus DispatchAudioConverterConvertBuffer(
         const LC32AudioToolboxCall &call) {
     if(!RequireSlots(call, 5) || !SlotU32(call, 3)) {
@@ -3020,8 +3424,7 @@ OSStatus DispatchAudioConverterFillComplexBuffer(
             .audioStorage = &entry->callbackAudioStorage,
             .packetDescriptions =
                 &entry->callbackPacketDescriptions,
-            .sourceNeedsPacketDescriptions =
-                entry->sourceNeedsPacketDescriptions,
+            .sourceNeedsPacketDescriptions = false,
         };
 
         UInt32 returnedPackets = requestedPackets;
@@ -3029,6 +3432,8 @@ OSStatus DispatchAudioConverterFillComplexBuffer(
         {
             std::lock_guard<std::mutex> lock(entry->mutex);
             if(!entry->converter) return kAudio_ParamError;
+            inputContext.sourceNeedsPacketDescriptions =
+                entry->sourceNeedsPacketDescriptions;
             entry->pendingReset = false;
             {
                 ActiveAudioConverterFillScope activeFill(entry.get());
@@ -5484,6 +5889,18 @@ extern "C" u32 LC32_AudioToolbox_Dispatch(u32 opcode, u32 guestCall, u32) {
         case LC32AudioToolboxOpAudioConverterReset:
             return static_cast<u32>(
                 DispatchAudioConverterReset(call));
+        case LC32AudioToolboxOpAudioConverterGetProperty:
+            return static_cast<u32>(
+                DispatchAudioConverterGetProperty(call));
+        case LC32AudioToolboxOpAudioConverterSetProperty:
+            return static_cast<u32>(
+                DispatchAudioConverterSetProperty(call));
+        case LC32AudioToolboxOpAudioFormatGetPropertyInfo:
+            return static_cast<u32>(
+                DispatchAudioFormatGetPropertyInfo(call));
+        case LC32AudioToolboxOpAudioFormatGetProperty:
+            return static_cast<u32>(
+                DispatchAudioFormatGetProperty(call));
         case LC32AudioToolboxOpAudioConverterConvertBuffer:
             return static_cast<u32>(
                 DispatchAudioConverterConvertBuffer(call));

@@ -4215,6 +4215,26 @@ u32 LC32_CoreFoundation_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
             return RequireSlots(call, 2) ? static_cast<u32>(
                 CFAbsoluteTimeGetWeekOfYear(SlotDouble(call, 0),
                     SlotHostObject<CFTimeZoneRef>(call, 1))) : 0;
+        case LC32CoreFoundationOpAbsoluteTimeGetGregorianDate: {
+            if(!RequireSlots(call, 3)) return 0;
+            const u32 guestDate = SlotU32(call, 2);
+            if(!guestDate) return 0;
+            static_assert(sizeof(CFGregorianDate) == 16,
+                "unexpected CFGregorianDate size");
+            static_assert(offsetof(CFGregorianDate, year) == 0 &&
+                offsetof(CFGregorianDate, month) == 4 &&
+                offsetof(CFGregorianDate, day) == 5 &&
+                offsetof(CFGregorianDate, hour) == 6 &&
+                offsetof(CFGregorianDate, minute) == 7 &&
+                offsetof(CFGregorianDate, second) == 8,
+                "unexpected CFGregorianDate layout");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            const CFGregorianDate date = CFAbsoluteTimeGetGregorianDate(
+                SlotDouble(call, 0), SlotHostObject<CFTimeZoneRef>(call, 1));
+#pragma clang diagnostic pop
+            return WriteGuestValue(guestDate, date);
+        }
         case LC32CoreFoundationOpDateFormatterCreate: {
             if(!RequireSlots(call, 3)) return 0;
             return GuestForCreatedObject(CFDateFormatterCreate(

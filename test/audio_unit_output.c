@@ -496,5 +496,57 @@ int main(void) {
         passed &= report_status("audio-unit-output-post-init-dispose",
             AudioComponentInstanceDispose(postInitUnit));
     }
+
+    /* Square Enix SQEX_SDLIB (e.g. Final Fantasy IV): requests a 5 ms
+     * hardware IO buffer duration (220 frames at 44.1 kHz). Verify RemoteIO
+     * renders cleanly at 220 frames per quantum under the sub-slice host ring
+     * floor and shuts down without hanging. */
+    const Float32 shortDuration = 0.005f;
+    passed &= report_status("audio-unit-output-short-buffer-duration",
+        AudioSessionSetProperty(
+            kAudioSessionProperty_PreferredHardwareIOBufferDuration,
+            sizeof(shortDuration), &shortDuration));
+    AudioUnit shortUnit = NULL;
+    passed &= report_status("audio-unit-output-short-new",
+        AudioComponentInstanceNew(component, &shortUnit));
+    if(shortUnit) {
+        AudioStreamBasicDescription shortFormat = format;
+        shortFormat.mSampleRate = 44100.0;
+        OutputState shortState = {
+            .unit = shortUnit,
+            .callbackValid = 1,
+            .reentrantStopAttempted = 1,
+        };
+        AURenderCallbackStruct shortCallback = {
+            .inputProc = render_callback,
+            .inputProcRefCon = &shortState,
+        };
+        passed &= report_status("audio-unit-output-short-format",
+            AudioUnitSetProperty(shortUnit, kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input, 0, &shortFormat, sizeof(shortFormat)));
+        passed &= report_status("audio-unit-output-short-callback",
+            AudioUnitSetProperty(shortUnit,
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input, 0, &shortCallback,
+                sizeof(shortCallback)));
+        passed &= report_status("audio-unit-output-short-initialize",
+            AudioUnitInitialize(shortUnit));
+        passed &= report_status("audio-unit-output-short-start",
+            AudioOutputUnitStart(shortUnit));
+        usleep(250000);
+        passed &= report_status("audio-unit-output-short-stop",
+            AudioOutputUnitStop(shortUnit));
+        const uint32_t shortCount = shortState.callbackCount;
+        const int shortRendered = shortState.callbackValid &&
+            shortCount >= 10 && shortState.lastFrameCount == 220;
+        passed &= shortRendered;
+        printf("audio-unit-output-short-rendered: %s (callbacks=%u frames=%u)\n",
+            shortRendered ? "PASS" : "FAIL", (unsigned)shortCount,
+            (unsigned)shortState.lastFrameCount);
+        passed &= report_status("audio-unit-output-short-uninitialize",
+            AudioUnitUninitialize(shortUnit));
+        passed &= report_status("audio-unit-output-short-dispose",
+            AudioComponentInstanceDispose(shortUnit));
+    }
     return !passed;
 }

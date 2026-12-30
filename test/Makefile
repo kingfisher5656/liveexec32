@@ -435,6 +435,7 @@ lc32-audio-unit-mixer-large-quantum_CFLAGS += -DLC32_MIXER_TEST_LARGE_QUANTUM=1
 $(eval $(call lc32_guest_test,lc32-audio-unit-converter,audio_unit_converter.c,AudioToolbox CoreFoundation LC32))
 
 # Foundation, CoreFoundation, and bridge behavior.
+$(eval $(call lc32_guest_test,lc32-cfdate-gregorian,cfdate_gregorian.m,CoreFoundation))
 $(eval $(call lc32_guest_test,lc32-foundation-search-paths,foundation_search_paths.m,Foundation))
 $(eval $(call lc32_guest_test,lc32-addressbook-compat,addressbook_compat.m,AddressBook Foundation CoreFoundation))
 $(eval $(call lc32_guest_test,lc32-nsuuid-bytes,nsuuid_bytes.m,Foundation))

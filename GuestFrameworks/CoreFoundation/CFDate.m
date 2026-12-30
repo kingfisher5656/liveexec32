@@ -63,6 +63,15 @@ SInt32 CFAbsoluteTimeGetWeekOfYear(CFAbsoluteTime at, CFTimeZoneRef tz) {
         LC32CFDoubleBits(at), LC32_CF_HOST(tz));
 }
 
+CFGregorianDate CFAbsoluteTimeGetGregorianDate(CFAbsoluteTime at,
+                                               CFTimeZoneRef tz) {
+    CFGregorianDate result = { 0, 0, 0, 0, 0, 0.0 };
+    LC32_CF_CALL(LC32CoreFoundationOpAbsoluteTimeGetGregorianDate,
+        LC32CFDoubleBits(at), LC32_CF_HOST(tz),
+        LC32_CF_U32((uintptr_t)&result));
+    return result;
+}
+
 CFDateFormatterRef CFDateFormatterCreate(CFAllocatorRef allocator,
         CFLocaleRef locale, CFDateFormatterStyle dateStyle,
         CFDateFormatterStyle timeStyle) {

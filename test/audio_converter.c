@@ -474,5 +474,156 @@ int main(void) {
         (int)directNullSizeStatus, (int)directConvertStatus,
         (unsigned int)directOutputSize, (int)directTooSmallStatus);
 
+    /* AudioConverterGetProperty / AudioConverterSetProperty tests. */
+    AudioStreamBasicDescription halfRateFormat = format;
+    halfRateFormat.mSampleRate = 22050.0;
+    AudioConverterRef propConverter = NULL;
+    const OSStatus propNewStatus = AudioConverterNew(
+        &format, &halfRateFormat, &propConverter);
+    UInt32 maxOutputPacketSize = 0;
+    UInt32 maxOutputPacketSizeBytes = sizeof(maxOutputPacketSize);
+    OSStatus maxOutputPacketStatus = kAudio_ParamError;
+    UInt32 calcInputSize = 64;
+    UInt32 calcInputBytes = sizeof(calcInputSize);
+    OSStatus calcInputStatus = kAudio_ParamError;
+    UInt32 srcQuality = kAudioConverterQuality_High;
+    OSStatus setQualityStatus = kAudio_ParamError;
+    UInt32 readQuality = 0;
+    UInt32 readQualityBytes = sizeof(readQuality);
+    OSStatus getQualityStatus = kAudio_ParamError;
+    AudioStreamBasicDescription currentOutASBD = {0};
+    UInt32 currentOutASBDBytes = sizeof(currentOutASBD);
+    OSStatus getOutASBDStatus = kAudio_ParamError;
+    UInt32 unsupportedSize = 4;
+    UInt32 unsupportedValue = 0;
+    OSStatus unsupportedGetStatus = noErr;
+    OSStatus unsupportedSetStatus = noErr;
+    if(propNewStatus == noErr && propConverter) {
+        maxOutputPacketStatus = AudioConverterGetProperty(
+            propConverter, kAudioConverterPropertyMaximumOutputPacketSize,
+            &maxOutputPacketSizeBytes, &maxOutputPacketSize);
+        calcInputStatus = AudioConverterGetProperty(
+            propConverter, kAudioConverterPropertyCalculateInputBufferSize,
+            &calcInputBytes, &calcInputSize);
+        setQualityStatus = AudioConverterSetProperty(
+            propConverter, kAudioConverterSampleRateConverterQuality,
+            sizeof(srcQuality), &srcQuality);
+        getQualityStatus = AudioConverterGetProperty(
+            propConverter, kAudioConverterSampleRateConverterQuality,
+            &readQualityBytes, &readQuality);
+        getOutASBDStatus = AudioConverterGetProperty(
+            propConverter, kAudioConverterCurrentOutputStreamDescription,
+            &currentOutASBDBytes, &currentOutASBD);
+        unsupportedGetStatus = AudioConverterGetProperty(
+            propConverter, kAudioConverterPropertySettings,
+            &unsupportedSize, &unsupportedValue);
+        unsupportedSetStatus = AudioConverterSetProperty(
+            propConverter, kAudioConverterPropertySettings,
+            sizeof(unsupportedValue), &unsupportedValue);
+        passed &= AudioConverterDispose(propConverter) == noErr;
+    }
+    const int converterPropsPassed =
+        propNewStatus == noErr &&
+        maxOutputPacketStatus == noErr &&
+        maxOutputPacketSizeBytes == sizeof(UInt32) &&
+        maxOutputPacketSize == sizeof(SInt16) &&
+        calcInputStatus == noErr &&
+        calcInputBytes == sizeof(UInt32) &&
+        calcInputSize >= 128 &&
+        setQualityStatus == noErr &&
+        getQualityStatus == noErr &&
+        readQuality == kAudioConverterQuality_High &&
+        getOutASBDStatus == noErr &&
+        currentOutASBDBytes == sizeof(AudioStreamBasicDescription) &&
+        currentOutASBD.mFormatID == kAudioFormatLinearPCM &&
+        currentOutASBD.mSampleRate == 22050.0 &&
+        unsupportedGetStatus == kAudioConverterErr_PropertyNotSupported &&
+        unsupportedSetStatus == kAudioConverterErr_PropertyNotSupported;
+    passed &= converterPropsPassed;
+    printf("audio-converter-properties: %s "
+           "(xops=%d/%u cibs=%d/%u srcq=%d/%d/0x%x acod=%d unsup=%d/%d)\n",
+        converterPropsPassed ? "PASS" : "FAIL",
+        (int)maxOutputPacketStatus, (unsigned int)maxOutputPacketSize,
+        (int)calcInputStatus, (unsigned int)calcInputSize,
+        (int)setQualityStatus, (int)getQualityStatus,
+        (unsigned int)readQuality, (int)getOutASBDStatus,
+        (int)unsupportedGetStatus, (int)unsupportedSetStatus);
+
+    /* AudioFormatGetPropertyInfo / AudioFormatGetProperty tests. */
+    UInt32 aacFormatID = kAudioFormatMPEG4AAC;
+    UInt32 decodersSize = 0;
+    const OSStatus decodersInfoStatus = AudioFormatGetPropertyInfo(
+        kAudioFormatProperty_Decoders, sizeof(aacFormatID), &aacFormatID,
+        &decodersSize);
+    AudioClassDescription decoders[16];
+    memset(decoders, 0, sizeof(decoders));
+    UInt32 decodersOutSize = decodersSize <= sizeof(decoders)
+        ? decodersSize : (UInt32)sizeof(decoders);
+    const OSStatus decodersGetStatus = AudioFormatGetProperty(
+        kAudioFormatProperty_Decoders, sizeof(aacFormatID), &aacFormatID,
+        &decodersOutSize, decoders);
+    int foundAACDecoder = 0;
+    const UInt32 decoderCount =
+        (decodersGetStatus == noErr && decodersOutSize <= sizeof(decoders))
+            ? (decodersOutSize / sizeof(AudioClassDescription)) : 0;
+    for(UInt32 i = 0; i < decoderCount; ++i) {
+        if(decoders[i].mType == kAudioDecoderComponentType &&
+           decoders[i].mSubType == kAudioFormatMPEG4AAC) {
+            foundAACDecoder = 1;
+        }
+    }
+
+    UInt32 vbr = 99;
+    UInt32 vbrSize = sizeof(vbr);
+    const OSStatus vbrStatus = AudioFormatGetProperty(
+        kAudioFormatProperty_FormatIsVBR, sizeof(format), &format,
+        &vbrSize, &vbr);
+
+    AudioStreamBasicDescription infoASBD = {0};
+    infoASBD.mFormatID = kAudioFormatLinearPCM;
+    infoASBD.mSampleRate = 44100.0;
+    infoASBD.mChannelsPerFrame = 2;
+    infoASBD.mBitsPerChannel = 16;
+    infoASBD.mFormatFlags = kAudioFormatFlagIsSignedInteger |
+        kAudioFormatFlagIsPacked;
+    UInt32 infoASBDSize = sizeof(infoASBD);
+    const OSStatus fmtInfoStatus = AudioFormatGetProperty(
+        kAudioFormatProperty_FormatInfo, 0, NULL, &infoASBDSize, &infoASBD);
+
+    AudioChannelLayout stereoLayout = {0};
+    stereoLayout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+    const OSStatus validateLayoutStatus = AudioFormatGetProperty(
+        kAudioFormatProperty_ValidateChannelLayout, sizeof(stereoLayout),
+        &stereoLayout, NULL, NULL);
+
+    UInt32 unsupportedFormatInfoSize = 0;
+    const OSStatus unsupportedFormatInfoStatus = AudioFormatGetPropertyInfo(
+        kAudioFormatProperty_FormatName, sizeof(format), &format,
+        &unsupportedFormatInfoSize);
+
+    const int audioFormatPropsPassed =
+        decodersInfoStatus == noErr &&
+        decodersSize >= sizeof(AudioClassDescription) &&
+        (decodersSize % sizeof(AudioClassDescription)) == 0 &&
+        decodersGetStatus == noErr &&
+        foundAACDecoder &&
+        vbrStatus == noErr &&
+        vbrSize == sizeof(UInt32) &&
+        vbr == 0 &&
+        fmtInfoStatus == noErr &&
+        infoASBD.mBytesPerFrame == 4 &&
+        infoASBD.mBytesPerPacket == 4 &&
+        validateLayoutStatus == noErr &&
+        unsupportedFormatInfoStatus == kAudioFormatUnsupportedPropertyError;
+    passed &= audioFormatPropsPassed;
+    printf("audio-format-properties: %s "
+           "(decInfo=%d/%u decGet=%d found=%d vbr=%d/%u fmti=%d/%u vacl=%d unsup=%d)\n",
+        audioFormatPropsPassed ? "PASS" : "FAIL",
+        (int)decodersInfoStatus, (unsigned int)decodersSize,
+        (int)decodersGetStatus, foundAACDecoder,
+        (int)vbrStatus, (unsigned int)vbr,
+        (int)fmtInfoStatus, (unsigned int)infoASBD.mBytesPerFrame,
+        (int)validateLayoutStatus, (int)unsupportedFormatInfoStatus);
+
     return !passed;
 }
