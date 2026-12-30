@@ -485,6 +485,15 @@ static id LC32LoadGuestKeyWindow(void) {
 // See LC32UIKitGuestStatusBarOrientationIsCosmetic: the side the guest set
 // without turning the scene (0 = none).
 static std::atomic<long> LC32GuestCosmeticStatusBarOrientation{0};
+
+extern "C" void LC32GuestNoteWindowRootControllerChanged(UIWindow *window) {
+    if(!window || !LC32GuestCosmeticStatusBarOrientation.load()) return;
+    UIWindow *guestKey = (UIWindow *)LC32LoadGuestKeyWindow();
+    if(guestKey == window &&
+            !LC32UIKitGuestStatusBarOrientationIsCosmetic(window)) {
+        LC32GuestCosmeticStatusBarOrientation.store(0);
+    }
+}
 // ModernPhoneCanvas.mm (the letterboxed screen of an SDK 8+ guest).
 extern "C" void LC32UIKitModernCanvasGuestMadeKey(UIWindow *window);
 extern "C" void LC32UIKitModernCanvasNoteStatusBarHidden(bool hidden);
@@ -500,6 +509,10 @@ static std::atomic<long> LC32GuestRootlessStatusBarOrientation{0};
     // Only the game's own calls reach these, never the hosting app's.
     auto madeKey = [](id window, const uint64_t *) {
         LC32StoreGuestKeyWindow(window);
+        if(LC32GuestCosmeticStatusBarOrientation.load() &&
+                !LC32UIKitGuestStatusBarOrientationIsCosmetic(window)) {
+            LC32GuestCosmeticStatusBarOrientation.store(0);
+        }
         LC32UIKitModernCanvasGuestMadeKey(window);
     };
     LC32RegisterHostSelectorHook(UIWindow.class,
@@ -832,7 +845,13 @@ static void LC32GuestFinishForwardStatusBarOrientation(
     const NSInteger hosted = LC32UIKitPortraitHostedStatusBarOrientation();
     if(hosted) return (UIInterfaceOrientation)hosted;
     const long cosmetic = LC32GuestCosmeticStatusBarOrientation.load();
-    if(cosmetic) return (UIInterfaceOrientation)cosmetic;
+    if(cosmetic) {
+        if(!pthread_main_np() ||
+                LC32UIKitGuestStatusBarOrientationIsCosmetic(
+                    (UIWindow *)LC32LoadGuestKeyWindow()))
+            return (UIInterfaceOrientation)cosmetic;
+        LC32GuestCosmeticStatusBarOrientation.store(0);
+    }
     const long rootlessSide = LC32GuestRootlessStatusBarOrientation.load();
     if(rootlessSide && LC32GuestRootlessStatusBarGate())
         return (UIInterfaceOrientation)rootlessSide;

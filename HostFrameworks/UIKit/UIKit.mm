@@ -778,6 +778,8 @@ void LC32NativeSetWindowRootViewController(
     UIWindow *window, UIViewController *controller);
 void LC32NativeSetWindowFrame(UIWindow *window, CGRect frame);
 UIViewController *LC32GuestWindowRootViewController(UIWindow *window);
+extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window);
+
 void LC32InstallGuestWindowRootViewController(
     UIWindow *window, UIViewController *controller,
     LC32LegacyIPadGeometryMode geometryMode);
@@ -1324,6 +1326,7 @@ void LC32InstallGuestWindowRootViewController(
 #if !__has_feature(objc_arc)
         [controller release];
 #endif
+        LC32UIKitWindowRootControllerChanged(window);
         return;
     }
 
@@ -1353,6 +1356,7 @@ void LC32InstallGuestWindowRootViewController(
                                  geometryMode:geometryMode];
     }
     LC32ScaleLegacyIPadWindow(window);
+    LC32UIKitWindowRootControllerChanged(window);
 }
 
 CGRect LC32WindowSceneBounds(UIWindow *window) {
@@ -3966,9 +3970,16 @@ static void LC32RetireStaleLegacyPortraitAnchor(UIWindowScene *scene) {
         [root setNeedsUpdateOfSupportedInterfaceOrientations];
 }
 
+#if LC32_UIKIT_COMPATIBILITY
+extern "C" void LC32GuestNoteWindowRootControllerChanged(UIWindow *window);
+#endif
+
 /* LegacyRotation.mm's -[UIWindow setRootViewController:] hook: a root
  * installed after the anchor went up decides the scene from now on. */
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *window) {
+#if LC32_UIKIT_COMPATIBILITY
+    LC32GuestNoteWindowRootControllerChanged(window);
+#endif
     UIWindowScene *scene = window.windowScene;
     if(!scene ||
             [LC32LegacyPortraitAnchorOwners() objectForKey:scene] != window)
@@ -7765,12 +7776,24 @@ extern "C" void LC32RefitFullScreenRootlessWindowAfterMovie(UIWindow *window) {
 }
 
 /* LegacyMoviePlayer.mm: a rootless guest window that is the fixed portrait
- * phone canvas a landscape game draws its picture into sideways (N.O.V.A. 2),
- * whether UIKit turns the window for a landscape scene or it is hosted
- * upright in a portrait one. */
+ * phone canvas a landscape game draws its picture into sideways (N.O.V.A. 2,
+ * Brothers in Arms 2), whether UIKit turns the window for a landscape scene
+ * or it stays upright in a portrait one. */
 extern "C" bool LC32WindowIsLandscapeGamePortraitCanvas(UIWindow *window) {
-    return LC32WindowUsesRootlessPhoneCanvas(window) &&
-        LC32WindowHasGuestPortraitCanvasSize(LC32NativeViewLayer(window));
+    if(LC32WindowUsesRootlessPhoneCanvas(window)) {
+        return LC32WindowHasGuestPortraitCanvasSize(LC32NativeViewLayer(window));
+    }
+    if(LC32GetGuestExecutableSDKVersion() < 0x60000 &&
+            UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPhone &&
+            !LC32GuestNeedsLegacyIPadCanvas() &&
+            LC32WindowKeepsLegacyPortrait(window)) {
+        if(LC32WindowHasGuestPortraitCanvasSize(LC32NativeViewLayer(window)))
+            return true;
+        const CGRect bounds = LC32NativeViewBounds(window);
+        return bounds.size.height > bounds.size.width;
+    }
+    return false;
 }
 
 /* LegacyMoviePlayer.mm: iPhone OS 3-5 turned a controller's view placed
@@ -9603,6 +9626,18 @@ extern "C" u32 LC32UIKitHandleLegacyStatusBarOrientation(
      * guests on iPhones covered. */
     if(LC32GetGuestExecutableSDKVersion() >= 0x80000 &&
             !LC32UIKitLegacyIPadCanvasEnabled()) return 0;
+    UIApplication *application = pthread_main_np()
+        ? UIApplication.sharedApplication : nil;
+    UIWindow *keyWindow = application ? application.keyWindow : nil;
+    UIWindow *guestKeyWindow =
+        (application && [application respondsToSelector:
+            @selector(lc32_guestKeyWindow)])
+        ? ((UIWindow *(*)(id, SEL))objc_msgSend)(
+            application, @selector(lc32_guestKeyWindow))
+        : keyWindow;
+    if(application && !LC32GuestUsesFixedLandscapePhoneCanvas() &&
+            LC32UIKitGuestStatusBarOrientationIsCosmetic(guestKeyWindow))
+        return 0;
     const UIInterfaceOrientation orientation =
         (UIInterfaceOrientation)orientationValue;
     if(!LC32MaskForInterfaceOrientation(orientation)) return 0;
@@ -9613,9 +9648,7 @@ extern "C" u32 LC32UIKitHandleLegacyStatusBarOrientation(
      * already executing on that thread; queuing the only refit would leave
      * the old portrait placement in force forever. Scaling itself does not
      * enter guest code. */
-    if(pthread_main_np()) {
-        UIApplication *application = UIApplication.sharedApplication;
-        UIWindow *keyWindow = application.keyWindow;
+    if(application) {
         if(keyWindow) LC32ScaleLegacyIPadWindow(keyWindow);
         for(UIScene *scene in application.connectedScenes) {
             if(![scene isKindOfClass:UIWindowScene.class]) continue;
@@ -9745,9 +9778,30 @@ extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(
     if(LC32PortraitHostedLandscape == LC32PortraitHostState::Hosted)
         return false;
     if(sdk < 0x60000) {
-        if(declared & UIInterfaceOrientationMaskLandscape) return false;
-        return !guestKeyWindow ||
-            !LC32NativeWindowRootViewController(guestKeyWindow);
+        if(!(declared & UIInterfaceOrientationMaskLandscape)) {
+            if(!guestKeyWindow) return true;
+            UIViewController *root =
+                LC32NativeWindowRootViewController(guestKeyWindow);
+            return !root ||
+                [root isKindOfClass:LC32LegacyWindowRootController.class];
+        }
+        /* Pre-iOS-6 rootless windows never rotated even when Info.plist listed
+         * landscape alongside portrait (Brothers in Arms 2: SDK 4.1, Portrait
+         * + both landscape sides, rootless 320x480 EAGLView window). The game
+         * sets a landscape status-bar orientation before creating its window
+         * and draws sideways into its portrait drawable; keep the status bar
+         * cosmetic and the scene portrait on phones. Landscape-only plists
+         * keep the turned landscape canvas path. */
+        if(!(declared & UIInterfaceOrientationMaskPortrait) ||
+                UIDevice.currentDevice.userInterfaceIdiom !=
+                    UIUserInterfaceIdiomPhone ||
+                LC32GuestNeedsLegacyIPadCanvas())
+            return false;
+        if(!guestKeyWindow) return true;
+        UIViewController *root =
+            LC32NativeWindowRootViewController(guestKeyWindow);
+        return !root ||
+            [root isKindOfClass:LC32LegacyWindowRootController.class];
     }
     /* iOS 6/7 rotated only through a window's root controller; a rootless
      * window stayed portrait whatever the status bar or Info.plist said.
