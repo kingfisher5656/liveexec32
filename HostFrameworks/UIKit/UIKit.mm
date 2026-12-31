@@ -6394,9 +6394,47 @@ static bool LC32TransformIsQuarterTurn(CGAffineTransform transform) {
                CGAffineTransformMake(0, -1, 1, 0, 0, 0));
 }
 
-/* The controller that owns `child` (a direct subview of a window) when it
- * is presented full screen and its presentation has settled; nil otherwise. */
-static id LC32SettledFullScreenPresentedController(UIView *child) {
+static bool LC32ExtractScaledOrthogonalTransform(
+        CGAffineTransform transform,
+        CGAffineTransform *unitRotationOut,
+        bool *isQuarterTurnOut,
+        CGFloat *scaleOut) {
+    if(fabs(transform.tx) > 0.5 || fabs(transform.ty) > 0.5) return false;
+    const CGFloat scale = hypot(transform.a, transform.b);
+    if(!(scale > 0.1) || !isfinite(scale)) return false;
+    const CGAffineTransform unit = CGAffineTransformMake(
+        transform.a / scale, transform.b / scale,
+        transform.c / scale, transform.d / scale, 0, 0);
+    const bool quarter = LC32TransformIsQuarterTurn(unit);
+    const bool upright =
+        LC32TransformNearlyEquals(unit, CGAffineTransformIdentity) ||
+        LC32TransformNearlyEquals(unit, CGAffineTransformMake(-1, 0, 0, -1, 0, 0));
+    if(!quarter && !upright) return false;
+    if(unitRotationOut) {
+        if(quarter) {
+            *unitRotationOut = unit.b > 0
+                ? CGAffineTransformMake(0, 1, -1, 0, 0, 0)
+                : CGAffineTransformMake(0, -1, 1, 0, 0, 0);
+        } else {
+            *unitRotationOut = unit.a > 0
+                ? CGAffineTransformIdentity
+                : CGAffineTransformMake(-1, 0, 0, -1, 0, 0);
+        }
+    }
+    if(isQuarterTurnOut) *isQuarterTurnOut = quarter;
+    if(scaleOut) *scaleOut = scale;
+    return true;
+}
+
+static bool LC32TransformIsQuarterTurnOrScaled(CGAffineTransform transform) {
+    bool quarter = false;
+    return LC32ExtractScaledOrthogonalTransform(
+               transform, nullptr, &quarter, nullptr) && quarter;
+}
+
+/* The controller that owns `child` when it is presented full screen
+ * (settled only unless `allowInFlight` is true); nil otherwise. */
+static id LC32FullScreenPresentedController(UIView *child, bool allowInFlight) {
     using ObjectGetter = id (*)(id, SEL);
     using FlagGetter = BOOL (*)(id, SEL);
     using StyleGetter = UIModalPresentationStyle (*)(id, SEL);
@@ -6417,12 +6455,162 @@ static id LC32SettledFullScreenPresentedController(UIView *child) {
     id next = child ? nextResponder(child, @selector(nextResponder)) : nil;
     if(!next || !LC32ClassIsUIViewController(object_getClass(next)) ||
             !presenting(next, @selector(presentingViewController)) ||
-            beingPresented(next, @selector(isBeingPresented)) ||
-            beingDismissed(next, @selector(isBeingDismissed)) ||
+            (!allowInFlight &&
+                (beingPresented(next, @selector(isBeingPresented)) ||
+                 beingDismissed(next, @selector(isBeingDismissed)))) ||
             presentationStyle(next, @selector(modalPresentationStyle)) !=
                 UIModalPresentationFullScreen)
         return nil;
     return next;
+}
+
+/* The controller that owns `child` (a direct subview of a window) when it
+ * is presented full screen and its presentation has settled; nil otherwise. */
+static id LC32SettledFullScreenPresentedController(UIView *child) {
+    return LC32FullScreenPresentedController(child, false);
+}
+
+/* Under a fixed phone canvas (LC32_ASPECT=original/3:2/wide/4:3), UIWindow is
+ * native scene-sized and LC32LegacyIPadContainerController fits the root
+ * controller inside its scaled _canvasView. When a guest presents a
+ * full-screen guest controller (e.g. Battleship Craft's BSNavigationController
+ * and BSMissionViewController), UIKit's legacy UIWindowController places its
+ * view directly in UIWindow at full native scene bounds (852x393) and unit
+ * scale, losing the configured phone aspect ratio. Fit such guest views to the
+ * same fixed phone canvas bounds, uniform scale, clipping, and scene centre.
+ * Native system controllers (movie players, Game Center, mail) stay untouched
+ * here so their existing placement/centering paths continue unchanged. */
+static bool LC32FitPresentedGuestViewOnPhoneCanvas(
+        UIWindow *window, UIView *view, bool allowInFlight, bool updateCenter) {
+    if(!window || !view ||
+            !(LC32GuestUsesFixedLandscapePhoneCanvas() ||
+              LC32GuestUsesFixedPortraitPhoneCanvas()))
+        return false;
+    LC32LegacyIPadContainerController *container =
+        LC32LegacyContainerForWindow(window);
+    UIWindowScene *scene = window.windowScene;
+    if(!container || !scene ||
+            !LC32GeometryModePreservesPhoneCanvas(container.geometryMode))
+        return false;
+    if(view == container.viewIfLoaded) return false;
+    id next = LC32FullScreenPresentedController(view, allowInFlight);
+    if(!next || !LC32ObjectUsesGuestClass(next) ||
+            LC32ControllerIsMoviePlayer((UIViewController *)next))
+        return false;
+    const CGRect windowBounds = LC32NativeViewBounds(window);
+    const CGRect sceneBounds = scene.coordinateSpace.bounds;
+    if(!(windowBounds.size.width > 0) || !(windowBounds.size.height > 0) ||
+            !(sceneBounds.size.width > 0) || !(sceneBounds.size.height > 0))
+        return false;
+
+    CGAffineTransform unitRotation = CGAffineTransformIdentity;
+    bool isQuarterTurn = false;
+    if(!LC32ExtractScaledOrthogonalTransform(
+            LC32NativeViewTransform(view), &unitRotation, &isQuarterTurn,
+            nullptr))
+        return false;
+
+    const CGFloat shortEdge = LC32GuestPhoneCanvasShortEdge();
+    const CGFloat longEdge = LC32GuestPhoneCanvasLongEdge();
+    if(!(shortEdge > 0) || !(longEdge > 0)) return false;
+
+    UIView *superview = LC32NativeViewSuperview(view);
+    bool ancestorQuarter = false;
+    CGFloat ancestorScale = 1;
+    for(UIView *ancestor = superview; ancestor && ancestor != window;
+            ancestor = LC32NativeViewSuperview(ancestor)) {
+        bool q = false;
+        CGFloat s = 1;
+        if(!LC32ExtractScaledOrthogonalTransform(
+                LC32NativeViewTransform(ancestor), nullptr, &q, &s))
+            return false;
+        if(q) ancestorQuarter = !ancestorQuarter;
+        ancestorScale *= s;
+    }
+    if(!(ancestorScale > 0) || !isfinite(ancestorScale)) return false;
+
+    const bool effectiveQuarter = isQuarterTurn != ancestorQuarter;
+    const bool windowIsLandscape =
+        windowBounds.size.width > windowBounds.size.height;
+    const bool viewIsLandscape =
+        effectiveQuarter ? !windowIsLandscape : windowIsLandscape;
+    const CGSize logicalSize = viewIsLandscape
+        ? CGSizeMake(longEdge, shortEdge)
+        : CGSizeMake(shortEdge, longEdge);
+    const CGSize transformedSize = effectiveQuarter
+        ? CGSizeMake(logicalSize.height, logicalSize.width)
+        : logicalSize;
+    const CGFloat scale = MIN(
+        windowBounds.size.width / transformedSize.width,
+        windowBounds.size.height / transformedSize.height) / ancestorScale;
+    if(!(scale > 0) || !isfinite(scale)) return false;
+
+    const CGRect desiredBounds = CGRectMake(
+        0, 0, logicalSize.width, logicalSize.height);
+    const CGAffineTransform desiredTransform =
+        CGAffineTransformScale(unitRotation, scale, scale);
+
+    CGPoint desiredCenter = LC32NativeViewCenter(view);
+    bool haveCenter = false;
+    if(updateCenter && superview) {
+        const CGPoint windowTarget = [window convertPoint:CGPointMake(
+                CGRectGetMidX(sceneBounds), CGRectGetMidY(sceneBounds))
+            fromCoordinateSpace:scene.coordinateSpace];
+        if(isfinite(windowTarget.x) && isfinite(windowTarget.y)) {
+            const CGPoint converted = superview == window
+                ? windowTarget
+                : [superview convertPoint:windowTarget fromView:window];
+            if(isfinite(converted.x) && isfinite(converted.y)) {
+                desiredCenter = converted;
+                haveCenter = true;
+            }
+        }
+    }
+
+    using BoolGetter = BOOL (*)(id, SEL);
+    using BoolSetter = void (*)(id, SEL, BOOL);
+    static BoolGetter nativeClipsToBounds = reinterpret_cast<BoolGetter>(
+        class_getMethodImplementation(UIView.class, @selector(clipsToBounds)));
+    static BoolSetter nativeSetClipsToBounds = reinterpret_cast<BoolSetter>(
+        class_getMethodImplementation(
+            UIView.class, @selector(setClipsToBounds:)));
+
+    const CGRect currentBounds = LC32NativeViewBounds(view);
+    const CGAffineTransform currentTransform = LC32NativeViewTransform(view);
+    const CGPoint currentCenter = LC32NativeViewCenter(view);
+    const BOOL currentClips = nativeClipsToBounds(view, @selector(clipsToBounds));
+    const bool sizeChanged =
+        fabs(currentBounds.size.width - desiredBounds.size.width) > 0.5 ||
+        fabs(currentBounds.size.height - desiredBounds.size.height) > 0.5;
+    const bool transformChanged =
+        !LC32TransformNearlyEquals(currentTransform, desiredTransform);
+    const bool centerChanged = haveCenter &&
+        (fabs(currentCenter.x - desiredCenter.x) > 0.5 ||
+         fabs(currentCenter.y - desiredCenter.y) > 0.5);
+    if(!sizeChanged && !transformChanged && !centerChanged && currentClips)
+        return true;
+
+    [UIView performWithoutAnimation:^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        LC32NativeSetViewTransform(view, CGAffineTransformIdentity);
+        LC32NativeSetViewBounds(view, desiredBounds);
+        if(haveCenter) LC32NativeSetViewCenter(view, desiredCenter);
+        LC32NativeSetViewTransform(view, desiredTransform);
+        if(!currentClips) {
+            nativeSetClipsToBounds(view, @selector(setClipsToBounds:), YES);
+        }
+        [CATransaction commit];
+    }];
+    if(sizeChanged) {
+        LC32NativeSetViewNeedsLayout(view);
+        fprintf(stderr, "LC32: presented %s fitted to phone canvas "
+            "(%.0fx%.0f -> %.0fx%.0f, scale %.2f)\n",
+            object_getClassName(next),
+            currentBounds.size.width, currentBounds.size.height,
+            desiredBounds.size.width, desiredBounds.size.height, scale);
+    }
+    return true;
 }
 
 static void LC32CenterPresentedViewsOnPhoneCanvas(UIWindow *window) {
@@ -6441,8 +6629,11 @@ static void LC32CenterPresentedViewsOnPhoneCanvas(UIWindow *window) {
 
     UIView *containerView = container.isViewLoaded ? container.view : nil;
     for(UIView *child in LC32NativeViewSubviews(window)) {
-        if(child == containerView ||
-                !LC32TransformIsQuarterTurn(LC32NativeViewTransform(child)))
+        if(child == containerView) continue;
+        if(LC32FitPresentedGuestViewOnPhoneCanvas(
+                window, child, /*allowInFlight=*/false, /*updateCenter=*/true))
+            continue;
+        if(!LC32TransformIsQuarterTurn(LC32NativeViewTransform(child)))
             continue;
         id next = LC32SettledFullScreenPresentedController(child);
         if(!next) continue;
@@ -6494,8 +6685,19 @@ struct LC32SavedPresentedGeometry {
 void LC32RestorePresentedPhoneCanvasGeometry(
         const LC32SavedPresentedGeometry &saved, bool keepTransform) {
     UIView *view = saved.view;
-    const CGAffineTransform transform = keepTransform
+    CGAffineTransform transform = keepTransform
         ? LC32NativeViewTransform(view) : saved.transform;
+    if(keepTransform) {
+        CGAffineTransform unitRotation = CGAffineTransformIdentity;
+        CGFloat savedScale = 1;
+        if(LC32ExtractScaledOrthogonalTransform(
+                saved.transform, nullptr, nullptr, &savedScale) &&
+                LC32ExtractScaledOrthogonalTransform(
+                    transform, &unitRotation, nullptr, nullptr)) {
+            transform = CGAffineTransformScale(
+                unitRotation, savedScale, savedScale);
+        }
+    }
     [UIView performWithoutAnimation:^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -6533,7 +6735,8 @@ extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
         for(UIView *child in LC32NativeViewSubviews(window)) {
             if(count == 4) break;
             const CGAffineTransform transform = LC32NativeViewTransform(child);
-            if(child == containerView || !LC32TransformIsQuarterTurn(transform))
+            if(child == containerView ||
+                    !LC32TransformIsQuarterTurnOrScaled(transform))
                 continue;
             id controller = LC32SettledFullScreenPresentedController(child);
             // UIKit lays the view out when rotating it or its presenter.
@@ -6566,18 +6769,29 @@ extern "C" void LC32UIKitKeepPresentedPhoneCanvasTurn(
                         saved[i].controller)
                 continue;
             const CGRect laidOut = LC32NativeViewBounds(view);
+            const CGAffineTransform laidOutTransform =
+                LC32NativeViewTransform(view);
             const bool turnedByUIKit =
-                LC32TransformIsQuarterTurn(LC32NativeViewTransform(view));
+                LC32TransformIsQuarterTurnOrScaled(laidOutTransform);
             const CGPoint center = LC32NativeViewCenter(view);
             if(fabs(center.x - saved[i].center.x) > 0.5 ||
                     fabs(center.y - saved[i].center.y) > 0.5)
                 recenter = true;
+            CGFloat savedScale = 1, laidOutScale = 1;
+            const bool sameScale =
+                LC32ExtractScaledOrthogonalTransform(
+                    saved[i].transform, nullptr, nullptr, &savedScale) &&
+                LC32ExtractScaledOrthogonalTransform(
+                    laidOutTransform, nullptr, nullptr, &laidOutScale) &&
+                fabs(savedScale - laidOutScale) < 0.01;
             if(CGSizeEqualToSize(laidOut.size, saved[i].bounds.size) &&
-                    turnedByUIKit)
+                    turnedByUIKit && sameScale)
                 continue;
-            // Only UIKit's own window-sized layout is undone.
+            // Only UIKit's own window-sized layout (or scale-dropping turn) is undone.
             if(!LC32SizeMatchesWindow(laidOut.size,
-                    LC32NativeViewBounds(window).size))
+                    LC32NativeViewBounds(window).size) &&
+                    !(CGSizeEqualToSize(laidOut.size, saved[i].bounds.size) &&
+                      turnedByUIKit && !sameScale))
                 continue;
             LC32RestorePresentedPhoneCanvasGeometry(saved[i], turnedByUIKit);
             recenter = true;
@@ -11448,6 +11662,17 @@ extern "C" bool LC32RestoreMoviePresenterAfterTransition(UIView *view);
 
 static void LC32TransitionViewDidComplete(id self, SEL cmd, id transitionView,
         UIView *fromView, UIView *toView, BOOL removeFromView) {
+    if([toView isKindOfClass:UIView.class]) {
+        /* Fit a presented guest controller before UIKit runs viewDidAppear:
+         * inside transitionViewDidComplete:, so lazy EAGL renderbuffers
+         * (e.g. Battleship Craft's BSMissionViewController) allocate at the
+         * fixed phone canvas size instead of the full native scene. */
+        UIWindow *window = LC32NativeViewWindow(toView);
+        if(window) {
+            LC32FitPresentedGuestViewOnPhoneCanvas(
+                window, toView, /*allowInFlight=*/true, /*updateCenter=*/true);
+        }
+    }
     ((void (*)(id, SEL, id, UIView *, UIView *, BOOL))
         LC32OriginalTransitionViewDidComplete)(
             self, cmd, transitionView, fromView, toView, removeFromView);
@@ -11477,9 +11702,13 @@ static void LC32TransitionViewDidComplete(id self, SEL cmd, id transitionView,
     if([toView isKindOfClass:UIView.class])
         LC32FitPresentedViewInRootlessIPadWindow(toView);
     if([toView isKindOfClass:UIView.class]) {
-        /* The presented controller still reports isBeingPresented here;
-         * check again once the presentation has finished. */
+        /* Re-apply in case UIKit reset bounds/center when moving toView into
+         * UIWindow, and check again once isBeingPresented clears. */
         UIWindow *window = LC32NativeViewWindow(toView);
+        if(window) {
+            LC32FitPresentedGuestViewOnPhoneCanvas(
+                window, toView, /*allowInFlight=*/true, /*updateCenter=*/true);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             LC32CenterPresentedViewsOnPhoneCanvas(window);
             LC32UIKitFitClassicIPadWindow(window);
@@ -11628,6 +11857,16 @@ static void LC32LegacyTransition(id self, SEL cmd, int transition,
     ((void (*)(id, SEL, int, id, id, id, long long, id))
         LC32OriginalLegacyTransition)(self, cmd, transition, from, to, target,
             didFinish, animation);
+    UIView *toView = nil;
+    if(pthread_main_np() && [to isKindOfClass:UIViewController.class] &&
+            LC32NativeViewIfLoaded(to, &toView) && toView) {
+        UIWindow *window = LC32NativeViewWindow(toView);
+        if(window) {
+            LC32FitPresentedGuestViewOnPhoneCanvas(
+                window, toView, /*allowInFlight=*/true,
+                /*updateCenter=*/(LC32NativeViewSuperview(toView) == window));
+        }
+    }
 }
 
 /* The landscape side a guest controller being presented should take instead

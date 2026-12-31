@@ -2778,10 +2778,87 @@ struct LC32HostSelectorArgPlan {
     u16 aggregateNativeAlign = 0;
 };
 
+static Class LC32ManagedObjectClass() {
+    static std::atomic<Class> cached{Nil};
+    Class cls = cached.load(std::memory_order_acquire);
+    if(!cls) {
+        cls = objc_lookUpClass("NSManagedObject");
+        if(cls) cached.store(cls, std::memory_order_release);
+    }
+    return cls;
+}
+
+static bool LC32ClassIsSubclassOfWalk(Class cls, Class base) {
+    if(!cls || !base) return false;
+    for(Class c = cls; c; c = class_getSuperclass(c)) {
+        if(c == base) return true;
+    }
+    return false;
+}
+
+static bool LC32IsHostManagedObject(id object) {
+    if(!object || object_isClass(object) ||
+       LC32HostObjectIsTaggedPointer(object)) {
+        return false;
+    }
+    return LC32ClassIsSubclassOfWalk(
+        object_getClass(object), LC32ManagedObjectClass());
+}
+
+static bool LC32ManagedObjectNativeIsFault(id object) {
+    Class moClass = LC32ManagedObjectClass();
+    if(!moClass || !object) return true;
+    using BoolGetter = BOOL (*)(id, SEL);
+    const SEL sel = @selector(isFault);
+    BoolGetter imp = reinterpret_cast<BoolGetter>(
+        class_getMethodImplementation(moClass, sel));
+    return !imp || imp(object, sel);
+}
+
+static NSDictionary *LC32ManagedObjectNativeAttributesByName(id object) {
+    Class moClass = LC32ManagedObjectClass();
+    if(!moClass || !object) return nil;
+    using IdGetter = id (*)(id, SEL);
+    const SEL entitySel = @selector(entity);
+    const SEL attrsSel = @selector(attributesByName);
+    IdGetter entityImp = reinterpret_cast<IdGetter>(
+        class_getMethodImplementation(moClass, entitySel));
+    if(!entityImp) return nil;
+    id entity = entityImp(object, entitySel);
+    if(!entity || ![entity respondsToSelector:attrsSel]) return nil;
+    return reinterpret_cast<IdGetter>(objc_msgSend)(entity, attrsSel);
+}
+
+static NSDictionary *LC32ManagedObjectNativeRelationshipsByName(id object) {
+    Class moClass = LC32ManagedObjectClass();
+    if(!moClass || !object) return nil;
+    using IdGetter = id (*)(id, SEL);
+    const SEL entitySel = @selector(entity);
+    const SEL relsSel = @selector(relationshipsByName);
+    IdGetter entityImp = reinterpret_cast<IdGetter>(
+        class_getMethodImplementation(moClass, entitySel));
+    if(!entityImp) return nil;
+    id entity = entityImp(object, entitySel);
+    if(!entity || ![entity respondsToSelector:relsSel]) return nil;
+    return reinterpret_cast<IdGetter>(objc_msgSend)(entity, relsSel);
+}
+
+static id LC32ManagedObjectNativePrimitiveValueForKey(id object, id key) {
+    Class moClass = LC32ManagedObjectClass();
+    if(!moClass || !object || !key) return nil;
+    using PrimitiveGetter = id (*)(id, SEL, id);
+    const SEL primSel = @selector(primitiveValueForKey:);
+    PrimitiveGetter imp = reinterpret_cast<PrimitiveGetter>(
+        class_getMethodImplementation(moClass, primSel));
+    return imp ? imp(object, primSel, key) : nil;
+}
+
 enum class LC32BorrowedResultPolicy : u8 {
     Transient,
     CollectionMember,
     DictionaryKVCValue,
+    ManagedObjectAttribute,
+    ManagedObjectKVCValue,
     CollectionViewFactory,
     EnumeratorFactory,
     EnumeratorMember,
@@ -3208,6 +3285,29 @@ static void LC32BuildHostSelectorPlan(
                         LC32BorrowedResultPolicy::EnumeratorMember;
                 } else if(resolvedSelector == @selector(allObjects)) {
                     plan.anchorsReturnedCollection = true;
+                }
+            } else if(Class moClass = LC32ManagedObjectClass();
+                      moClass && classIsSubclassOf(dispatchClass, moClass)) {
+                if(resolvedSelector == @selector(primitiveValueForKey:)) {
+                    plan.borrowedPolicy =
+                        LC32BorrowedResultPolicy::ManagedObjectAttribute;
+                } else if(resolvedSelector == @selector(valueForKey:) ||
+                          resolvedSelector == @selector(valueForKeyPath:)) {
+                    plan.borrowedPolicy =
+                        LC32BorrowedResultPolicy::ManagedObjectKVCValue;
+                } else if(resolvedSelector == @selector(setPrimitiveValue:forKey:) ||
+                          resolvedSelector == @selector(setValue:forKey:)) {
+                    plan.collectionMutation =
+                        LC32CollectionMutationKind::AddAndReconcile;
+                    plan.collectionArgValueMask = 1u << 0;
+                } else if(resolvedSelector ==
+                              @selector(setValuesForKeysWithDictionary:) ||
+                          resolvedSelector == @selector(setValue:forKeyPath:)) {
+                    plan.collectionMutation =
+                        LC32CollectionMutationKind::AddAndReconcile;
+                } else if(resolvedSelector == @selector(didTurnIntoFault)) {
+                    plan.collectionMutation =
+                        LC32CollectionMutationKind::ClearAll;
                 }
             }
 
@@ -4442,6 +4542,23 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         id cursor = receiver;
                         bool walked = parts.count >= 2;
                         for(NSUInteger i = 0; walked && i + 1 < parts.count; ++i) {
+                            if(LC32IsHostManagedObject(cursor)) {
+                                if(LC32ManagedObjectNativeIsFault(cursor)) {
+                                    walked = false;
+                                    break;
+                                }
+                                NSDictionary *rels =
+                                    LC32ManagedObjectNativeRelationshipsByName(
+                                        cursor);
+                                if(!rels || ![rels objectForKey:parts[i]]) {
+                                    walked = false;
+                                    break;
+                                }
+                                cursor = LC32ManagedObjectNativePrimitiveValueForKey(
+                                    cursor, parts[i]);
+                                if(!cursor) walked = false;
+                                continue;
+                            }
                             Class c = object_getClass(cursor);
                             if(!c || [(id)c isGuestClass] ||
                                CFGetTypeID((CFTypeRef)cursor) !=
@@ -4456,8 +4573,9 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                         }
                         if(walked && cursor &&
                            !LC32HostObjectIsTaggedPointer(cursor) &&
-                           CFGetTypeID((CFTypeRef)cursor) ==
-                               CFDictionaryGetTypeID()) {
+                           (LC32IsHostManagedObject(cursor) ||
+                            CFGetTypeID((CFTypeRef)cursor) ==
+                                CFDictionaryGetTypeID())) {
                             mutationTarget = cursor;
                             kvcLeafKey = parts.lastObject;
                         } else {
@@ -4663,6 +4781,64 @@ u64 LC32InvokeHostSelector(u64 host_self, u64 host_cmd, u64 va_args) {
                    (const void *)objectResult) {
                 return LC32GuestObjectForBorrowedTaggedMember(
                     targetDict, objectResult);
+            }
+        }
+        if(plan.borrowedPolicy ==
+               LC32BorrowedResultPolicy::ManagedObjectAttribute &&
+           receiver && !plan.isMetaClass &&
+           LC32HostObjectIsTaggedPointer(objectResult)) {
+            return LC32GuestObjectForBorrowedTaggedMember(
+                receiver, objectResult);
+        }
+        if(plan.borrowedPolicy ==
+               LC32BorrowedResultPolicy::ManagedObjectKVCValue &&
+           receiver && !plan.isMetaClass &&
+           LC32HostObjectIsTaggedPointer(objectResult)) {
+            id targetMO = receiver;
+            id leafKey = (id)(uintptr_t)integerArguments[0];
+            if(plan.resolvedSelector == @selector(valueForKeyPath:) &&
+               leafKey && [leafKey isKindOfClass:[NSString class]]) {
+                NSString *keyPath = (NSString *)leafKey;
+                if([keyPath rangeOfString:@"."].location != NSNotFound) {
+                    NSArray<NSString *> *parts =
+                        [keyPath componentsSeparatedByString:@"."];
+                    id cursor = receiver;
+                    bool walked = parts.count >= 2;
+                    for(NSUInteger i = 0; walked && i + 1 < parts.count; ++i) {
+                        if(!LC32IsHostManagedObject(cursor) ||
+                           LC32ManagedObjectNativeIsFault(cursor)) {
+                            walked = false;
+                            break;
+                        }
+                        NSDictionary *rels =
+                            LC32ManagedObjectNativeRelationshipsByName(cursor);
+                        if(!rels || ![rels objectForKey:parts[i]]) {
+                            walked = false;
+                            break;
+                        }
+                        cursor = LC32ManagedObjectNativePrimitiveValueForKey(
+                            cursor, parts[i]);
+                        if(!cursor) walked = false;
+                    }
+                    if(walked && LC32IsHostManagedObject(cursor)) {
+                        targetMO = cursor;
+                        leafKey = parts.lastObject;
+                    } else {
+                        targetMO = nil;
+                    }
+                }
+            }
+            if(targetMO && leafKey &&
+               [leafKey isKindOfClass:[NSString class]] &&
+               !LC32ManagedObjectNativeIsFault(targetMO)) {
+                NSDictionary *attrs =
+                    LC32ManagedObjectNativeAttributesByName(targetMO);
+                if(attrs && [attrs objectForKey:leafKey] &&
+                   LC32ManagedObjectNativePrimitiveValueForKey(
+                       targetMO, leafKey) == objectResult) {
+                    return LC32GuestObjectForBorrowedTaggedMember(
+                        targetMO, objectResult);
+                }
             }
         }
         if(plan.borrowedPolicy == LC32BorrowedResultPolicy::EnumeratorMember &&
@@ -9406,11 +9582,15 @@ u32 LC32GuestObjectForBorrowedTaggedMember(id hostOwner, id hostObject) {
             // hold our return +1 on guestObject.
             LC32AdjustGuestReferenceNow(guestObject, true);
             u32 toRelease = 0;
+            bool insertedNewMember = false;
+            size_t memberCountAfterInsert = 0;
             {
                 std::lock_guard<std::mutex> lock(table->mutex);
                 auto [it, inserted] = table->members.emplace(bits, guestObject);
                 if(inserted) {
                     ++table->mutationGeneration;
+                    insertedNewMember = true;
+                    memberCountAfterInsert = table->members.size();
                 } else {
                     if(it->second == guestObject) {
                         toRelease = guestObject;
@@ -9423,6 +9603,13 @@ u32 LC32GuestObjectForBorrowedTaggedMember(id hostOwner, id hostObject) {
             }
             if(toRelease) {
                 LC32ReleaseGuestOrdinaryOwnership(toRelease);
+            }
+            if(insertedNewMember && LC32IsHostManagedObject(hostOwner)) {
+                NSDictionary *attrs =
+                    LC32ManagedObjectNativeAttributesByName(hostOwner);
+                if(attrs && memberCountAfterInsert > attrs.count) {
+                    LC32ReconcileTaggedCollectionOwnership(hostOwner, false);
+                }
             }
         }
 #if !__has_feature(objc_arc)
@@ -9503,6 +9690,22 @@ static bool LC32CollectLiveTaggedBitsFromCollection(
         id hostCollection, std::unordered_set<u64> &outBits,
         size_t *outElementCount = nullptr) {
     if(!LC32OwnerSupportsTaggedAnchors(hostCollection)) return false;
+    if(LC32IsHostManagedObject(hostCollection)) {
+        if(LC32ManagedObjectNativeIsFault(hostCollection)) {
+            if(outElementCount) *outElementCount = 0;
+            return true;
+        }
+        NSDictionary *attrs =
+            LC32ManagedObjectNativeAttributesByName(hostCollection);
+        const size_t count = attrs ? attrs.count : 0;
+        if(outElementCount) *outElementCount = count;
+        for(NSString *attrName in attrs) {
+            id v = LC32ManagedObjectNativePrimitiveValueForKey(
+                hostCollection, attrName);
+            if(LC32HostObjectIsTaggedPointer(v)) outBits.insert((u64)v);
+        }
+        return true;
+    }
     Class cls = object_getClass(hostCollection);
     if(!cls || [(id)cls isGuestClass]) return false;
 
@@ -9650,10 +9853,20 @@ void LC32ReconcileTaggedCollectionOwnership(id hostCollection, bool clearAll) {
     } else {
         size_t elementCount = 0;
         Class cls = object_getClass(hostCollection);
-        const CFTypeID typeID = cls && ![(id)cls isGuestClass]
+        const bool isManagedObject = LC32IsHostManagedObject(hostCollection);
+        const CFTypeID typeID = !isManagedObject && cls &&
+                ![(id)cls isGuestClass]
             ? CFGetTypeID((CFTypeRef)hostCollection) : 0;
         bool knownCollection = true;
-        if(typeID == CFDictionaryGetTypeID()) {
+        if(isManagedObject) {
+            if(LC32ManagedObjectNativeIsFault(hostCollection)) {
+                elementCount = 0;
+            } else {
+                NSDictionary *attrs =
+                    LC32ManagedObjectNativeAttributesByName(hostCollection);
+                elementCount = attrs ? attrs.count : 0;
+            }
+        } else if(typeID == CFDictionaryGetTypeID()) {
             const CFIndex c = CFDictionaryGetCount((CFDictionaryRef)hostCollection);
             elementCount = c > 0 ? (size_t)c : 0;
         } else if(typeID == CFArrayGetTypeID()) {
