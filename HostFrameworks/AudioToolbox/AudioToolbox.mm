@@ -1569,21 +1569,28 @@ OSStatus EnsureNativeAudioSessionInitialized() {
 extern "C" void LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation(void);
 extern "C" bool LC32SuspendOpenALBeforeAudioSessionDeactivation(void);
 extern "C" void LC32ResumeOpenALAfterAudioSessionActivation(void);
+extern "C" bool LC32HasActiveLegacyMoviePlayback(void);
 
 id SharedAVAudioSession();
 
 OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
-    bool suspendedOpenAL = false;
-    if(!active) {
-        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
-        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
-    }
     /* NotifyOthersOnDeactivation is the only legacy flag; it maps to
      * AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation (1). */
     const NSUInteger options =
         !active && (flags &
             kAudioSessionSetActiveFlag_NotifyOthersOnDeactivation) ?
         1 : 0;
+    if(!active && !options && LC32HasActiveLegacyMoviePlayback()) {
+        fprintf(stderr,
+            "LC32 audio: skipping audio session deactivation while movie "
+            "playback is active\n");
+        return noErr;
+    }
+    bool suspendedOpenAL = false;
+    if(!active) {
+        LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
+        suspendedOpenAL = LC32SuspendOpenALBeforeAudioSessionDeactivation();
+    }
     id session = SharedAVAudioSession();
     SEL optionsSelector = sel_registerName("setActive:withOptions:error:");
     SEL selector = sel_registerName("setActive:error:");
@@ -1609,6 +1616,12 @@ OSStatus SetNativeAudioSessionActive(BOOL active, u32 flags = 0) {
     } else {
         status = flags ? AudioSessionSetActiveWithFlags(active, flags)
                        : AudioSessionSetActive(active);
+    }
+    if(status != noErr) {
+        fprintf(stderr,
+            "LC32 audio: AudioSessionSetActive(%d) returned %d (0x%08x)\n",
+            active ? 1 : 0, static_cast<int>(status),
+            static_cast<unsigned>(status));
     }
     /* On iOS 8-25, AVAudioSessionErrorCodeIsBusy ('!act') means the session
      * WAS deactivated despite returning NO; keep OpenAL suspended until the

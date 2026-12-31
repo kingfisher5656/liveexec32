@@ -293,10 +293,14 @@ static void LC32LogGuestAudioSessionActive(BOOL active, BOOL ok, NSError *error,
 
 extern "C" bool LC32SuspendOpenALBeforeAudioSessionDeactivation(void);
 extern "C" void LC32ResumeOpenALAfterAudioSessionActivation(void);
+extern "C" bool LC32HasActiveLegacyMoviePlayback(void);
 
 /* On iOS 8-25, AVAudioSessionErrorCodeIsBusy ('!act') still deactivates the
  * session even though setActive:NO returns NO; only roll back on other errors. */
 static constexpr NSInteger kLC32AudioSessionErrorIsBusy = 0x21616374;
+/* Both AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation and legacy
+ * AVAudioSessionSetActiveFlags_NotifyOthersOnDeactivation have bit 0 (1). */
+static constexpr NSUInteger kLC32AudioSessionNotifyOthersOption = 1;
 
 static void LC32FinishGuestAudioSessionActive(BOOL active, BOOL ok,
         NSError *error, bool suspendedOpenAL) {
@@ -310,6 +314,13 @@ static void LC32FinishGuestAudioSessionActive(BOOL active, BOOL ok,
 
 static BOOL LC32GuestAudioSessionSetActive(id session, SEL, BOOL active,
         NSError * __autoreleasing *error) {
+    if(!active && LC32HasActiveLegacyMoviePlayback()) {
+        if(error) *error = nil;
+        fprintf(stderr,
+            "LC32 audio: skipping AVAudioSession deactivation while movie "
+            "playback is active\n");
+        return YES;
+    }
     bool suspendedOpenAL = false;
     if(!active) {
         LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
@@ -328,6 +339,14 @@ static BOOL LC32GuestAudioSessionSetActive(id session, SEL, BOOL active,
 
 static BOOL LC32GuestAudioSessionSetActiveWithOptions(id session, SEL,
         BOOL active, NSUInteger options, NSError * __autoreleasing *error) {
+    if(!active && !(options & kLC32AudioSessionNotifyOthersOption) &&
+            LC32HasActiveLegacyMoviePlayback()) {
+        if(error) *error = nil;
+        fprintf(stderr,
+            "LC32 audio: skipping AVAudioSession deactivation while movie "
+            "playback is active\n");
+        return YES;
+    }
     bool suspendedOpenAL = false;
     if(!active) {
         LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();
@@ -346,6 +365,15 @@ static BOOL LC32GuestAudioSessionSetActiveWithOptions(id session, SEL,
 
 static BOOL LC32GuestAudioSessionSetActiveWithFlags(id session, SEL,
         BOOL active, NSInteger flags, NSError * __autoreleasing *error) {
+    if(!active && !(static_cast<NSUInteger>(flags) &
+            kLC32AudioSessionNotifyOthersOption) &&
+            LC32HasActiveLegacyMoviePlayback()) {
+        if(error) *error = nil;
+        fprintf(stderr,
+            "LC32 audio: skipping AVAudioSession deactivation while movie "
+            "playback is active\n");
+        return YES;
+    }
     bool suspendedOpenAL = false;
     if(!active) {
         LC32StopPlayingGuestAVAudioPlayersBeforeDeactivation();

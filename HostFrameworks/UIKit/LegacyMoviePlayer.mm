@@ -6,7 +6,9 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <atomic>
 #include <cmath>
+#include <mutex>
 #include "LiveExec32Shared.h"
 #include "../../include/LC32GameProfile.h"
 
@@ -105,6 +107,7 @@ IMP LC32OriginalMoviePlayerViewControllerInit;
 IMP LC32OriginalPresentMoviePlayerViewController;
 bool LC32LegacyMoviePlayerHookInstalled;
 IMP LC32OriginalMoviePlayerStop;
+IMP LC32OriginalMoviePlayerPause;
 IMP LC32OriginalMoviePlayerPlay;
 IMP LC32OriginalMoviePlayerPrepareToPlay;
 IMP LC32OriginalMoviePlayerInitWithContentURL;
@@ -119,11 +122,71 @@ const void *LC32MoviePlayerPreparedKey = &LC32MoviePlayerPreparedKey;
 const void *LC32MoviePlayerOwnedByControllerKey =
     &LC32MoviePlayerOwnedByControllerKey;
 const void *LC32MoviePlayerPlayingPostedKey = &LC32MoviePlayerPlayingPostedKey;
+const void *LC32MoviePlayerStartedPlayingKey =
+    &LC32MoviePlayerStartedPlayingKey;
 // Set once a player's DidFinish was delivered (cleared by -play).
 const void *LC32MoviePlayerFinishedKey = &LC32MoviePlayerFinishedKey;
 const void *LC32MoviePlayerAutoplayedKey = &LC32MoviePlayerAutoplayedKey;
 const void *LC32MoviePlayerAutoDismissKey = &LC32MoviePlayerAutoDismissKey;
 NSString *LC32MoviePlayerStateChangeName;
+std::mutex LC32ActiveMoviePlayersMutex;
+NSHashTable *LC32ActiveMoviePlayers;
+std::once_flag LC32MovieAppLifecycleObserverOnce;
+std::atomic<bool> LC32MovieAppEverActive{false};
+std::atomic<bool> LC32MovieAppResigningOrBackground{false};
+
+void LC32TrackActiveMoviePlayer(id player) {
+    if(!player) return;
+    std::lock_guard<std::mutex> lock(LC32ActiveMoviePlayersMutex);
+    if(!LC32ActiveMoviePlayers) {
+        LC32ActiveMoviePlayers = [[NSHashTable alloc]
+            initWithOptions:NSPointerFunctionsWeakMemory |
+                            NSPointerFunctionsObjectPointerPersonality
+                   capacity:4];
+    }
+    [LC32ActiveMoviePlayers addObject:player];
+}
+
+void LC32UntrackActiveMoviePlayer(id player) {
+    if(!player) return;
+    std::lock_guard<std::mutex> lock(LC32ActiveMoviePlayersMutex);
+    [LC32ActiveMoviePlayers removeObject:player];
+}
+
+void LC32InstallMovieAppLifecycleObservers() {
+    std::call_once(LC32MovieAppLifecycleObserverOnce, [] {
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationWillResignActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *) {
+            LC32MovieAppResigningOrBackground.store(true,
+                std::memory_order_release);
+        }];
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *) {
+            LC32MovieAppResigningOrBackground.store(true,
+                std::memory_order_release);
+        }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *) {
+            LC32MovieAppResigningOrBackground.store(false,
+                std::memory_order_release);
+        }];
+        [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *) {
+            LC32MovieAppEverActive.store(true, std::memory_order_release);
+            LC32MovieAppResigningOrBackground.store(false,
+                std::memory_order_release);
+        }];
+    });
+}
 constexpr int LC32PlayingPollLimit = 50;              // 50 x 100 ms = 5 s
 constexpr int64_t LC32PlayingPollDelay = 100 * NSEC_PER_MSEC;
 constexpr int LC32PresentRetryLimit = 40;            // 40 x 50 ms = 2 s
@@ -369,6 +432,11 @@ void LC32StopMoviePlayerNatively(id player) {
 
 void LC32PostMovieDidFinish(id player, NSInteger reason);
 
+void LC32LegacyMoviePlayerPause(id self, SEL cmd) {
+    LC32UntrackActiveMoviePlayer(self);
+    ((void (*)(id, SEL))LC32OriginalMoviePlayerPause)(self, cmd);
+}
+
 void LC32LegacyMoviePlayerStop(id self, SEL cmd) {
     /* The old framework's -stop posted DidFinish before returning. Prince of
      * Persia Classic's cutscene Skip sends only -stop, unregisters its
@@ -378,6 +446,7 @@ void LC32LegacyMoviePlayerStop(id self, SEL cmd) {
      * tuned to current MediaPlayer's silent -stop. */
     const bool postFinish = LC32GameProfileMovieStopPostsFinish() &&
         !objc_getAssociatedObject(self, LC32MoviePlayerFinishedKey);
+    LC32UntrackActiveMoviePlayer(self);
     LC32RemoveMovieOverlay(self);
     objc_setAssociatedObject(self, LC32MovieContainerTurnTimerKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -625,6 +694,7 @@ void LC32RemoveMovieOverlay(id player) {
 
 void LC32PostMovieDidFinish(id player, NSInteger reason) {
     if(!player || !LC32MoviePlayerDidFinishName) return;
+    LC32UntrackActiveMoviePlayer(player);
     LC32RemoveMovieOverlay(player);
     if(LC32MoviePlayerWasStopped(player)) return;
     NSString *__strong *reasonKey = (NSString *__strong *)dlsym(RTLD_DEFAULT,
@@ -1263,8 +1333,11 @@ void LC32LegacyMoviePlayerPlay(id self, SEL cmd) {
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, LC32MoviePlayerPlayingPostedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, LC32MoviePlayerStartedPlayingKey, nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, LC32MoviePlayerFinishedKey, nil,
         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    LC32TrackActiveMoviePlayer(self);
     ((void (*)(id, SEL))LC32OriginalMoviePlayerPlay)(self, cmd);
     const bool startedOffMain = !NSThread.isMainThread;
     if(!startedOffMain) {
@@ -1466,9 +1539,18 @@ void LC32BeforeMovieNotification(NSNotificationCenter *center,
     if(!name || !object) return;
     if(LC32MoviePlayerStateChangeName &&
             [name isEqualToString:LC32MoviePlayerStateChangeName]) {
+        const NSInteger state = LC32MoviePlayerState(object);
+        if(state == 1 /* Playing */) {
+            objc_setAssociatedObject(object, LC32MoviePlayerStartedPlayingKey,
+                @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         objc_setAssociatedObject(object, LC32MoviePlayerAnnouncedStateKey,
-            @(LC32MoviePlayerState(object)), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            @(state), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
+    }
+    if(LC32MoviePlayerDidFinishName &&
+            [name isEqualToString:LC32MoviePlayerDidFinishName]) {
+        LC32UntrackActiveMoviePlayer(object);
     }
     if(!LC32MoviePlayerStateChangeName || !LC32MoviePlayerDidFinishName ||
             ![name isEqualToString:LC32MoviePlayerDidFinishName]) return;
@@ -1957,8 +2039,14 @@ void LC32InstallLegacyMoviePlayerStopHooks() {
     if(!finishName || !*finishName || !stop || !play || !prepare || !init ||
        !post || !postName) return;
     LC32MoviePlayerDidFinishName = *finishName;
+    LC32InstallMovieAppLifecycleObservers();
     LC32OriginalMoviePlayerStop = method_setImplementation(
         stop, (IMP)LC32LegacyMoviePlayerStop);
+    Method pauseMethod = class_getInstanceMethod(playerClass, @selector(pause));
+    if(pauseMethod && !LC32OriginalMoviePlayerPause) {
+        LC32OriginalMoviePlayerPause = method_setImplementation(
+            pauseMethod, (IMP)LC32LegacyMoviePlayerPause);
+    }
     LC32OriginalMoviePlayerPlay = method_setImplementation(
         play, (IMP)LC32LegacyMoviePlayerPlay);
     LC32OriginalMoviePlayerPrepareToPlay = method_setImplementation(
@@ -2453,6 +2541,7 @@ void LC32LegacyDismissMoviePlayerViewController(UIViewController *self,
         ((void (*)(id, SEL))LC32OriginalDismissMoviePlayerViewController)(
             self, cmd);
     }
+    if(player) LC32UntrackActiveMoviePlayer(player);
     if(!player || LC32MoviePlayerWasStopped(player) ||
             objc_getAssociatedObject(player, LC32MoviePlayerFinishedKey))
         return;
@@ -2822,6 +2911,93 @@ extern "C" void LC32UIKitAttachRootlessIPadMovieTapSkip(UIView *view) {
             player, @selector(controlStyle)) != 0 /* None */;
     if(!userCanExit) return;
     LC32InstallRootlessIPadMovieTapSkip(view, player, controller, "presented");
+}
+
+/*
+ * Legacy games such as Real Racing 2 1.13.03 restart their audio engine
+ * (calling AudioSessionSetActive(false) -> AudioSessionSetActive(true) from
+ * applicationDidBecomeActive:'s deferred AudioResumer) while their intro
+ * MPMoviePlayerViewController is already starting or playing via AVPlayer.
+ * On modern iOS hardware, deactivating the shared AVAudioSession with an
+ * active in-process AVPlayer stalls ~550-1000 ms in mediaserverd, returns
+ * AVAudioSessionErrorCodeIsBusy ('!act'), and interrupts/pauses the AVPlayer
+ * so the intro stays black until skipped. Report whether a guest movie player
+ * is actively playing (or starting to play) in the foreground so audio session
+ * deactivation can be skipped without disrupting playback.
+ */
+extern "C" bool LC32HasActiveLegacyMoviePlayback(void) {
+    const bool onMain = NSThread.isMainThread;
+    if(onMain) {
+        /* UIKit updates applicationState before invoking app delegate methods
+         * (applicationWillResignActive: / applicationDidBecomeActive:), which
+         * run before the matching NSNotifications are posted. Treat Inactive
+         * after the first activation as resigning, while still allowing
+         * launch-time playback during didFinishLaunchingWithOptions:. */
+        const UIApplicationState appState =
+            UIApplication.sharedApplication.applicationState;
+        if(appState == UIApplicationStateActive) {
+            LC32MovieAppEverActive.store(true, std::memory_order_release);
+            LC32MovieAppResigningOrBackground.store(false,
+                std::memory_order_release);
+        } else if(appState == UIApplicationStateBackground) {
+            LC32MovieAppResigningOrBackground.store(true,
+                std::memory_order_release);
+            return false;
+        } else if(LC32MovieAppEverActive.load(std::memory_order_acquire)) {
+            return false;
+        }
+    } else if(LC32MovieAppResigningOrBackground.load(
+                  std::memory_order_acquire)) {
+        return false;
+    }
+    @autoreleasepool {
+        NSArray *players = nil;
+        {
+            std::lock_guard<std::mutex> lock(LC32ActiveMoviePlayersMutex);
+            if(!LC32ActiveMoviePlayers || !LC32ActiveMoviePlayers.count)
+                return false;
+            players = LC32ActiveMoviePlayers.allObjects;
+        }
+        for(id player in players) {
+            if(!onMain) return true;
+            if(LC32MoviePlayerWasStopped(player) ||
+                    objc_getAssociatedObject(
+                        player, LC32MoviePlayerFinishedKey)) {
+                LC32UntrackActiveMoviePlayer(player);
+                continue;
+            }
+            const NSInteger state = LC32MoviePlayerState(player);
+            if(state == 0 /* MPMoviePlaybackStateStopped */) {
+                LC32UntrackActiveMoviePlayer(player);
+                continue;
+            }
+            if(state == 2 /* MPMoviePlaybackStatePaused */) {
+                id avPlayer = LC32MoviePlayerAVPlayer(player);
+                const float rate =
+                    [avPlayer respondsToSelector:@selector(rate)]
+                    ? ((float (*)(id, SEL))objc_msgSend)(
+                          avPlayer, @selector(rate))
+                    : 0.0f;
+                const NSInteger timeControlStatus =
+                    [avPlayer respondsToSelector:@selector(timeControlStatus)]
+                    ? ((NSInteger (*)(id, SEL))objc_msgSend)(
+                          avPlayer, @selector(timeControlStatus))
+                    : 0;
+                const bool startedPlaying =
+                    objc_getAssociatedObject(
+                        player, LC32MoviePlayerStartedPlayingKey) != nil ||
+                    objc_getAssociatedObject(
+                        player, LC32MoviePlayerPlayingPostedKey) != nil;
+                if(startedPlaying && rate == 0.0f &&
+                        timeControlStatus == 0 /* Paused */) {
+                    LC32UntrackActiveMoviePlayer(player);
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
 }
 
 __attribute__((constructor)) static void LC32RegisterLegacyMoviePlayerHook() {
