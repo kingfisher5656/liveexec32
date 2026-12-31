@@ -638,6 +638,71 @@ bool MachOExecutableSegmentsNeedWriteDuringDyld(
     return false;
 }
 
+constexpr u32 LC32DyldLoadAddress = 0x10000000u;
+constexpr u32 LC32FallbackPieSlide = 0x11000000u;
+constexpr u32 LC32LowPieMinSlide = 0x00004000u;
+
+// Original 32-bit iOS maps PIE executables right above __PAGEZERO (0x1000 or
+// 0x4000) with at most a small ASLR slide, so __TEXT/__DATA pointers stay
+// below 0x01000000 (MSB 0x00). Mapping them at 0x11000000 exposes uninitialized
+// byte bugs that expect MSB 0x00 (e.g. N.O.V.A. 3 comp 0x92 checkpoint saves).
+// Prefer preferred VM addresses (slide 0) when all non-__PAGEZERO segments fit
+// in [DYN_PAGE_SIZE, LC32DyldLoadAddress); use a 16 KiB slide when there is no
+// __PAGEZERO; and fall back to fallbackSlide if the image would overlap dyld.
+u32 ChooseMainExecutableSlide(const struct mach_header *header,
+                              size_t imageSize, u32 fallbackSlide) {
+    if (header->filetype == MH_EXECUTE && !(header->flags & MH_PIE)) {
+        LC32_DEBUG_PRINTF(
+            "LC32: mapping non-PIE executable at preferred addresses\n");
+        return 0;
+    }
+
+    bool foundSegment = false;
+    uint64_t minVmAddr = UINT64_MAX;
+    uint64_t maxVmEnd = 0;
+    uintptr_t cur = reinterpret_cast<uintptr_t>(header) + sizeof(mach_header);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        const auto *lc = reinterpret_cast<const load_command *>(cur);
+        if (lc->cmd == LC_SEGMENT) {
+            segment_command segment = {};
+            u32 fileMappingSize = 0;
+            if (!LC32ReadSegmentCommand(
+                    reinterpret_cast<const uint8_t *>(lc),
+                    lc->cmdsize, imageSize, &segment, &fileMappingSize)) {
+                return fallbackSlide;
+            }
+            if (strncmp(segment.segname, "__PAGEZERO", 10) != 0 &&
+                    segment.vmsize > 0) {
+                const uint64_t segStart = segment.vmaddr;
+                const uint64_t segEnd = segStart + segment.vmsize;
+                if (!foundSegment || segStart < minVmAddr) {
+                    minVmAddr = segStart;
+                }
+                if (!foundSegment || segEnd > maxVmEnd) {
+                    maxVmEnd = segEnd;
+                }
+                foundSegment = true;
+            }
+        }
+        cur += lc->cmdsize;
+    }
+
+    if (!foundSegment) {
+        return fallbackSlide;
+    }
+    if (minVmAddr >= DYN_PAGE_SIZE && maxVmEnd <= LC32DyldLoadAddress) {
+        return 0;
+    }
+    if (minVmAddr < DYN_PAGE_SIZE &&
+            maxVmEnd <= LC32DyldLoadAddress - LC32LowPieMinSlide) {
+        return LC32LowPieMinSlide;
+    }
+    if (minVmAddr >= fallbackSlide) {
+        return 0;
+    }
+    return fallbackSlide;
+}
+
 }  // namespace
 
 void LC32SealDeferredTextSegments() {
@@ -727,15 +792,12 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
 
     /*
      * A non-PIE executable is linked for its preferred VM addresses and may
-     * contain absolute pointers with no rebase records.  Sliding such an
-     * image leaves (among other things) Objective-C class-list entries
-     * pointing at the unmapped original addresses.  Let dyld load fixed
-     * executables where they were linked; PIE executables still use the
-     * caller-provided ASLR base.
+     * contain absolute pointers with no rebase records.  PIE executables also
+     * prefer their low Mach-O VM addresses (slide 0, below dyld at 0x10000000)
+     * to match 32-bit iOS pointer ranges when their segments fit cleanly.
      */
-    if(header->filetype == MH_EXECUTE && !(header->flags & MH_PIE)) {
-        target = 0;
-        LC32_DEBUG_PRINTF("LC32: mapping non-PIE executable at preferred addresses\n");
+    if(!isDyld && header->filetype == MH_EXECUTE) {
+        target = ChooseMainExecutableSlide(header, selectedImage.size, target);
     }
     
     const bool execNeedsWriteDuringDyld =
@@ -785,7 +847,7 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
                     segment.vmsize, fileMappingSize);
                 //abort();
             }
-            if (i == firstIndex && segment.vmaddr >= 0x10000000) {
+            if (isDyld && i == firstIndex && segment.vmaddr >= LC32DyldLoadAddress) {
                 target = 0;
             }
             const uint64_t guestSegmentAddress64 =
@@ -1109,20 +1171,22 @@ u32 Dynarmic_map_file(bool isDyld, u32 target, const char *path) {
 
     close(fd);
     
+    const u32 imageSlide =
+        guestMappings[guestMappingLen].start - firstSegmentVMAddr;
     if(isDyld) {
         const struct section *dyldInfoSection =
             getsectbynamefromheader(header, SEG_DATA, "__all_image_info");
         assert(dyldInfoSection != NULL);
         sharedHandle.dyld_info_section =
             (dyld_all_image_infos_32 *)(map + dyldInfoSection->offset);
-        const u32 imageSlide =
-            guestMappings[guestMappingLen].start - firstSegmentVMAddr;
         sharedHandle.dyld_info_guest_address =
             imageSlide + dyldInfoSection->addr;
         sharedHandle.dyld_load_address =
             guestMappings[guestMappingLen].start;
         // register a fake Mach port which is used to notify us about loading/unloading Mach-O libraries
         sharedHandle.dyld_info_section->notifyMachPorts[0] = -1;
+    } else if(guestMappingLen == 0) {
+        sharedHandle.main_executable_slide = imageSlide;
     }
     
     u32 addr = guestMappings[guestMappingLen].start;
@@ -1723,7 +1787,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
      * meaningful value for early binaries rather than "not initialized". */
     guestExecutableSDKVersion = 0;
     LC32Launch::Mark("executable-start");
-    u32 execAddr = Dynarmic_map_file(false, 0x11000000, execPath);
+    u32 execAddr = Dynarmic_map_file(false, LC32FallbackPieSlide, execPath);
     LC32Launch::Mark("executable-mapped");
     // Bundle discovery also needs the legacy HOME alias in LiveContainer,
     // independently of the host SDK or UIKit's native compatibility mode.
@@ -1745,7 +1809,7 @@ int LC32RunGuest(int argc, char* argv[], char* envp[]) {
     const char *dyldPath = getenv("DYLD_PATH");
     LC32_DEBUG_PRINTF("Loading dyld at DYLD_PATH %s\n", dyldPath);
     LC32Launch::Mark("dyld-start");
-    Dynarmic_map_file(true, 0x10000000, dyldPath);
+    Dynarmic_map_file(true, LC32DyldLoadAddress, dyldPath);
     LC32Launch::Mark("dyld-mapped");
     InstallGuestTracepointsFromEnvironment();
     Dynarmic_apply_guest_code_fixups();

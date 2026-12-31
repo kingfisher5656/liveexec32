@@ -246,6 +246,7 @@ typedef struct {
     dyld_all_image_infos_32 *dyld_info_section;
     u32 dyld_info_guest_address;
     u32 dyld_load_address;
+    u32 main_executable_slide;
     gdbstub_t gdbstub;
 } dynarmic;
 
