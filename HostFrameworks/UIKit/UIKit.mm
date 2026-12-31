@@ -6440,6 +6440,9 @@ static id LC32FullScreenPresentedController(UIView *child, bool allowInFlight) {
     using StyleGetter = UIModalPresentationStyle (*)(id, SEL);
     static ObjectGetter nextResponder = reinterpret_cast<ObjectGetter>(
         class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    static ObjectGetter parent = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIViewController.class,
+            @selector(parentViewController)));
     static ObjectGetter presenting = reinterpret_cast<ObjectGetter>(
         class_getMethodImplementation(UIViewController.class,
             @selector(presentingViewController)));
@@ -6454,6 +6457,7 @@ static id LC32FullScreenPresentedController(UIView *child, bool allowInFlight) {
             @selector(modalPresentationStyle)));
     id next = child ? nextResponder(child, @selector(nextResponder)) : nil;
     if(!next || !LC32ClassIsUIViewController(object_getClass(next)) ||
+            parent(next, @selector(parentViewController)) ||
             !presenting(next, @selector(presentingViewController)) ||
             (!allowInFlight &&
                 (beingPresented(next, @selector(isBeingPresented)) ||
@@ -6481,7 +6485,8 @@ static id LC32SettledFullScreenPresentedController(UIView *child) {
  * Native system controllers (movie players, Game Center, mail) stay untouched
  * here so their existing placement/centering paths continue unchanged. */
 static bool LC32FitPresentedGuestViewOnPhoneCanvas(
-        UIWindow *window, UIView *view, bool allowInFlight, bool updateCenter) {
+        UIWindow *window, UIView *view, bool allowInFlight, bool updateCenter,
+        UIView *ancestorStart = nil) {
     if(!window || !view ||
             !(LC32GuestUsesFixedLandscapePhoneCanvas() ||
               LC32GuestUsesFixedPortraitPhoneCanvas()))
@@ -6514,9 +6519,10 @@ static bool LC32FitPresentedGuestViewOnPhoneCanvas(
     const CGFloat longEdge = LC32GuestPhoneCanvasLongEdge();
     if(!(shortEdge > 0) || !(longEdge > 0)) return false;
 
-    UIView *superview = LC32NativeViewSuperview(view);
+    UIView *superview = LC32NativeViewSuperview(view) ?: ancestorStart;
     bool ancestorQuarter = false;
     CGFloat ancestorScale = 1;
+    bool reachedWindow = (superview == window);
     for(UIView *ancestor = superview; ancestor && ancestor != window;
             ancestor = LC32NativeViewSuperview(ancestor)) {
         bool q = false;
@@ -6526,8 +6532,10 @@ static bool LC32FitPresentedGuestViewOnPhoneCanvas(
             return false;
         if(q) ancestorQuarter = !ancestorQuarter;
         ancestorScale *= s;
+        if(LC32NativeViewSuperview(ancestor) == window) reachedWindow = true;
     }
-    if(!(ancestorScale > 0) || !isfinite(ancestorScale)) return false;
+    if(!reachedWindow || !(ancestorScale > 0) || !isfinite(ancestorScale))
+        return false;
 
     const bool effectiveQuarter = isQuarterTurn != ancestorQuarter;
     const bool windowIsLandscape =
@@ -11658,7 +11666,95 @@ __END_DECLS
 
 /* See LC32FitPresentedViewInTurnedRootlessWindow. */
 static IMP LC32OriginalTransitionViewDidComplete;
+static IMP LC32OriginalTransitionViewTransition;
 extern "C" bool LC32RestoreMoviePresenterAfterTransition(UIView *view);
+
+/* UIWindowController schedules -[UITransitionView transition:fromView:toView:
+ * removeFromView:] asynchronously after _transition:... returns, with toView
+ * still detached and sized to the full native scene (852x393) and fromView's
+ * scale stripped by UIKit when reparented into UITransitionView. For
+ * non-animated (0) and cross-dissolve (6) transitions, UIKit preserves view
+ * centers instead of substituting a zero full-screen frame origin, so fitting
+ * both full-screen guest views before and after UITransitionView starts the
+ * animation keeps the transition inside the fixed phone canvas from frame 0
+ * instead of flashing full screen until transitionViewDidComplete:. Slide/flip
+ * styles (8-11) stay on transitionViewDidComplete: so UIKit's zero-origin
+ * frame math cannot shift a fitted modal against the transition view edge. */
+static BOOL LC32TransitionViewTransition(UIView *self, SEL cmd,
+        int transition, UIView *fromView, UIView *toView,
+        BOOL removeFromView) {
+    static Class transitionViewClass = objc_getClass("UITransitionView");
+    static const SEL isTransitioningSel = @selector(isTransitioning);
+    UIWindow *window = nil;
+    if(pthread_main_np() && (transition == 0 || transition == 6) &&
+            self && object_getClass(self) == transitionViewClass) {
+        const bool busy = [self respondsToSelector:isTransitioningSel] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(self, isTransitioningSel);
+        if(!busy) {
+            UIView *sv = LC32NativeViewSuperview(self);
+            if(sv && [sv isKindOfClass:UIWindow.class]) {
+                window = (UIWindow *)sv;
+            }
+        }
+    }
+    BOOL result = NO;
+    if(window) {
+        [window retain];
+        [fromView retain];
+        [toView retain];
+    }
+    @try {
+        if(window) {
+            if([fromView isKindOfClass:UIView.class]) {
+                LC32FitPresentedGuestViewOnPhoneCanvas(
+                    window, fromView, /*allowInFlight=*/true,
+                    /*updateCenter=*/false, self);
+            }
+            if([toView isKindOfClass:UIView.class]) {
+                LC32FitPresentedGuestViewOnPhoneCanvas(
+                    window, toView, /*allowInFlight=*/true,
+                    /*updateCenter=*/false, self);
+            }
+        }
+        result = ((BOOL (*)(id, SEL, int, UIView *, UIView *, BOOL))
+            LC32OriginalTransitionViewTransition)(
+                self, cmd, transition, fromView, toView, removeFromView);
+        if(window && result) {
+            if([fromView isKindOfClass:UIView.class] &&
+                    LC32NativeViewWindow(fromView) == window) {
+                LC32FitPresentedGuestViewOnPhoneCanvas(
+                    window, fromView, /*allowInFlight=*/true,
+                    /*updateCenter=*/false, nil);
+            }
+            if([toView isKindOfClass:UIView.class] &&
+                    LC32NativeViewWindow(toView) == window) {
+                LC32FitPresentedGuestViewOnPhoneCanvas(
+                    window, toView, /*allowInFlight=*/true,
+                    /*updateCenter=*/false, nil);
+            }
+        }
+    } @finally {
+        if(window) {
+            [toView release];
+            [fromView release];
+            [window release];
+        }
+    }
+    return result;
+}
+
+static bool LC32TransitionViewMethodMatchesSignature(Method method) {
+    if(!method || method_getNumberOfArguments(method) != 6) return false;
+    char ret[8] = {}, a2[8] = {}, a3[8] = {}, a4[8] = {}, a5[8] = {};
+    method_getReturnType(method, ret, sizeof(ret));
+    method_getArgumentType(method, 2, a2, sizeof(a2));
+    method_getArgumentType(method, 3, a3, sizeof(a3));
+    method_getArgumentType(method, 4, a4, sizeof(a4));
+    method_getArgumentType(method, 5, a5, sizeof(a5));
+    return (ret[0] == 'B' || ret[0] == 'c') &&
+        a2[0] == 'i' && a3[0] == '@' && a4[0] == '@' &&
+        (a5[0] == 'B' || a5[0] == 'c');
+}
 
 static void LC32TransitionViewDidComplete(id self, SEL cmd, id transitionView,
         UIView *fromView, UIView *toView, BOOL removeFromView) {
@@ -11954,6 +12050,13 @@ __attribute__((constructor)) static void LC32InstallTurnedPresentationHook(void)
     if(method) {
         LC32OriginalTransitionViewDidComplete = method_setImplementation(
             method, (IMP)LC32TransitionViewDidComplete);
+    }
+    Method tvTransition = class_getInstanceMethod(
+        objc_getClass("UITransitionView"),
+        sel_registerName("transition:fromView:toView:removeFromView:"));
+    if(LC32TransitionViewMethodMatchesSignature(tvTransition)) {
+        LC32OriginalTransitionViewTransition = method_setImplementation(
+            tvTransition, (IMP)LC32TransitionViewTransition);
     }
     Method transition = class_getInstanceMethod(
         objc_getClass("UIWindowController"),
