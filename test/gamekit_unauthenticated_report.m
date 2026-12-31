@@ -34,6 +34,48 @@ int main(void) {
            !authenticated ? "PASS" : "FAIL");
     if(authenticated) ++failures;
 
+    __block unsigned authNotifCount = 0;
+    id authObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:GKPlayerAuthenticationDidChangeNotificationName
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    ++authNotifCount;
+                }];
+
+    [[GKLocalPlayer localPlayer] authenticateWithCompletionHandler:nil];
+
+    __block unsigned authCallCount = 0;
+    __block BOOL authMain = NO;
+    __block NSError *authError = nil;
+    [[GKLocalPlayer localPlayer]
+        authenticateWithCompletionHandler:^(NSError *error) {
+            ++authCallCount;
+            authMain = [NSThread isMainThread];
+            [authError release];
+            authError = [error retain];
+        }];
+    if(!pumpUntil(^BOOL { return authCallCount > 0; }, 2.0)) {
+        printf("authenticate-completion: FAIL (timed out)\n");
+        ++failures;
+    } else {
+        /* Pump briefly to catch duplicate callbacks or host auth notifications. */
+        [[NSRunLoop mainRunLoop]
+            runMode:NSDefaultRunLoopMode
+            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        const BOOL ok = authCallCount == 1 && authMain && authError != nil &&
+            [authError.domain isEqualToString:GKErrorDomain] &&
+            authError.code == GKErrorNotSupported && authNotifCount == 0;
+        printf("authenticate-completion: %s (calls=%u main=%d domain=%s code=%ld notifs=%u)\n",
+               ok ? "PASS" : "FAIL", authCallCount, (int)authMain,
+               authError.domain.UTF8String ?: "<nil>", (long)authError.code,
+               authNotifCount);
+        if(!ok) ++failures;
+    }
+    [[NSNotificationCenter defaultCenter] removeObserver:authObserver];
+    [authError release];
+
     __block BOOL achInstanceDone = NO;
     __block BOOL achInstanceMain = NO;
     __block NSError *achInstanceError = nil;

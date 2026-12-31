@@ -2,17 +2,22 @@
 #import <LC32/LC32.h>
 #import <dispatch/dispatch.h>
 
-static void LC32GKDeliverUnauthenticatedError(
-        void (^completionHandler)(NSError *error)) {
+static void LC32GKDeliverLocalError(
+        void (^completionHandler)(NSError *error), GKErrorCode code) {
     if(!completionHandler) return;
     void (^copiedHandler)(NSError *) = [completionHandler copy];
     dispatch_async(dispatch_get_main_queue(), ^{
         NSError *error = [NSError errorWithDomain:GKErrorDomain
-                                             code:GKErrorNotAuthenticated
+                                             code:code
                                          userInfo:nil];
         copiedHandler(error);
         [copiedHandler release];
     });
+}
+
+static void LC32GKDeliverUnauthenticatedError(
+        void (^completionHandler)(NSError *error)) {
+    LC32GKDeliverLocalError(completionHandler, GKErrorNotAuthenticated);
 }
 
 /*
@@ -111,18 +116,26 @@ withCompletionHandler:(void (^)(NSError *error))completionHandler {
 
 - (void)authenticateWithCompletionHandler:
         (void (^)(NSError *error))completionHandler {
+    /*
+     * Guest GKLocalPlayer hard-wires isAuthenticated == NO and completes
+     * setAuthenticateHandler: locally with GKErrorNotSupported without waking
+     * host GameKit.  Forwarding this deprecated call to host GameKit still
+     * ends in an unauthenticated error while letting gamed post asynchronous
+     * GKPlayerAuthenticationDidChangeNotificationName mid-startup, which
+     * deadlocks UE3 games (e.g. Brand New Boy) whose game thread holds
+     * @synchronized(GActiveAsyncTasks) while waiting for the startup movie to
+     * finish on the main thread.  Deliver GKErrorNotSupported once on the main
+     * queue locally while unauthenticated, matching setAuthenticateHandler:.
+     */
+    if(![self isAuthenticated]) {
+        LC32GKDeliverLocalError(completionHandler, GKErrorNotSupported);
+        return;
+    }
+
     void (^typedHandler)(NSError *) = nil;
     if(completionHandler) {
-        /* Modern GameKit runs this deprecated call through authenticateHandler,
-         * which can fire again later, also with a nil error (for instance while
-         * a sign-in view is pending).  The legacy contract is one callback, and
-         * a nil error promises an authenticated local player with a playerID.
-         * This guest reports isAuthenticated NO, so games that trust the nil
-         * error then read a nil playerID (BioShock: +stringWithString: nil).
-         * Deliver once, and report a host "success" the guest cannot back up
-         * as Game Center being unavailable. */
         __block BOOL delivered = NO;
-        typedHandler = ^(NSError *error) {
+        typedHandler = [^(NSError *error) {
             if(delivered) return;
             delivered = YES;
             if(!error && ![self isAuthenticated]) {
@@ -131,13 +144,14 @@ withCompletionHandler:(void (^)(NSError *error))completionHandler {
                                         userInfo:nil];
             }
             completionHandler(error);
-        };
+        } copy];
     }
 
     static uint64_t hostCommand __attribute__((aligned(8)));
     LC32InvokeHostSelector(
         self.host_self, LC32CachedHostSelector(&hostCommand, _cmd, NO),
         [typedHandler host_self], (uint64_t)0);
+    [typedHandler release];
 }
 
 @end
