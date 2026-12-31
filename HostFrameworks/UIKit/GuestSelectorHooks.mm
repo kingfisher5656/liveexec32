@@ -49,13 +49,32 @@
 }
 @end
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+extern "C" bool LC32TryShowLegacyCustomAlertView(
+    UIAlertView *alert, UIWindow *preferredWindow);
+extern "C" bool LC32TryDismissLegacyCustomAlertView(
+    UIAlertView *alert, NSInteger buttonIndex, BOOL animated);
+extern "C" bool LC32IsLegacyCustomAlertViewVisible(UIAlertView *alert);
+#pragma clang diagnostic pop
+static id LC32LoadGuestKeyWindow(void);
+
 @interface UIAlertView (LC32GuestAlertPresentation)
 - (void)lc32_guestShow;
+- (void)lc32_guestDismissWithClickedButtonIndex:(NSInteger)buttonIndex
+                                       animated:(BOOL)animated;
+- (BOOL)lc32_guestIsVisible;
 @end
 
 @implementation UIAlertView (LC32GuestAlertPresentation)
 + (void)load {
-    LC32RegisterHostSelectorHook(self, @selector(show), {@selector(lc32_guestShow), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(show),
+        {@selector(lc32_guestShow), nullptr});
+    LC32RegisterHostSelectorHook(self,
+        @selector(dismissWithClickedButtonIndex:animated:),
+        {@selector(lc32_guestDismissWithClickedButtonIndex:animated:), nullptr});
+    LC32RegisterHostSelectorHook(self, @selector(isVisible),
+        {@selector(lc32_guestIsVisible), nullptr});
 }
 
 - (void)lc32_guestShow {
@@ -63,11 +82,35 @@
     // Modern alert windows must attach to their scene on the main thread.
     // Schedule only guest show requests; native UIKit calls remain untouched.
     void (^show)(void) = ^{
+        id guestKey = LC32LoadGuestKeyWindow();
+        UIWindow *preferred = [guestKey isKindOfClass:UIWindow.class]
+            ? (UIWindow *)guestKey : nil;
+        if(LC32TryShowLegacyCustomAlertView(self, preferred)) return;
         const SEL original = @selector(show);
         ((void (*)(id, SEL))LC32NativeHostMethod(self, original))(self, original);
     };
     if(NSThread.isMainThread) show();
     else dispatch_async(dispatch_get_main_queue(), show);
+}
+
+- (void)lc32_guestDismissWithClickedButtonIndex:(NSInteger)buttonIndex
+                                       animated:(BOOL)animated {
+    void (^dismiss)(void) = ^{
+        if(LC32TryDismissLegacyCustomAlertView(self, buttonIndex, animated))
+            return;
+        const SEL original = @selector(dismissWithClickedButtonIndex:animated:);
+        ((void (*)(id, SEL, NSInteger, BOOL))LC32NativeHostMethod(
+            self, original))(self, original, buttonIndex, animated);
+    };
+    if(NSThread.isMainThread) dismiss();
+    else dispatch_async(dispatch_get_main_queue(), dismiss);
+}
+
+- (BOOL)lc32_guestIsVisible {
+    if(LC32IsLegacyCustomAlertViewVisible(self)) return YES;
+    const SEL original = @selector(isVisible);
+    return ((BOOL (*)(id, SEL))LC32NativeHostMethod(self, original))(
+        self, original);
 }
 @end
 

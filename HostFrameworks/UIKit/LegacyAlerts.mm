@@ -483,3 +483,482 @@ bool PrepareAlertHooks(void *nativeImage) {
     Replace(windowPolicy, (IMP)TransformPolicy);
 }
 @end
+
+// Pre-iOS-8 apps (e.g. i-Gun's CustomAlertView) often subclass UIAlertView
+// with cancelButtonTitle:nil otherButtonTitles:nil and add custom UIButton /
+// UIImageView subviews in -initWithFrame: and -layoutSubviews. Modern iOS
+// backs UIAlertView with UIAlertController and never adds the UIAlertView
+// itself to any window, so those alerts show with zero buttons and cannot be
+// accepted or dismissed. When a pre-iOS-8 UIAlertView has zero native buttons
+// and at least one interactive UIControl subview, present the UIAlertView as a
+// real modal view inside the guest's coordinate space so its subviews,
+// -layoutSubviews, and button actions work as on iOS 2-6.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+@interface LC32LegacyCustomAlertState : NSObject
+@property(nonatomic, strong) UIView *backdrop;
+@property(nonatomic, strong) NSArray<UIView *> *addedLabels;
+@property(nonatomic, assign) BOOL visible;
+@property(nonatomic, assign) BOOL dismissing;
+@property(nonatomic, assign) BOOL appliedFallbackChrome;
+@property(nonatomic, strong) UIColor *savedBackgroundColor;
+@property(nonatomic, assign) CGFloat savedCornerRadius;
+@property(nonatomic, assign) CGFloat savedBorderWidth;
+@property(nonatomic, assign) CGColorRef savedBorderColor;
+@end
+
+@implementation LC32LegacyCustomAlertState
+- (void)setSavedBorderColor:(CGColorRef)color {
+    if(_savedBorderColor == color) return;
+    if(_savedBorderColor) CGColorRelease(_savedBorderColor);
+    _savedBorderColor = color ? CGColorRetain(color) : nullptr;
+}
+- (void)dealloc {
+    if(_savedBorderColor) CGColorRelease(_savedBorderColor);
+}
+@end
+
+namespace {
+char kLegacyCustomAlertStateKey;
+
+void DetachLegacyCustomAlertState(
+        UIAlertView *alert, LC32LegacyCustomAlertState *state,
+        bool removeBackdropFromSuperview) {
+    if(!alert || !state) return;
+    state.visible = NO;
+    state.dismissing = YES;
+    for(UIView *label in state.addedLabels) {
+        if(label.superview == alert) [label removeFromSuperview];
+    }
+    if(alert.superview == state.backdrop) [alert removeFromSuperview];
+    if(removeBackdropFromSuperview) [state.backdrop removeFromSuperview];
+    if(state.appliedFallbackChrome) {
+        alert.backgroundColor = state.savedBackgroundColor;
+        alert.layer.cornerRadius = state.savedCornerRadius;
+        alert.layer.borderWidth = state.savedBorderWidth;
+        alert.layer.borderColor = state.savedBorderColor;
+    }
+    if(objc_getAssociatedObject(alert, &kLegacyCustomAlertStateKey) == state) {
+        objc_setAssociatedObject(
+            alert, &kLegacyCustomAlertStateKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+bool ExtractNonIdentityAffineTransform3D(
+        const CATransform3D &t, CGAffineTransform *outAffine) {
+    // Inspect CATransform3D struct fields directly to avoid linking QuartzCore
+    // in standalone UIKit host/simulator tests.
+    if(t.m13 != 0 || t.m14 != 0 || t.m23 != 0 || t.m24 != 0 ||
+       t.m31 != 0 || t.m32 != 0 || t.m33 != 1 || t.m34 != 0 ||
+       t.m43 != 0 || t.m44 != 1)
+        return false;
+    if(t.m11 == 1 && t.m12 == 0 && t.m21 == 0 && t.m22 == 1 &&
+       t.m41 == 0 && t.m42 == 0)
+        return false;
+    *outAffine = CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
+    return true;
+}
+
+void ComputeLegacyCustomAlertBackdropGeometry(
+        UIView *container, CGRect *outBounds, CGPoint *outCenter,
+        CGAffineTransform *outTransform, BOOL *outUsesSublayerInverse) {
+    const CGRect bounds = container.bounds;
+    *outBounds = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height);
+    *outCenter = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
+    *outTransform = CGAffineTransformIdentity;
+    *outUsesSublayerInverse = NO;
+
+    CGAffineTransform sub = CGAffineTransformIdentity;
+    if(!ExtractNonIdentityAffineTransform3D(container.layer.sublayerTransform, &sub))
+        return;
+    const CGFloat det = sub.a * sub.d - sub.b * sub.c;
+    const CGFloat scaleX = hypot(sub.a, sub.b);
+    const CGFloat scaleY = hypot(sub.c, sub.d);
+    if(!(fabs(det) > 1e-6) || !(scaleX > 1e-4) || !(scaleY > 1e-4) ||
+       !isfinite(scaleX) || !isfinite(scaleY))
+        return;
+
+    const CGPoint anchor = {
+        bounds.origin.x + container.layer.anchorPoint.x * bounds.size.width,
+        bounds.origin.y + container.layer.anchorPoint.y * bounds.size.height,
+    };
+    // Core Animation maps sublayer point p to container point q via:
+    //   q = Translate(+anchor) * sub * Translate(-anchor) * p
+    CGAffineTransform toContainer =
+        CGAffineTransformMakeTranslation(-anchor.x, -anchor.y);
+    toContainer = CGAffineTransformConcat(toContainer, sub);
+    toContainer = CGAffineTransformConcat(
+        toContainer, CGAffineTransformMakeTranslation(anchor.x, anchor.y));
+    const CGAffineTransform toSublayer = CGAffineTransformInvert(toContainer);
+    const CGPoint viewportCenter = {
+        CGRectGetMidX(bounds), CGRectGetMidY(bounds),
+    };
+    const CGPoint mappedCenter =
+        CGPointApplyAffineTransform(viewportCenter, toSublayer);
+    const CGFloat angle = atan2(sub.b, sub.a);
+    const CGFloat avgScale = (scaleX + scaleY) * 0.5;
+    if(!isfinite(mappedCenter.x) || !isfinite(mappedCenter.y) ||
+       !isfinite(angle) || !(avgScale > 1e-4))
+        return;
+
+    *outBounds = CGRectMake(
+        0.0, 0.0, bounds.size.width / avgScale, bounds.size.height / avgScale);
+    *outCenter = mappedCenter;
+    *outTransform = CGAffineTransformMakeRotation(-angle);
+    *outUsesSublayerInverse = YES;
+}
+} // namespace
+
+@interface LC32LegacyCustomAlertBackdropView : UIView
+@property(nonatomic, weak) UIAlertView *alertView;
+@property(nonatomic, weak) LC32LegacyCustomAlertState *state;
+@end
+
+@implementation LC32LegacyCustomAlertBackdropView
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if(!self.window) {
+        UIAlertView *alert = self.alertView;
+        LC32LegacyCustomAlertState *state = self.state;
+        if(alert && state && !state.dismissing) {
+            self.userInteractionEnabled = NO;
+            self.hidden = YES;
+            DetachLegacyCustomAlertState(alert, state, false);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self removeFromSuperview];
+            });
+        }
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIAlertView *alert = self.alertView;
+    if(alert && alert.superview == self) {
+        alert.center = CGPointMake(
+            CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    }
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if(self.hidden || !self.userInteractionEnabled || self.alpha < 0.01)
+        return nil;
+    UIAlertView *alert = self.alertView;
+    if(alert && !alert.hidden && alert.userInteractionEnabled &&
+       alert.alpha >= 0.01) {
+        CGPoint ptInAlert = [self convertPoint:point toView:alert];
+        UIView *hit = [alert hitTest:ptInAlert withEvent:event];
+        if(hit) return hit;
+        for(UIView *sub in [alert.subviews reverseObjectEnumerator]) {
+            if(sub.hidden || !sub.userInteractionEnabled || sub.alpha < 0.01)
+                continue;
+            CGPoint ptInSub = [alert convertPoint:ptInAlert toView:sub];
+            UIView *subHit = [sub hitTest:ptInSub withEvent:event];
+            if(subHit) return subHit;
+        }
+    }
+    return [self pointInside:point withEvent:event] ? self : nil;
+}
+@end
+
+namespace {
+bool AlertHasInteractiveControl(UIView *view) {
+    for(UIView *sub in view.subviews) {
+        if(sub.hidden || !sub.userInteractionEnabled || sub.alpha < 0.01)
+            continue;
+        if([sub isKindOfClass:UIControl.class] && ((UIControl *)sub).enabled)
+            return true;
+        if(AlertHasInteractiveControl(sub)) return true;
+    }
+    return false;
+}
+
+bool AlertHasVisibleLabel(UIView *view) {
+    for(UIView *sub in view.subviews) {
+        if(sub.hidden || sub.alpha < 0.01) continue;
+        if([sub isKindOfClass:UILabel.class]) return true;
+    }
+    return false;
+}
+
+bool AlertHasLargeBackgroundImage(UIView *view) {
+    for(UIView *sub in view.subviews) {
+        if(sub.hidden || sub.alpha < 0.01) continue;
+        if([sub isKindOfClass:UIImageView.class] &&
+           sub.bounds.size.width >= 200.0 && sub.bounds.size.height >= 100.0)
+            return true;
+    }
+    return false;
+}
+
+UIWindow *FindLegacyCustomAlertWindow(UIWindow *preferredWindow) {
+    if(preferredWindow && !preferredWindow.hidden &&
+       preferredWindow.userInteractionEnabled && preferredWindow.windowScene) {
+        return preferredWindow;
+    }
+    UIWindow *fallback = nil;
+    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if(![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        const bool active =
+            windowScene.activationState == UISceneActivationStateForegroundActive;
+        for(UIWindow *win in windowScene.windows) {
+            if(win.hidden || !win.userInteractionEnabled ||
+               win.windowLevel != UIWindowLevelNormal)
+                continue;
+            if(active && win.isKeyWindow) return win;
+            if(!fallback || (active && !fallback.isKeyWindow)) fallback = win;
+        }
+    }
+    return fallback;
+}
+
+bool RootViewHasVisibleSiblingAbove(UIWindow *window, UIView *rootView) {
+    NSArray<UIView *> *subviews = window.subviews;
+    NSUInteger idx = [subviews indexOfObjectIdenticalTo:rootView];
+    if(idx == NSNotFound) return true;
+    for(NSUInteger i = idx + 1; i < subviews.count; i++) {
+        UIView *sibling = subviews[i];
+        if([sibling isKindOfClass:LC32LegacyCustomAlertBackdropView.class])
+            continue;
+        if(!sibling.hidden && sibling.alpha >= 0.01 &&
+           sibling.bounds.size.width > 0 && sibling.bounds.size.height > 0)
+            return true;
+    }
+    return false;
+}
+
+UIView *FindLegacyCustomAlertHostView(UIWindow *preferredWindow) {
+    UIWindow *window = FindLegacyCustomAlertWindow(preferredWindow);
+    if(!window) return nil;
+    UIViewController *root = window.rootViewController;
+    SEL canvasSel = sel_registerName("guestCanvasView");
+    if(root && !root.presentedViewController &&
+       [root respondsToSelector:canvasSel]) {
+        UIView *rootView = root.viewIfLoaded;
+        UIView *canvas = ((UIView *(*)(id, SEL))objc_msgSend)(root, canvasSel);
+        if(rootView && !RootViewHasVisibleSiblingAbove(window, rootView) &&
+           canvas && canvas.window == window && !canvas.hidden &&
+           canvas.bounds.size.width > 0 && canvas.bounds.size.height > 0) {
+            return canvas;
+        }
+    }
+    return window;
+}
+} // namespace
+
+extern "C" bool LC32TryShowLegacyCustomAlertView(
+        UIAlertView *alert, UIWindow *preferredWindow) {
+    if(!alert || dyld_program_sdk_at_least({PLATFORM_IOS, 0x00080000}))
+        return false;
+    LC32LegacyCustomAlertState *existing =
+        objc_getAssociatedObject(alert, &kLegacyCustomAlertStateKey);
+    if(existing) return true;
+    if(alert.alertViewStyle != UIAlertViewStyleDefault ||
+       alert.numberOfButtons != 0 || !AlertHasInteractiveControl(alert))
+        return false;
+    UIView *container = FindLegacyCustomAlertHostView(preferredWindow);
+    if(!container || container.bounds.size.width <= 0 ||
+       container.bounds.size.height <= 0)
+        return false;
+
+    CGRect backdropBounds = CGRectZero;
+    CGPoint backdropCenter = CGPointZero;
+    CGAffineTransform backdropTransform = CGAffineTransformIdentity;
+    BOOL usesSublayerInverse = NO;
+    ComputeLegacyCustomAlertBackdropGeometry(
+        container, &backdropBounds, &backdropCenter, &backdropTransform,
+        &usesSublayerInverse);
+    if(backdropBounds.size.width <= 0 || backdropBounds.size.height <= 0)
+        return false;
+
+    const CGFloat width = fmin(284.0, backdropBounds.size.width - 20.0);
+    const CGFloat textWidth = fmax(40.0, width - 28.0);
+    const CGFloat maxTextHeight = fmax(40.0, backdropBounds.size.height * 0.6);
+
+    NSMutableArray<UIView *> *addedLabels = [NSMutableArray array];
+    CGFloat contentBottom = 14.0;
+    if(!AlertHasVisibleLabel(alert)) {
+        NSString *title = alert.title;
+        NSString *message = alert.message;
+        if(title.length > 0) {
+            UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+            label.text = title;
+            label.font = [UIFont boldSystemFontOfSize:18.0];
+            label.textColor = UIColor.whiteColor;
+            label.backgroundColor = UIColor.clearColor;
+            label.textAlignment = NSTextAlignmentCenter;
+            label.numberOfLines = 0;
+            label.lineBreakMode = NSLineBreakByWordWrapping;
+            label.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.65];
+            label.shadowOffset = CGSizeMake(0.0, -1.0);
+            label.userInteractionEnabled = NO;
+            CGSize fitted = [label sizeThatFits:CGSizeMake(textWidth, maxTextHeight)];
+            CGFloat h = ceil(fitted.height);
+            label.frame = CGRectMake(14.0, contentBottom, textWidth, h);
+            contentBottom += h;
+            [addedLabels addObject:label];
+        }
+        if(message.length > 0) {
+            if(addedLabels.count > 0) contentBottom += 8.0;
+            UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+            label.text = message;
+            label.font = [UIFont systemFontOfSize:16.0];
+            label.textColor = UIColor.whiteColor;
+            label.backgroundColor = UIColor.clearColor;
+            label.textAlignment = NSTextAlignmentCenter;
+            label.numberOfLines = 0;
+            label.lineBreakMode = NSLineBreakByWordWrapping;
+            label.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.65];
+            label.shadowOffset = CGSizeMake(0.0, -1.0);
+            label.userInteractionEnabled = NO;
+            CGSize fitted = [label sizeThatFits:CGSizeMake(textWidth, maxTextHeight)];
+            CGFloat h = ceil(fitted.height);
+            label.frame = CGRectMake(14.0, contentBottom, textWidth, h);
+            contentBottom += h;
+            [addedLabels addObject:label];
+        }
+    }
+
+    const CGFloat height = fmax(
+        136.0, fmin(contentBottom + 64.0, backdropBounds.size.height - 40.0));
+
+    LC32LegacyCustomAlertBackdropView *backdrop =
+        [[LC32LegacyCustomAlertBackdropView alloc] initWithFrame:backdropBounds];
+    backdrop.bounds = backdropBounds;
+    backdrop.center = backdropCenter;
+    backdrop.transform = backdropTransform;
+    backdrop.autoresizingMask = usesSublayerInverse
+        ? UIViewAutoresizingNone
+        : (UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight);
+    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    backdrop.userInteractionEnabled = YES;
+    backdrop.alertView = alert;
+
+    LC32LegacyCustomAlertState *state = [[LC32LegacyCustomAlertState alloc] init];
+    state.backdrop = backdrop;
+    state.addedLabels = addedLabels;
+    state.visible = YES;
+    backdrop.state = state;
+
+    objc_setAssociatedObject(
+        alert, &kLegacyCustomAlertStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    auto aborted = ^bool(void) {
+        return state.dismissing ||
+            objc_getAssociatedObject(alert, &kLegacyCustomAlertStateKey) != state;
+    };
+
+    if(!AlertHasLargeBackgroundImage(alert)) {
+        state.appliedFallbackChrome = YES;
+        state.savedBackgroundColor = alert.backgroundColor;
+        state.savedCornerRadius = alert.layer.cornerRadius;
+        state.savedBorderWidth = alert.layer.borderWidth;
+        state.savedBorderColor = alert.layer.borderColor;
+        alert.backgroundColor =
+            [UIColor colorWithRed:0.09 green:0.15 blue:0.27 alpha:0.92];
+        alert.layer.cornerRadius = 10.0;
+        alert.layer.borderWidth = 2.0;
+        alert.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.75].CGColor;
+        if(aborted()) {
+            DetachLegacyCustomAlertState(alert, state, true);
+            return true;
+        }
+    }
+
+    id<UIAlertViewDelegate> delegate = alert.delegate;
+    if([delegate respondsToSelector:@selector(willPresentAlertView:)]) {
+        [delegate willPresentAlertView:alert];
+        if(aborted()) {
+            DetachLegacyCustomAlertState(alert, state, true);
+            return true;
+        }
+    }
+
+    alert.hidden = NO;
+    alert.alpha = 1.0;
+    alert.userInteractionEnabled = YES;
+    alert.clipsToBounds = NO;
+    alert.bounds = CGRectMake(0.0, 0.0, width, height);
+    alert.center = CGPointMake(
+        CGRectGetMidX(backdrop.bounds), CGRectGetMidY(backdrop.bounds));
+    if(aborted()) {
+        DetachLegacyCustomAlertState(alert, state, true);
+        return true;
+    }
+    for(UIView *label in addedLabels) [alert addSubview:label];
+    if(aborted()) {
+        DetachLegacyCustomAlertState(alert, state, true);
+        return true;
+    }
+    [backdrop addSubview:alert];
+    [container addSubview:backdrop];
+    if(aborted()) {
+        DetachLegacyCustomAlertState(alert, state, true);
+        return true;
+    }
+    [alert setNeedsLayout];
+    [alert layoutIfNeeded];
+
+    if(aborted()) {
+        DetachLegacyCustomAlertState(alert, state, true);
+        return true;
+    }
+
+    fprintf(stderr,
+        "LC32: presenting custom-subview %s as legacy modal view in %s (%.0fx%.0f)\n",
+        class_getName(object_getClass(alert)),
+        class_getName(object_getClass(container)),
+        backdropBounds.size.width, backdropBounds.size.height);
+
+    id<UIAlertViewDelegate> postDelegate = alert.delegate;
+    if([postDelegate respondsToSelector:@selector(didPresentAlertView:)])
+        [postDelegate didPresentAlertView:alert];
+    return true;
+}
+
+extern "C" bool LC32TryDismissLegacyCustomAlertView(
+        UIAlertView *alert, NSInteger buttonIndex, BOOL animated) {
+    if(!alert) return false;
+    LC32LegacyCustomAlertState *state =
+        objc_getAssociatedObject(alert, &kLegacyCustomAlertStateKey);
+    if(!state) return false;
+    if(state.dismissing) return true;
+    state.dismissing = YES;
+    state.visible = NO;
+    state.backdrop.userInteractionEnabled = NO;
+
+    UIAlertView *strongAlert = alert;
+    id<UIAlertViewDelegate> delegate = strongAlert.delegate;
+    if([delegate respondsToSelector:@selector(alertView:willDismissWithButtonIndex:)])
+        [delegate alertView:strongAlert willDismissWithButtonIndex:buttonIndex];
+
+    void (^finish)(void) = ^{
+        DetachLegacyCustomAlertState(strongAlert, state, true);
+        id<UIAlertViewDelegate> didDelegate = strongAlert.delegate;
+        if([didDelegate respondsToSelector:@selector(alertView:didDismissWithButtonIndex:)])
+            [didDelegate alertView:strongAlert didDismissWithButtonIndex:buttonIndex];
+    };
+
+    if(animated) {
+        [UIView animateWithDuration:0.15 animations:^{
+            state.backdrop.alpha = 0.0;
+        } completion:^(BOOL) {
+            finish();
+        }];
+    } else {
+        finish();
+    }
+    return true;
+}
+
+extern "C" bool LC32IsLegacyCustomAlertViewVisible(UIAlertView *alert) {
+    if(!alert) return false;
+    LC32LegacyCustomAlertState *state =
+        objc_getAssociatedObject(alert, &kLegacyCustomAlertStateKey);
+    return state != nil && state.visible;
+}
+
+#pragma clang diagnostic pop

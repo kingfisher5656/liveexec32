@@ -77,6 +77,10 @@ static const LC32BuiltinGameSetting LC32BuiltinGameSettings[] = {
      * (actualStart.mFlags & kAudioTimeStampHostTimeValid) and falls back
      * cleanly to 0 ms delay when mFlags == 0, restoring locked 60 fps. */
     {"com.distractionware.superhexagon", "LC32_AUDIOQUEUE_SKIP_ACTUAL_START_TIME", "1"},
+    /* i-Gun 1.44 (SDK 6.0) ships Default-568h@2x.png, but ArmoryView places
+     * its closed ArmoryMenuView drawer at y=430 (320x480 layout), leaving the
+     * closed drawer protruding into the bottom of a 320x568 canvas. */
+    {"com.vanillabreeze.IGun", "LC32_ASPECT", "3:2"},
 };
 
 static inline const char *LC32BuiltinGameSettingValue(
