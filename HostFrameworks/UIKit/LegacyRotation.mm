@@ -47,6 +47,8 @@ extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void);
 extern "C" void LC32UIKitFitClassicIPadWindow(UIWindow *window);
 extern "C" void LC32UIKitRestoreClassicIPadWindowSize(UIWindow *window);
 extern "C" UIInterfaceOrientationMask LC32UIKitGuestDeclaredOrientations(void);
+extern "C" UIInterfaceOrientationMask LC32UIKitLegacyControllerSupportedOrientations(
+    UIViewController *controller);
 extern "C" bool LC32UIKitModernIPadRootKeepsPortrait(
     UIWindow *window, UIViewController *controller,
     UIInterfaceOrientation orientation);
@@ -118,21 +120,40 @@ LC32LegacyRotationState *WindowState(UIWindow *window) {
 
 UIInterfaceOrientationMask DeclaredOrientations();
 UIInterfaceOrientation PreferredOrientation();
+UIInterfaceOrientationMask OrientationBit(UIInterfaceOrientation orientation);
 
-UIInterfaceOrientationMask LegacySupportedOrientations(id, SEL) {
+UIInterfaceOrientationMask LegacySupportedOrientations(id self, SEL) {
     // This is a policy query, not a rotation request. In particular, old Unity
     // writes its pending orientation even when shouldAutorotate returns NO.
     // Probing all four directions here would leave an arbitrary pending turn.
     // A portrait-hosted full-screen game (UIKit.mm) keeps its scene portrait;
     // a landscape-only movie controller it presents would turn it back.
+    UIInterfaceOrientationMask mask =
+        LC32UIKitLegacyControllerSupportedOrientations(self);
+    if(!mask) mask = DeclaredOrientations();
     return LC32FullScreenRootlessHostingActive()
-        ? DeclaredOrientations() | UIInterfaceOrientationMaskPortrait
-        : DeclaredOrientations();
+        ? mask | UIInterfaceOrientationMaskPortrait
+        : mask;
 }
 
-UIInterfaceOrientation LegacyPreferredOrientation(id, SEL) {
-    return LC32FullScreenRootlessHostingActive()
-        ? UIInterfaceOrientationPortrait : PreferredOrientation();
+UIInterfaceOrientation LegacyPreferredOrientation(id self, SEL) {
+    if(LC32FullScreenRootlessHostingActive())
+        return UIInterfaceOrientationPortrait;
+    const UIInterfaceOrientationMask overrideMask =
+        LC32UIKitLegacyControllerSupportedOrientations(self);
+    const UIInterfaceOrientation preferred = PreferredOrientation();
+    if(!overrideMask || (OrientationBit(preferred) & overrideMask))
+        return preferred;
+    static const UIInterfaceOrientation order[] = {
+        UIInterfaceOrientationPortrait,
+        UIInterfaceOrientationLandscapeRight,
+        UIInterfaceOrientationLandscapeLeft,
+        UIInterfaceOrientationPortraitUpsideDown,
+    };
+    for(UIInterfaceOrientation candidate : order) {
+        if(OrientationBit(candidate) & overrideMask) return candidate;
+    }
+    return preferred;
 }
 
 bool RegisteredClass(Class cls) {

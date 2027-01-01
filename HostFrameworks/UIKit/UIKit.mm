@@ -162,6 +162,7 @@ struct LC32GuestUIKitPolicy {
     bool statusBarHidden;
     bool constrainsControllerOrientations;
     bool usesLegacyInitialOrientation;
+    bool hasExplicitIPadOrientations;
 };
 
 const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void);
@@ -411,6 +412,7 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         false,
         false,
         false,
+        false,
     };
     /* UIKit can query native controller policy while the shim dylib is
      * loading. Do not permanently cache the fallback until LC32RunGuest has
@@ -458,6 +460,16 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
         }
         if(!declared) declared = UIInterfaceOrientationMaskPortrait;
 
+        UIInterfaceOrientationMask explicitIPadOrientations = 0;
+        id ipadOrientationNames = info[@"UISupportedInterfaceOrientations~ipad"];
+        if([ipadOrientationNames isKindOfClass:NSArray.class]) {
+            for(id value in (NSArray *)ipadOrientationNames) {
+                if(![value isKindOfClass:NSString.class]) continue;
+                explicitIPadOrientations |= LC32MaskForInterfaceOrientation(
+                    LC32InterfaceOrientationFromName(value));
+            }
+        }
+
         policy.declaredOrientations = declared;
         policy.preferredOrientation =
             preferredMask & declared
@@ -468,6 +480,8 @@ const LC32GuestUIKitPolicy& LC32GuestInterfacePolicy(void) {
             hasSupportedOrientationArray;
         policy.usesLegacyInitialOrientation =
             usesLegacyInitialOrientation;
+        policy.hasExplicitIPadOrientations =
+            explicitIPadOrientations != 0;
     });
     return policy;
 }
@@ -2364,9 +2378,12 @@ void LC32DecidePortraitHostedLandscape(UIWindow *window,
             UIInterfaceOrientationMaskPortraitUpsideDown));
     LC32PortraitHostedLandscape = hosted ? LC32PortraitHostState::Hosted
                                          : LC32PortraitHostState::NotHosted;
-    /* Keeps a hosted canvas container's scene portrait under presented
-     * landscape-only controllers (LC32WindowSupportedOrientationsConsultingApp). */
-    if(hosted && !rootless) LC32InstallLegacyPortraitWindowMask();
+    /* Keeps a hosted canvas container's (or hidden direct root's) scene
+     * portrait under presented landscape-only controllers
+     * (LC32WindowSupportedOrientationsConsultingApp). */
+    if(hosted && (!rootless || [objc_getAssociatedObject(
+            window, LC32HideLegacyDirectGuestWindowRootKey) boolValue]))
+        LC32InstallLegacyPortraitWindowMask();
 }
 
 /* The landscape side a hosted legacy window was last turned to while its
@@ -3872,7 +3889,16 @@ static UIInterfaceOrientationMask LC32WindowSupportedOrientationsConsultingApp(
         [self isKindOfClass:UIWindow.class] && self.guest_selfOrNull &&
             LC32WindowIsPortraitHosted(self)
         ? LC32NativeWindowRootViewController(self) : nil;
-    if([hostedRoot isKindOfClass:LC32LegacyIPadContainerController.class] &&
+    const bool hostedHiddenDirectRoot =
+        hostedRoot && [objc_getAssociatedObject(
+            self, LC32HideLegacyDirectGuestWindowRootKey) boolValue];
+    const bool hostedCanvasRoot =
+        [hostedRoot isKindOfClass:LC32LegacyIPadContainerController.class] ||
+        hostedHiddenDirectRoot;
+    if(hostedCanvasRoot &&
+            !(hostedHiddenDirectRoot &&
+              LC32PortraitHostFollowsLandscapeDevice(self) &&
+              LC32PortraitHostDeviceIsSideways(self)) &&
             LC32PresentationsAreGuestControllers(hostedRoot)) {
         /* Not the container's own answer: a full-screen presentation takes
          * its view out of the window, and it then no longer sees itself
@@ -10196,6 +10222,75 @@ extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *window) {
     return LC32WindowIsPortraitHosted(window);
 }
 
+/* LegacyRotation.mm: constrain pre-iOS-6 root controllers whose Info.plist
+ * omits UISupportedInterfaceOrientations (or hidden direct bookkeeping roots
+ * on a fixed phone canvas) to the guest's resolved orientation policy instead
+ * of AllButUpsideDown. Single-side landscape games such as Real Racing
+ * (UIInterfaceOrientation=LandscapeRight, shouldAutorotateToInterfaceOrientation:
+ * accepting only side 3) otherwise let iOS rotate the scene to side 4 while
+ * UIKit also turns _UIWindowTransformLayer by 180 degrees, spinning the screen
+ * 360 degrees back upside down (or snapping to portrait when held upright).
+ * Games whose controller accepts both landscape sides (Real Racing 2 1.0.0)
+ * widen declaredOrientations to 0x18 via LC32WidenLegacyLandscapeSides. */
+extern "C" UIInterfaceOrientationMask
+LC32UIKitLegacyControllerSupportedOrientations(UIViewController *controller) {
+    if(!controller || !pthread_main_np()) return 0;
+    UIWindow *window = nil;
+    UIView *loadedView = nil;
+    if(LC32NativeViewIfLoaded(controller, &loadedView) && loadedView) {
+        UIWindow *candidate = LC32NativeViewWindow(loadedView);
+        if(candidate && candidate.guest_selfOrNull &&
+                LC32NativeWindowRootViewController(candidate) == controller) {
+            window = candidate;
+        }
+    }
+    if(!window) {
+        for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            for(UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+                if(candidate.guest_selfOrNull &&
+                        LC32NativeWindowRootViewController(candidate) ==
+                            controller) {
+                    window = candidate;
+                    break;
+                }
+            }
+            if(window) break;
+        }
+    }
+    if(!window) return 0;
+
+    if([objc_getAssociatedObject(
+            window, LC32HideLegacyDirectGuestWindowRootKey) boolValue]) {
+        if(LC32WindowIsPortraitHosted(window)) {
+            return LC32PortraitHostFollowsLandscapeDevice(window) &&
+                    LC32PortraitHostDeviceIsSideways(window)
+                ? UIInterfaceOrientationMaskPortrait |
+                    UIInterfaceOrientationMaskLandscape
+                : UIInterfaceOrientationMaskPortrait;
+        }
+        const UIInterfaceOrientationMask declared =
+            LC32GuestInterfacePolicy().declaredOrientations;
+        if(LC32GuestUsesFixedLandscapePhoneCanvas() &&
+                (declared & UIInterfaceOrientationMaskLandscape) ==
+                    UIInterfaceOrientationMaskLandscape) {
+            return UIInterfaceOrientationMaskLandscape;
+        }
+        return declared;
+    }
+
+    const LC32GuestUIKitPolicy &policy = LC32GuestInterfacePolicy();
+    if(policy.usesLegacyInitialOrientation &&
+            !(UIDevice.currentDevice.userInterfaceIdiom ==
+                UIUserInterfaceIdiomPad &&
+              policy.hasExplicitIPadOrientations) &&
+            (policy.declaredOrientations &
+                UIInterfaceOrientationMaskLandscape)) {
+        return policy.declaredOrientations;
+    }
+    return 0;
+}
+
 /* GuestSelectorHooks.mm: true when controller is hosted inside a
  * portrait-hosted fixed phone canvas container. Its view is shown landscape
  * while the host scene stays portrait, so -[UIViewController interfaceOrientation]
@@ -11789,6 +11884,14 @@ void LC32_UIKit_SetWindowRootViewController(
         if(legacyDirectRootState.boolValue) {
             LC32PreserveRootlessRendererAutoresizing(
                 window, LC32NativeWindowRootViewController(window) == nil);
+            if(window.windowScene) {
+                const UIInterfaceOrientation current =
+                    LC32WindowSceneOrientation(
+                        window, LC32WindowSceneBounds(window));
+                LC32DecidePortraitHostedLandscape(window, current);
+            }
+            if(LC32WindowIsPortraitHosted(window))
+                LC32InstallLegacyPortraitWindowMask();
         }
         const bool needsImmediatePhoneCanvas =
             LC32WindowNeedsImmediateLegacyPhoneCanvas(
