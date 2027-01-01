@@ -1,4 +1,5 @@
 #include <AudioToolbox/AudioToolbox.h>
+#include <mach/mach_time.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -24,7 +25,16 @@ typedef struct {
     volatile uint32_t selfNotifyPostCount;
     volatile uint32_t selfNotifyRemoveAttempted;
     volatile OSStatus selfNotifyRemoveStatus;
+    uint64_t lastCallbackNs;
+    uint64_t minCallbackGapNs;
+    uint32_t burstGapCount;
 } OutputState;
+
+static uint64_t monotonic_ns(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if(!tb.denom) mach_timebase_info(&tb);
+    return (mach_absolute_time() * tb.numer) / tb.denom;
+}
 
 static OSStatus input_callback(void *refCon,
                                AudioUnitRenderActionFlags *actionFlags,
@@ -170,6 +180,15 @@ static OSStatus render_callback(void *refCon,
     }
     buffers->mBuffers[0].mDataByteSize = requiredBytes;
     state->lastFrameCount = frameCount;
+    const uint64_t nowNs = monotonic_ns();
+    if(state->callbackCount >= 2 && state->lastCallbackNs) {
+        const uint64_t gapNs = nowNs - state->lastCallbackNs;
+        if(!state->minCallbackGapNs || gapNs < state->minCallbackGapNs)
+            state->minCallbackGapNs = gapNs;
+        if(gapNs < 2000000ULL)
+            ++state->burstGapCount;
+    }
+    state->lastCallbackNs = nowNs;
     const int returnError = state->renderErrorsRemaining != 0;
     if(returnError) --state->renderErrorsRemaining;
     state->lastRenderWasError = returnError;
@@ -547,6 +566,60 @@ int main(void) {
             AudioUnitUninitialize(shortUnit));
         passed &= report_status("audio-unit-output-short-dispose",
             AudioComponentInstanceDispose(shortUnit));
+    }
+
+    /* Unity 4 / FMOD Ex (e.g. Honkai Gakuen): 256 frames at 24 kHz (10.67 ms).
+     * Verify consecutive render callbacks stay paced apart rather than firing
+     * back-to-back within <2 ms when AudioQueue returns buffers in pairs. */
+    const Float32 fmodDuration = 256.0f / 24000.0f;
+    passed &= report_status("audio-unit-output-fmod-buffer-duration",
+        AudioSessionSetProperty(
+            kAudioSessionProperty_PreferredHardwareIOBufferDuration,
+            sizeof(fmodDuration), &fmodDuration));
+    AudioUnit fmodUnit = NULL;
+    passed &= report_status("audio-unit-output-fmod-new",
+        AudioComponentInstanceNew(component, &fmodUnit));
+    if(fmodUnit) {
+        OutputState fmodState = {
+            .unit = fmodUnit,
+            .callbackValid = 1,
+            .reentrantStopAttempted = 1,
+        };
+        AURenderCallbackStruct fmodCallback = {
+            .inputProc = render_callback,
+            .inputProcRefCon = &fmodState,
+        };
+        passed &= report_status("audio-unit-output-fmod-format",
+            AudioUnitSetProperty(fmodUnit, kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input, 0, &format, sizeof(format)));
+        passed &= report_status("audio-unit-output-fmod-callback",
+            AudioUnitSetProperty(fmodUnit,
+                kAudioUnitProperty_SetRenderCallback,
+                kAudioUnitScope_Input, 0, &fmodCallback,
+                sizeof(fmodCallback)));
+        passed &= report_status("audio-unit-output-fmod-initialize",
+            AudioUnitInitialize(fmodUnit));
+        passed &= report_status("audio-unit-output-fmod-start",
+            AudioOutputUnitStart(fmodUnit));
+        usleep(350000);
+        passed &= report_status("audio-unit-output-fmod-stop",
+            AudioOutputUnitStop(fmodUnit));
+        const uint32_t fmodCount = fmodState.callbackCount;
+        const int fmodPaced = fmodState.callbackValid &&
+            fmodCount >= 15 && fmodState.lastFrameCount == 256 &&
+            fmodState.burstGapCount == 0 &&
+            fmodState.minCallbackGapNs >= 4000000ULL;
+        passed &= fmodPaced;
+        printf("audio-unit-output-fmod-paced: %s (callbacks=%u frames=%u "
+            "minGapMs=%.2f burstGaps=%u)\n",
+            fmodPaced ? "PASS" : "FAIL", (unsigned)fmodCount,
+            (unsigned)fmodState.lastFrameCount,
+            (double)fmodState.minCallbackGapNs / 1e6,
+            (unsigned)fmodState.burstGapCount);
+        passed &= report_status("audio-unit-output-fmod-uninitialize",
+            AudioUnitUninitialize(fmodUnit));
+        passed &= report_status("audio-unit-output-fmod-dispose",
+            AudioComponentInstanceDispose(fmodUnit));
     }
     return !passed;
 }

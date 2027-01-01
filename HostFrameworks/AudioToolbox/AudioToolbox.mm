@@ -55,6 +55,16 @@ constexpr auto kRemoteIOOutputGrowthSpacing = std::chrono::milliseconds(500);
 constexpr u32 kRemoteIOOutputPrimeBufferCount = 2;
 static_assert(kRemoteIOOutputPrimeBufferCount <=
     kRemoteIOOutputMinimumBufferCount);
+/* Space consecutive guest RemoteIO render callbacks when AudioQueue returns
+ * multiple buffers at once (e.g. two 256-frame @ 24 kHz buffers per 21.3 ms
+ * iPhone speaker slice). Back-to-back callbacks advance FMOD's read cursor by
+ * two blocks and post two Mach semaphore tokens before the mixer finishes,
+ * letting FMOD::OutputCoreAudio::updateMixer wake again with read == write
+ * and overwrite its whole 4-block ring (audible skips/ticks with repeats=0).
+ * Waiting only while at least two native buffers remain queued keeps
+ * AudioQueue fed without adding latency. */
+constexpr double kRemoteIOOutputRenderPaceFraction = 0.75;
+constexpr double kRemoteIOOutputMaximumRenderPaceMilliseconds = 20.0;
 constexpr u32 kRemoteIOOutputMaximumFrames = 4096;
 constexpr u32 kRemoteIOOutputMaximumChannels = 32;
 /* Quanta remembered to spot a guest replaying an old one, see
@@ -423,6 +433,7 @@ struct RemoteIOOutputEntry {
     u32 nativeBytesPerFrame = 0;
     u32 nativeBufferBytes = 0;
     u32 submitTimeoutMilliseconds = 100;
+    std::chrono::microseconds renderPaceInterval{0};
     bool nonInterleaved = false;
     /* Allocated native buffers, and how many of them may be queued at once
      * (fixed at 3 by default; grows on underruns only with
@@ -2147,6 +2158,17 @@ OSStatus ConfigureRemoteIOOutputEntry(
         timeoutMilliseconds < 100.0 ? 100.0 :
         timeoutMilliseconds > 500.0 ? 500.0 :
         timeoutMilliseconds + 0.5);
+    const double paceMilliseconds =
+        1000.0 * framesPerQuantum / guestFormat.mSampleRate *
+        kRemoteIOOutputRenderPaceFraction;
+    const double clampedPaceMilliseconds =
+        paceMilliseconds > kRemoteIOOutputMaximumRenderPaceMilliseconds
+            ? kRemoteIOOutputMaximumRenderPaceMilliseconds
+            : paceMilliseconds;
+    entry.renderPaceInterval = std::chrono::microseconds(
+        clampedPaceMilliseconds > 0.0
+            ? static_cast<int64_t>(clampedPaceMilliseconds * 1000.0)
+            : 0);
     return noErr;
 }
 
@@ -2642,9 +2664,12 @@ OSStatus DispatchRemoteIOOutputSubmit(
     }
     char line[320];
     bool report;
+    std::chrono::steady_clock::time_point renderStart = submitStart;
     {
         std::lock_guard<std::mutex> lock(entry->mutex);
         const auto now = std::chrono::steady_clock::now();
+        if(entry->lastSubmitDone.time_since_epoch().count())
+            renderStart = entry->lastSubmitDone;
         const double enqueue = std::chrono::duration<double,
             std::milli>(enqueueEnd - enqueueStart).count();
         if(enqueue > entry->windowEnqueueMaxMs)
@@ -2680,6 +2705,25 @@ OSStatus DispatchRemoteIOOutputSubmit(
     }
     if(growthReported) LogRemoteIOOutputWindow(growthLine);
     if(report) LogRemoteIOOutputWindow(line);
+    if(entry->renderPaceInterval.count() > 0) {
+        const auto paceDeadline = renderStart + entry->renderPaceInterval;
+        if(std::chrono::steady_clock::now() < paceDeadline) {
+            AudioToolboxGuestHostCallQuiescence quiescence;
+            std::unique_lock<std::mutex> lock(entry->mutex);
+            entry->condition.wait_until(lock, paceDeadline, [&] {
+                if(entry->disposing) return true;
+                u32 queued = 0;
+                for(u32 index = 0; index < entry->bufferCount; ++index) {
+                    if(entry->buffers[index].state ==
+                            RemoteIOOutputBufferState::Enqueued) {
+                        ++queued;
+                    }
+                }
+                return queued < 2;
+            });
+            entry->lastSubmitDone = std::chrono::steady_clock::now();
+        }
+    }
     return status;
 }
 
