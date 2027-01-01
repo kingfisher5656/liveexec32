@@ -19,4 +19,8 @@ void LC32CoreGraphicsLeaveGuestCallback(int depth);
 // when an image context ends outside any guest callback).
 void LC32CoreGraphicsReleaseHostedMirror(CGContextRef context);
 
+// Returns a retained CGDataProviderRef carrying the current guest bytes for a
+// CGDataProviderCreateWithData provider (or retains provider as-is otherwise).
+CGDataProviderRef LC32CoreGraphicsCopyLiveDataProvider(CGDataProviderRef provider);
+
 __END_DECLS

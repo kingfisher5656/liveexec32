@@ -135,9 +135,102 @@ static int test_data_provider_create_with_url(void) {
     return failures;
 }
 
+static int live_provider_release_count = 0;
+static void *live_provider_release_info = NULL;
+static const void *live_provider_release_data = NULL;
+static size_t live_provider_release_size = 0;
+
+static void live_provider_release_cb(void *info, const void *data, size_t size) {
+    ++live_provider_release_count;
+    live_provider_release_info = info;
+    live_provider_release_data = data;
+    live_provider_release_size = size;
+}
+
+static int test_live_data_provider_updates(void) {
+    uint32_t frameBuffer[4] = {0, 0, 0, 0};
+    uint8_t destPixels[4 * 4] = {};
+    int tag = 0x1234;
+    live_provider_release_count = 0;
+    live_provider_release_info = NULL;
+    live_provider_release_data = NULL;
+    live_provider_release_size = 0;
+
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        &tag, frameBuffer, sizeof(frameBuffer), live_provider_release_cb);
+    CGContextRef ctx = rgb ? CGBitmapContextCreate(destPixels, 2, 2, 8, 8, rgb,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : NULL;
+    int failures = report("live-data-provider-setup",
+        rgb != NULL && provider != NULL && ctx != NULL);
+    if(!rgb || !provider || !ctx) {
+        if(ctx) CGContextRelease(ctx);
+        if(provider) CGDataProviderRelease(provider);
+        if(rgb) CGColorSpaceRelease(rgb);
+        return failures;
+    }
+
+    /* Mutate framebuffer AFTER CGDataProviderCreateWithData (BGRx little-endian,
+     * red = 0x00ff0000 -> R=255, G=0, B=0). */
+    for(int i = 0; i < 4; ++i) frameBuffer[i] = 0x00ff0000u;
+    CGImageRef frame1 = CGImageCreate(2, 2, 8, 32, 8, rgb,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+        provider, NULL, false, kCGRenderingIntentDefault);
+    failures += report("live-data-provider-identity",
+        frame1 != NULL && CGImageGetDataProvider(frame1) == provider);
+
+    CFDataRef copied1 = CGDataProviderCopyData(provider);
+    uint32_t copiedPixel1 = 0;
+    if(copied1 && CFDataGetLength(copied1) == (CFIndex)sizeof(frameBuffer))
+        memcpy(&copiedPixel1, CFDataGetBytePtr(copied1), sizeof(copiedPixel1));
+    failures += report("live-data-provider-copy-data-mutated",
+        copied1 != NULL && copiedPixel1 == 0x00ff0000u);
+    if(copied1) CFRelease(copied1);
+
+    /* Mutate framebuffer again to green BEFORE drawing frame1: frame1 must
+     * still render red (snapshot taken at CGImageCreate), while frame2 must
+     * render green. */
+    for(int i = 0; i < 4; ++i) frameBuffer[i] = 0x0000ff00u;
+    CGImageRef frame2 = CGImageCreate(2, 2, 8, 32, 8, rgb,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+        provider, NULL, false, kCGRenderingIntentDefault);
+
+    CGContextClearRect(ctx, CGRectMake(0, 0, 2, 2));
+    if(frame1) CGContextDrawImage(ctx, CGRectMake(0, 0, 2, 2), frame1);
+    failures += report("live-data-provider-frame1-red",
+        destPixels[0] == 255 && destPixels[1] == 0 && destPixels[2] == 0 &&
+        destPixels[3] == 255);
+
+    CGContextClearRect(ctx, CGRectMake(0, 0, 2, 2));
+    if(frame2) CGContextDrawImage(ctx, CGRectMake(0, 0, 2, 2), frame2);
+    failures += report("live-data-provider-frame2-green",
+        destPixels[0] == 0 && destPixels[1] == 255 && destPixels[2] == 0 &&
+        destPixels[3] == 255);
+
+    /* Release the guest's provider ref while frame1/frame2 still exist:
+     * releaseData must NOT fire until both images are released too. */
+    CGDataProviderRelease(provider);
+    failures += report("live-data-provider-release-deferred",
+        live_provider_release_count == 0);
+    if(frame1) CGImageRelease(frame1);
+    failures += report("live-data-provider-release-deferred-after-frame1",
+        live_provider_release_count == 0);
+    if(frame2) CGImageRelease(frame2);
+    failures += report("live-data-provider-release-fired",
+        live_provider_release_count == 1 &&
+        live_provider_release_info == &tag &&
+        live_provider_release_data == frameBuffer &&
+        live_provider_release_size == sizeof(frameBuffer));
+
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(rgb);
+    return failures;
+}
+
 int main(void) {
     int failures = test_named_color_spaces() +
-        test_data_provider_create_with_url();
+        test_data_provider_create_with_url() +
+        test_live_data_provider_updates();
     uint8_t pixels[4 * 4 * 4] = {};
     uint8_t maskPixels[4 * 4] = {};
 

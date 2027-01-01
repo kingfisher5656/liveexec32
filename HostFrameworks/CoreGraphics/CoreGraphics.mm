@@ -55,6 +55,7 @@ struct BitmapBacking {
 };
 
 struct DataProviderBacking {
+    CGDataProviderRef provider = nullptr;
     std::vector<uint8_t> bytes;
     u32 guestInfo = 0;
     u32 guestData = 0;
@@ -63,11 +64,43 @@ struct DataProviderBacking {
     std::atomic<bool> releaseCalled{false};
 };
 
+struct SnapshotProviderBacking {
+    CGDataProviderRef snapshotProvider = nullptr;
+    CGDataProviderRef originalProvider = nullptr;
+    std::unique_ptr<uint8_t[]> bytes;
+    std::atomic<bool> releaseCalled{false};
+};
+
+std::mutex dataProviderBackingsMutex;
+std::unordered_map<CGDataProviderRef, std::shared_ptr<DataProviderBacking>>
+    dataProviderBackings;
+std::unordered_map<CGDataProviderRef, CGDataProviderRef>
+    snapshotOriginalProviders;
+
+std::shared_ptr<DataProviderBacking> FindDataProviderBacking(
+        CGDataProviderRef provider) {
+    if(!provider) return nullptr;
+    std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+    const auto iterator = dataProviderBackings.find(provider);
+    return iterator == dataProviderBackings.end() ? nullptr : iterator->second;
+}
+
 void ReleaseDataProviderBacking(void *info, const void *, size_t) {
     std::unique_ptr<std::shared_ptr<DataProviderBacking>> owner(
         static_cast<std::shared_ptr<DataProviderBacking> *>(info));
     const auto backing = *owner;
     backing->releaseCalled.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+        if(backing->provider) {
+            const auto iterator = dataProviderBackings.find(backing->provider);
+            if(iterator != dataProviderBackings.end() &&
+                    iterator->second == backing) {
+                dataProviderBackings.erase(iterator);
+            }
+            backing->provider = nullptr;
+        }
+    }
     if(!backing->guestRelease) return;
     u32 arguments[] = {
         backing->guestInfo, backing->guestData, backing->guestSize,
@@ -89,6 +122,71 @@ void ReleaseDataProviderBacking(void *info, const void *, size_t) {
         std::fprintf(stderr,
             "LC32: could not deliver data-provider release callback\n");
     }
+}
+
+void ReleaseSnapshotProviderBacking(void *info, const void *, size_t) {
+    std::unique_ptr<std::shared_ptr<SnapshotProviderBacking>> owner(
+        static_cast<std::shared_ptr<SnapshotProviderBacking> *>(info));
+    const auto snapshot = *owner;
+    snapshot->releaseCalled.store(true, std::memory_order_release);
+    CGDataProviderRef original = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+        if(snapshot->snapshotProvider) {
+            const auto iterator = snapshotOriginalProviders.find(
+                snapshot->snapshotProvider);
+            if(iterator != snapshotOriginalProviders.end() &&
+                    iterator->second == snapshot->originalProvider) {
+                snapshotOriginalProviders.erase(iterator);
+            }
+            snapshot->snapshotProvider = nullptr;
+        }
+        original = snapshot->originalProvider;
+        snapshot->originalProvider = nullptr;
+    }
+    if(original) CGDataProviderRelease(original);
+}
+
+/* CGDataProviderCreateWithData references live caller-owned memory rather than
+ * freezing a copy at creation time (e.g. The Quest creates one provider over
+ * its software framebuffer and calls CGImageCreate each drawRect:). Snapshot
+ * mutated guest bytes into a per-consumer provider while retaining the original
+ * provider so releaseData timing and deferred drawRect: display lists both stay
+ * sound, and reuse the original provider when the bytes have not changed. */
+CGDataProviderRef SnapshotGuestDataProvider(CGDataProviderRef provider) {
+    if(!provider) return nullptr;
+    const auto backing = FindDataProviderBacking(provider);
+    if(!backing || !backing->guestData || !backing->guestSize)
+        return CGDataProviderRetain(provider);
+    std::unique_ptr<uint8_t[]> live(new uint8_t[backing->guestSize]);
+    if(Dynarmic_mem_1read(backing->guestData, backing->guestSize,
+            reinterpret_cast<char *>(live.get())) != 0) {
+        return CGDataProviderRetain(provider);
+    }
+    if(memcmp(live.get(), backing->bytes.data(), backing->guestSize) == 0) {
+        return CGDataProviderRetain(provider);
+    }
+    auto snapshot = std::make_shared<SnapshotProviderBacking>();
+    snapshot->bytes = std::move(live);
+    snapshot->originalProvider = CGDataProviderRetain(provider);
+    auto *owner = new std::shared_ptr<SnapshotProviderBacking>(snapshot);
+    CGDataProviderRef snapshotProvider = CGDataProviderCreateWithData(
+        owner, snapshot->bytes.get(), backing->guestSize,
+        ReleaseSnapshotProviderBacking);
+    if(!snapshotProvider) {
+        if(!snapshot->releaseCalled.load(std::memory_order_acquire)) {
+            CGDataProviderRelease(snapshot->originalProvider);
+            snapshot->originalProvider = nullptr;
+            delete owner;
+        }
+        return CGDataProviderRetain(provider);
+    }
+    {
+        std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+        snapshot->snapshotProvider = snapshotProvider;
+        snapshotOriginalProviders[snapshotProvider] = provider;
+    }
+    return snapshotProvider;
 }
 
 std::mutex bitmapBackingsMutex;
@@ -1028,11 +1126,17 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             /* CoreGraphics may invoke its release callback synchronously
              * when creation fails. The creator keeps its own reference so
              * either failure path can dispose the backing exactly once. */
-            if(!provider &&
-                    !backing->releaseCalled.load(std::memory_order_acquire))
-                delete owner;
-            return provider
-                ? LC32GuestObjectForOwnedHostObject(provider) : 0;
+            if(!provider) {
+                if(!backing->releaseCalled.load(std::memory_order_acquire))
+                    delete owner;
+                return 0;
+            }
+            {
+                std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+                backing->provider = provider;
+                dataProviderBackings[provider] = backing;
+            }
+            return LC32GuestObjectForOwnedHostObject(provider);
         }
         case LC32CoreGraphicsOpDataProviderRelease:
         case LC32CoreGraphicsOpDataProviderRetain: {
@@ -1053,6 +1157,19 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 SlotHostObject<CGDataProviderRef>(call, 0);
             if(!provider ||
                CFGetTypeID(provider) != CGDataProviderGetTypeID()) return 0;
+            if(const auto backing = FindDataProviderBacking(provider)) {
+                if(backing->guestData && backing->guestSize) {
+                    std::vector<uint8_t> live(backing->guestSize);
+                    if(Dynarmic_mem_1read(backing->guestData,
+                            backing->guestSize,
+                            reinterpret_cast<char *>(live.data())) == 0) {
+                        CFDataRef data = CFDataCreate(kCFAllocatorDefault,
+                            live.data(), static_cast<CFIndex>(live.size()));
+                        return data
+                            ? LC32GuestObjectForOwnedHostObject(data) : 0;
+                    }
+                }
+            }
             CFDataRef data = CGDataProviderCopyData(provider);
             return data ? LC32GuestObjectForOwnedHostObject(data) : 0;
         }
@@ -1062,7 +1179,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 SlotHostObject<CGDataProviderRef>(call, 0);
             if(!provider ||
                CFGetTypeID(provider) != CGDataProviderGetTypeID()) return 0;
-            CGFontRef font = CGFontCreateWithDataProvider(provider);
+            CGDataProviderRef liveProvider =
+                SnapshotGuestDataProvider(provider);
+            CGFontRef font = CGFontCreateWithDataProvider(
+                liveProvider ? liveProvider : provider);
+            if(liveProvider) CGDataProviderRelease(liveProvider);
             return font ? LC32GuestObjectForOwnedHostObject(font) : 0;
         }
         case LC32CoreGraphicsOpFontCopyTableForTag: {
@@ -1212,11 +1333,15 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
                 }
             }
 
+            CGDataProviderRef liveProvider =
+                SnapshotGuestDataProvider(provider);
             CGImageRef image = CGImageCreate(width, height,
                 bitsPerComponent, bitsPerPixel, bytesPerRow, space,
-                static_cast<CGBitmapInfo>(SlotU32(call, 6)), provider,
+                static_cast<CGBitmapInfo>(SlotU32(call, 6)),
+                liveProvider ? liveProvider : provider,
                 decode, shouldInterpolate != 0,
                 static_cast<CGColorRenderingIntent>(intentValue));
+            if(liveProvider) CGDataProviderRelease(liveProvider);
             return image ? LC32GuestObjectForOwnedHostObject(image) : 0;
         }
         case LC32CoreGraphicsOpImageCreateWithJPEGDataProvider:
@@ -1232,13 +1357,18 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             const bool shouldInterpolate = SlotU32(call, 2) != 0;
             const auto intent = static_cast<CGColorRenderingIntent>(
                 SlotU32(call, 3));
+            CGDataProviderRef liveProvider =
+                SnapshotGuestDataProvider(provider);
+            CGDataProviderRef sourceProvider =
+                liveProvider ? liveProvider : provider;
             CGImageRef image =
                 static_cast<LC32CoreGraphicsOpcode>(opcode) ==
                         LC32CoreGraphicsOpImageCreateWithJPEGDataProvider
-                    ? CGImageCreateWithJPEGDataProvider(provider, nullptr,
-                        shouldInterpolate, intent)
-                    : CGImageCreateWithPNGDataProvider(provider, nullptr,
-                        shouldInterpolate, intent);
+                    ? CGImageCreateWithJPEGDataProvider(sourceProvider,
+                        nullptr, shouldInterpolate, intent)
+                    : CGImageCreateWithPNGDataProvider(sourceProvider,
+                        nullptr, shouldInterpolate, intent);
+            if(liveProvider) CGDataProviderRelease(liveProvider);
             if(!image) return 0;
             return LC32GuestObjectForOwnedHostObject(image);
         }
@@ -2100,6 +2230,12 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
             CGImageRef image = SlotHostObject<CGImageRef>(call, 0);
             CGDataProviderRef provider = image
                 ? CGImageGetDataProvider(image) : nullptr;
+            if(provider) {
+                std::lock_guard<std::mutex> lock(dataProviderBackingsMutex);
+                const auto iterator = snapshotOriginalProviders.find(provider);
+                if(iterator != snapshotOriginalProviders.end())
+                    provider = iterator->second;
+            }
             return provider ? [(id)provider guest_self] : 0;
         }
         case LC32CoreGraphicsOpPathAddArc: {
@@ -2727,6 +2863,11 @@ u32 LC32_CoreGraphics_Dispatch(u32 opcode, u32 guestCall, u32) {
         }
     }
     return 0;
+}
+
+CGDataProviderRef LC32CoreGraphicsCopyLiveDataProvider(
+        CGDataProviderRef provider) {
+    return SnapshotGuestDataProvider(provider);
 }
 
 __END_DECLS

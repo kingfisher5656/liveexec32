@@ -2,6 +2,7 @@
 @import Foundation;
 
 #include "bridge.h"
+#include "../CoreGraphics/LC32CoreGraphicsHost.h"
 #include "../../GuestFrameworks/ImageIO/LC32ImageIOBridge.h"
 
 #include <cstddef>
@@ -326,8 +327,13 @@ extern "C" u32 LC32_ImageIO_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         if(!provider) return 0;
         GuestSourceOptions guestOptions(options);
         if(!guestOptions.get()) return 0;
-        return GuestForCreatedObject(LC32_IMAGEIO_NATIVE(CGImageSourceCreateWithDataProvider(
-            provider, guestOptions.get())));
+        CGDataProviderRef liveProvider =
+            LC32CoreGraphicsCopyLiveDataProvider(provider);
+        CGImageSourceRef source = LC32_IMAGEIO_NATIVE(
+            CGImageSourceCreateWithDataProvider(
+                liveProvider ? liveProvider : provider, guestOptions.get()));
+        if(liveProvider) CGDataProviderRelease(liveProvider);
+        return GuestForCreatedObject(source);
     }
     case LC32ImageIOOpSourceCreateWithData: {
         if(call.slotCount != 2) return 0;
@@ -439,8 +445,11 @@ extern "C" u32 LC32_ImageIO_Dispatch(u32 opcodeValue, u32 guestCall, u32) {
         CGDataProviderRef provider = SlotHostObject<CGDataProviderRef>(call, 1);
         bool final = static_cast<bool>(SlotU32(call, 2));
         if(!source || !provider) return 0;
+        CGDataProviderRef liveProvider =
+            LC32CoreGraphicsCopyLiveDataProvider(provider);
         LC32_IMAGEIO_NATIVE(CGImageSourceUpdateDataProvider(
-            source, provider, final));
+            source, liveProvider ? liveProvider : provider, final));
+        if(liveProvider) CGDataProviderRelease(liveProvider);
         return 0;
     }
     case LC32ImageIOOpSourceGetStatus: {
