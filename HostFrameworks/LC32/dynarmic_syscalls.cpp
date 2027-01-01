@@ -3,6 +3,11 @@
 #include "dynarmic_syscalls.h"
 #include "darwin_file_syscalls.h"
 #include "guest_mach_messages.h"
+#include "../../include/LC32GameProfile.h"
+#include "../../include/LC32UIKitCompatibilityConfig.h"
+
+#include <cmath>
+#include <CoreGraphics/CGBase.h>
 
 #include <poll.h>
 #include <termios.h>
@@ -200,6 +205,9 @@ static int CompleteGuestSysctlStorage(
  * For such bundles report the newest model the game knows instead.
  */
 extern "C" bool LC32UIKitGuestGetsClassicIPadScreen(void);
+#if LC32_UIKIT_COMPATIBILITY
+extern "C" CGFloat LC32UIKitGuestMainScreenScale(void);
+#endif
 
 /* The host's own model (the simulator names the simulated device). */
 static bool HostIsIPad() {
@@ -229,31 +237,35 @@ static const char *GuestMachineOverride() {
             /* Reported instead on an iPad host, where the game runs its
              * own iPad layout (nullptr: the same model). */
             const char *ipadMachine;
+            /* Skip unless running on an iPhone host at an effective 2x scale
+             * (Starfront forces 1x on iPad via UIDevice.model and only enters
+             * its Retina 960x640 / sprites_high_res.gla path when scale == 2). */
+            bool requirePhone2xScale;
         } overrides[] = {
-            { "com.gameloft.Asphalt6", nullptr, "iPhone4,1", nullptr },
+            { "com.gameloft.Asphalt6", nullptr, "iPhone4,1", nullptr, false },
             /* Asphalt 6 HD knows iPads up to the iPad 3 (class 12: A5
              * tier, contentScaleFactor 2) and treats newer models as an
              * unknown device. On an iPad it runs on the classic Retina
              * 768x1024 screen, so report the iPad it was made for. */
-            { "com.gameloft.Asphalt6ipad", nullptr, nullptr, "iPad3,1" },
+            { "com.gameloft.Asphalt6ipad", nullptr, nullptr, "iPad3,1", false },
             /* BioShock 1.3.5 maps only single-digit models up to iPhone7,x
              * (iPhone 6). Anything newer is "unsupported": every call
              * re-reads hw.machine and logs it (every frame; 200k lines),
              * and it gets no quality tier. */
-            { "com.2k.bioshock", "bioshock", "iPhone7,2", nullptr },
+            { "com.2k.bioshock", "bioshock", "iPhone7,2", nullptr, false },
             /* Dead Space 1.3.34 (-[PlatformImpl getDeviceType]) maps only up
              * to "iPhone5," (11). Newer models like "iPhone15,2" fall through
              * to unknown (0), dropping Application::IsTierIPad2()/GetTierFlags
              * to the legacy OpenGL ES 1.1 fallback (RGB565 + HemisphereMap
              * whose tiny specular dots flash on moving armor) instead of the
              * OpenGL ES 2.0 shader + published_ipad2 specular-cubemap tier. */
-            { "com.ea.deadspace.bv", nullptr, "iPhone5,1", nullptr },
-            { "com.ea.deadspace.inc", nullptr, "iPhone5,1", nullptr },
+            { "com.ea.deadspace.bv", nullptr, "iPhone5,1", nullptr, false },
+            { "com.ea.deadspace.inc", nullptr, "iPhone5,1", nullptr, false },
             /* Horn (UE3, SDK 6.0) inspects only [machine characterAtIndex:6]
              * for "iPhone" models and treats < '5' as unsupported, so two-digit
              * models like "iPhone15,2" read '1' and fall into IOS_Unknown (11).
              * Report iPhone 5 (enum 3), its highest widescreen iPhone tier. */
-            { "com.zynga.phosphor.horn.1", "HornGame", "iPhone5,1", nullptr },
+            { "com.zynga.phosphor.horn.1", "HornGame", "iPhone5,1", nullptr, false },
             /* Real Racing 2 1.13.03 (SettingsLoader::findPlistMatch) picks the
              * res/eds/<model>.plist with the longest common prefix. Two-digit
              * models such as "iPhone15,2" share "iPhone1" (7 chars) with
@@ -262,7 +274,21 @@ static const char *GuestMachineOverride() {
              * mtRenderGLPP::bindShader(). Report iPhone 5, its highest phone
              * profile (568-pt widescreen, GL_ES_2, anisotropic filtering);
              * 1.0.0 only checks for "iPhone1,2". */
-            { "com.firemint.realracing2", "RealRacing2", "iPhone5,1", nullptr },
+            { "com.firemint.realracing2", "RealRacing2", "iPhone5,1", nullptr, false },
+            /* Starfront Collision (iPhone, 2011) maps "iPhone3,1" to model 13
+             * while any newer "iPhone*" falls through to generic 19. Its Retina
+             * checks test strictly for == 13, so on modern iPhones at 2x scale
+             * (640x960) fullscreen backgrounds (start_loading_bg.tga) are drawn
+             * with 480x320 coordinates (cropping the title screen to its
+             * top-left quadrant) and low-res sprites_ipad.gla / SD loading art
+             * are loaded instead of sprites_high_res.gla / _highres assets.
+             * Gate on iPhone host + effective 2x scale: SpaceFracture forces 1x
+             * when UIDevice.model contains "iPad" and compares scale == 2.0f
+             * strictly, so 1x, 3x, and iPad hosts load SD sprites.gla and need
+             * 480x320 coordinates. iPad HD uses "com.gameloft.StarFrontiPad" /
+             * "Starfront" and is unaffected. */
+            { "com.gameloft.StarfrontEMEA", "SpaceFracture", "iPhone3,1", nullptr, true },
+            { "com.gameloft.Starfront", nullptr, "iPhone3,1", nullptr, true },
             /* Early Unreal Engine 4 (IOSPlatformMisc GetIOSDeviceType)
              * knows iPhone models up to iPhone7,x (iPhone 6 / 6 Plus) and
              * stops with LowLevelFatalError "This IOS device type is not
@@ -271,7 +297,7 @@ static const char *GuestMachineOverride() {
              * iPad an iPhone model makes it show its 16:9 iPhone 6 launch
              * art stretched over the 4:3 screen; its newest known iPad is
              * the iPad Air (A7, Metal). */
-            { "com.epicgames.ZenGarden", nullptr, "iPhone7,2", "iPad4,1" },
+            { "com.epicgames.ZenGarden", nullptr, "iPhone7,2", "iPad4,1", false },
         };
         /* NSBundle.mainBundle is the guest .app under LiveContainer (and in
          * the simulator harness); CFBundleGetMainBundle may not be. */
@@ -298,6 +324,19 @@ static const char *GuestMachineOverride() {
             const bool byExecutable = executable && entry.executable &&
                 strcmp(executable, entry.executable) == 0;
             if(byIdentifier || byExecutable) {
+                if(entry.requirePhone2xScale) {
+                    if(HostIsIPad()) return nullptr;
+#if LC32_UIKIT_COMPATIBILITY
+                    const double scale =
+                        static_cast<double>(LC32UIKitGuestMainScreenScale());
+                    if(std::fabs(scale - 2.0) >= 0.01) return nullptr;
+#else
+                    const double requested =
+                        LC32GameProfileRenderScaleOverride();
+                    if(requested > 0 && std::fabs(requested - 2.0) >= 0.01)
+                        return nullptr;
+#endif
+                }
                 /* An iPad-only game (no phone model) always gets its iPad
                  * model on an iPad. A universal one gets it only with the
                  * classic iPad screen (UIKit.mm); left on this iPad's own
