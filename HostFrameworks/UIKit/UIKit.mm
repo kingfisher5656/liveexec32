@@ -8542,8 +8542,42 @@ extern "C" void LC32UIKitDidSetGuestAutoresizingMask(id object) {
     }
 }
 
+static const void *LC32LegacyCanvasSiblingFitPendingKey =
+    &LC32LegacyCanvasSiblingFitPendingKey;
+
+static void LC32ScheduleLegacyCanvasSiblingFit(
+        LC32LegacyIPadContainerController *container) {
+    if(!container || objc_getAssociatedObject(
+            container, LC32LegacyCanvasSiblingFitPendingKey)) {
+        return;
+    }
+    objc_setAssociatedObject(container, LC32LegacyCanvasSiblingFitPendingKey,
+        @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        objc_setAssociatedObject(container,
+            LC32LegacyCanvasSiblingFitPendingKey, nil,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [container fitGuestCanvasSiblings];
+    });
+}
+
 extern "C" void LC32UIKitScheduleLegacyOverlayLayout(
         id object, id addedSubview) {
+    if(!addedSubview && pthread_main_np() &&
+            LC32GetGuestExecutableSDKVersion() < 0x80000 &&
+            LC32GuestUsesFixedLandscapePhoneCanvas() &&
+            [object isKindOfClass:UIView.class]) {
+        UIView *view = (UIView *)object;
+        UIView *superview = LC32NativeViewSuperview(view);
+        if([superview isKindOfClass:UIWindow.class]) {
+            UIWindow *window = (UIWindow *)superview;
+            LC32LegacyIPadContainerController *container =
+                window.guest_selfOrNull ? LC32LegacyContainerForWindow(window) : nil;
+            if(container && view != container.viewIfLoaded) {
+                LC32ScheduleLegacyCanvasSiblingFit(container);
+            }
+        }
+    }
     if(!LC32UIKitLegacyCompatibilityEnabled()) return;
     if(!pthread_main_np() || LC32GetGuestExecutableSDKVersion() >= 0x80000) {
         return;
@@ -8960,6 +8994,19 @@ static void LC32RestoreLegacyCanvasSiblingViews(UIWindow *window) {
     }
 }
 
+static bool LC32ViewHasPresentingController(UIView *view) {
+    if(!view) return false;
+    using ObjectGetter = id (*)(id, SEL);
+    static ObjectGetter nextResponder = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIView.class, @selector(nextResponder)));
+    static ObjectGetter presenting = reinterpret_cast<ObjectGetter>(
+        class_getMethodImplementation(UIViewController.class,
+            @selector(presentingViewController)));
+    id next = nextResponder(view, @selector(nextResponder));
+    return next && LC32ClassIsUIViewController(object_getClass(next)) &&
+        presenting(next, @selector(presentingViewController)) != nil;
+}
+
 static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
                                             UIView *canvasView) {
     UIWindow *window = containerView.window;
@@ -8967,21 +9014,25 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
             !LC32GuestUsesFixedLandscapePhoneCanvas()) return;
     const CGRect area = [canvasView convertRect:canvasView.bounds
                                          toView:window];
+    const CGFloat canvasShort = LC32GuestPhoneCanvasShortEdge();
     const CGFloat canvasLong = LC32GuestPhoneCanvasLongEdge();
     constexpr CGFloat epsilon = 0.5;
     bool hasSiblings = false;
-    for(UIView *view in LC32NativeViewSubviews(window)) {
+    NSArray<UIView *> *subviews = LC32NativeViewSubviews(window);
+    const NSUInteger containerIndex =
+        [subviews indexOfObjectIdenticalTo:containerView];
+    for(NSUInteger idx = 0; idx < subviews.count; ++idx) {
+        UIView *view = subviews[idx];
         if(view == containerView || !view.guest_selfOrNull) continue;
         const CGSize size = LC32NativeViewBounds(view).size;
-        if(fabs(size.width - LC32GuestPhoneCanvasShortEdge()) >= epsilon ||
-                fabs(size.height - canvasLong) >= epsilon) continue;
-        const CGFloat scale = area.size.width / size.width;
-        if(!(scale > 0) || !isfinite(scale)) continue;
-        hasSiblings = true;
-        const CGAffineTransform newTransform =
-            CGAffineTransformMakeScale(scale, scale);
-        const CGPoint newCenter = CGPointMake(
-            CGRectGetMidX(area), CGRectGetMidY(area));
+        const bool isPortraitCanvas =
+            fabs(size.width - canvasShort) < epsilon &&
+            fabs(size.height - canvasLong) < epsilon;
+        const bool isLandscapeCanvas =
+            fabs(size.width - canvasLong) < epsilon &&
+            fabs(size.height - canvasShort) < epsilon;
+        if(!isPortraitCanvas && !isLandscapeCanvas) continue;
+
         NSValue *savedValue = objc_getAssociatedObject(
             view, LC32LegacyCanvasSiblingStateKey);
         LC32LegacyCanvasSiblingState state;
@@ -9000,14 +9051,52 @@ static void LC32FitLegacyCanvasSiblingViews(UIView *containerView,
             state.originalTransform = curTransform;
             state.originalCenter = curCenter;
         }
+
+        CGAffineTransform newTransform = CGAffineTransformIdentity;
+        if(isPortraitCanvas) {
+            const CGFloat scale = area.size.width / size.width;
+            if(!(scale > 0) || !isfinite(scale)) continue;
+            hasSiblings = true;
+            newTransform = CGAffineTransformMakeScale(scale, scale);
+        } else {
+            /* A quarter-turned landscape sibling (e.g. a 568x320 movie proxy
+             * rotated ±90° to fill the 320x568 portrait window, as in Iron
+             * Man 3) scales around its own ±90° transform into the fitted
+             * canvas area. */
+            if(area.size.height <= area.size.width ||
+                    LC32ViewHasPresentingController(view) ||
+                    !LC32TransformIsQuarterTurn(state.originalTransform) ||
+                    fabs(state.originalCenter.x - canvasShort * 0.5) > 1.0 ||
+                    fabs(state.originalCenter.y - canvasLong * 0.5) > 1.0) {
+                continue;
+            }
+            const CGFloat scale = MIN(area.size.width / canvasShort,
+                                      area.size.height / canvasLong);
+            if(!(scale > 0) || !isfinite(scale)) continue;
+            if(containerIndex != NSNotFound && idx < containerIndex) {
+                hasSiblings = true;
+            }
+            newTransform = CGAffineTransformScale(
+                state.originalTransform, scale, scale);
+        }
+
+        const CGPoint newCenter = CGPointMake(
+            CGRectGetMidX(area), CGRectGetMidY(area));
         state.appliedTransform = newTransform;
         state.appliedCenter = newCenter;
         objc_setAssociatedObject(view, LC32LegacyCanvasSiblingStateKey,
             [NSValue valueWithBytes:&state
                            objCType:@encode(LC32LegacyCanvasSiblingState)],
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        LC32NativeSetViewTransform(view, newTransform);
-        LC32NativeSetViewCenter(view, newCenter);
+        if(!LC32TransformNearlyEquals(curTransform, newTransform) ||
+                fabs(curCenter.x - newCenter.x) > 0.01 ||
+                fabs(curCenter.y - newCenter.y) > 0.01) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            LC32NativeSetViewTransform(view, newTransform);
+            LC32NativeSetViewCenter(view, newCenter);
+            [CATransaction commit];
+        }
     }
     if(!hasSiblings) return;
     containerView.backgroundColor = UIColor.clearColor;
@@ -10670,9 +10759,7 @@ static void LC32WindowDidAddSubview(id self, SEL _cmd, UIView *subview) {
     LC32LegacyIPadContainerController *container =
         LC32LegacyContainerForWindow(window);
     if(!container || subview == container.viewIfLoaded) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [container fitGuestCanvasSiblings];
-    });
+    LC32ScheduleLegacyCanvasSiblingFit(container);
 }
 
 static LC32LegacyIPadContainerController *LC32LegacyContainerForCanvasChild(
