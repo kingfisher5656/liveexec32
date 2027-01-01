@@ -1769,6 +1769,52 @@ CALayer *LC32FindLegacyDirectPortraitViewLayer(
     return candidate;
 }
 
+/* Fallback for rootless fixed-landscape phone games (e.g. Horror Racing) that
+ * have no CAEAGLLayer in the window and instead place 480x320/568x320 UIKit
+ * views directly inside the portrait UIWindow with a pure ±90° transform. */
+CALayer *LC32FindLegacyDirectQuarterTurnedCanvasLayer(
+        UIWindow *window, UIViewController *nativeRoot) {
+    UIView *nativeRootView = nil;
+    if(nativeRoot) LC32NativeViewIfLoaded(nativeRoot, &nativeRootView);
+    static Class transitionViewClass = NSClassFromString(@"UITransitionView");
+    CALayer *candidate = nil;
+    for(UIView *subview in [LC32NativeViewSubviews(window) reverseObjectEnumerator]) {
+        if(subview == nativeRootView || LC32NativeViewHidden(subview)) continue;
+        if(transitionViewClass && [subview isKindOfClass:transitionViewClass]) {
+            continue;
+        }
+        CALayer *layer = LC32NativeViewLayer(subview);
+        if(!layer || LC32ObjectUsesGuestClass(layer)) return nil;
+        if(CATransform3DIsIdentity(layer.transform) &&
+                LC32LayerHasLandscapePhoneCanvasSize(layer)) {
+            return nil;
+        }
+        if(!candidate && LC32LegacyLayerIsQuarterTurnedPortraitCanvas(layer)) {
+            candidate = layer;
+        }
+    }
+    return candidate;
+}
+
+bool LC32GuestWindowOverridesPlacement(UIWindow *window) {
+    if(!LC32ObjectUsesGuestClass(window)) return false;
+    static const SEL placementSelectors[] = {
+        @selector(setTransform:),
+        @selector(setCenter:),
+        @selector(setBounds:),
+        @selector(setFrame:),
+        @selector(layoutSubviews),
+    };
+    for(Class current = object_getClass(window);
+            current && [(id)current isGuestClass];
+            current = class_getSuperclass(current)) {
+        for(SEL selector : placementSelectors) {
+            if(LC32ClassOwnMethod(current, selector)) return true;
+        }
+    }
+    return false;
+}
+
 bool LC32TransformIsQuarterTurn(CATransform3D transform) {
     if(!CATransform3DIsAffine(transform)) return false;
     const CGAffineTransform t = CATransform3DGetAffineTransform(transform);
@@ -2409,7 +2455,7 @@ bool LC32WindowHasScenePortraitSize(UIWindow *window, CALayer *windowLayer) {
 
 bool LC32RootlessWindowNeedsTurnedPlacement(
         UIWindow *window, CALayer *windowLayer) {
-    if(!windowLayer || LC32ObjectUsesGuestClass(window)) return false;
+    if(!windowLayer || LC32GuestWindowOverridesPlacement(window)) return false;
     if(LC32WindowIsPortraitHostedLandscape(window)) return true;
     CGRect viewport;
     /* A scene-sized window normally sits in transform layers UIKit
@@ -4812,6 +4858,10 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             portraitRenderer = LC32FindLegacyDirectPortraitViewLayer(
                 window, nativeRoot);
         }
+        if(!portraitRenderer) {
+            portraitRenderer = LC32FindLegacyDirectQuarterTurnedCanvasLayer(
+                window, nativeRoot);
+        }
     } else {
         for(CALayer *layer in windowLayer.sublayers) {
             if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
@@ -4851,13 +4901,22 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
      * when held the other way. Top Gear Stunt School (landscape window,
      * no Info.plist side) does the same; its canvas stayed on the first
      * listed side, so it showed upside down on the other one. */
+    const UIInterfaceOrientation sceneSide =
+        window.windowScene.interfaceOrientation;
     const long gameSide = rootlessPhoneCanvas &&
             LC32UIKitRootlessStatusBarOrientationFollowsGuest(window)
         ? LC32UIKitGuestRootlessStatusBarSide() : 0;
+    const bool sceneLockedToOneLandscapeSide =
+        UIInterfaceOrientationIsLandscape(sceneSide) &&
+        (LC32GuestInterfacePolicy().declaredOrientations &
+         UIInterfaceOrientationMaskLandscape) !=
+            UIInterfaceOrientationMaskLandscape;
     const UIInterfaceOrientation rendererSide = quarterTurnedRenderer
-        ? (portraitRenderer.affineTransform.b > 0
-            ? UIInterfaceOrientationLandscapeRight
-            : UIInterfaceOrientationLandscapeLeft)
+        ? (sceneLockedToOneLandscapeSide
+            ? sceneSide
+            : (portraitRenderer.affineTransform.b > 0
+                ? UIInterfaceOrientationLandscapeRight
+                : UIInterfaceOrientationLandscapeLeft))
         : UIInterfaceOrientationUnknown;
     const UIInterfaceOrientation orientation =
         rendererSide != UIInterfaceOrientationUnknown
@@ -4955,8 +5014,6 @@ bool LC32FitLegacyDirectWindowLayers(UIWindow *window) {
             LC32GuestInterfacePolicy().preferredOrientation) != 0;
     const bool canvasSized = portraitRootlessWindow && !guestChoseSide &&
         LC32WindowHasGuestPortraitCanvasSize(windowLayer);
-    const UIInterfaceOrientation sceneSide =
-        window.windowScene.interfaceOrientation;
     const bool followsScene = !quarterTurnedRenderer &&
         (sceneSized || canvasSized) &&
         !LC32ObjectUsesGuestClass(window) &&
@@ -10654,7 +10711,9 @@ extern "C" void LC32UIKitDidSetGuestTransform(id object) {
     if(window && LC32WindowUsesRootlessPhoneCanvas(window)) {
         CALayer *layer = LC32NativeViewLayer(view);
         static Class eaglLayerClass = NSClassFromString(@"CAEAGLLayer");
-        if(eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) {
+        if((eaglLayerClass && [layer isKindOfClass:eaglLayerClass]) ||
+                (LC32NativeViewSuperview(view) == window &&
+                 LC32LegacyLayerIsQuarterTurnedPortraitCanvas(layer))) {
             LC32ScheduleRootlessWindowLayerLayout(window);
         }
     }
