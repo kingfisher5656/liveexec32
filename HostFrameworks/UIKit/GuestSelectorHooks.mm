@@ -561,6 +561,7 @@ static void LC32InstallGuestMusicPlayerHooks(const struct mach_header *, intptr_
 @end
 
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void);
+extern "C" bool LC32UIKitControllerIsInPortraitHostedCanvas(UIViewController *);
 extern "C" uint32_t LC32GetGuestExecutableSDKVersion(void);
 extern "C" bool LC32UIKitGuestKeepsStatusBarHidden(void);
 extern "C" bool LC32UIKitGuestStatusBarOrientationIsCosmetic(UIWindow *);
@@ -971,11 +972,16 @@ static void LC32GuestFinishForwardStatusBarOrientation(
 
 /*
  * Before iOS 8 a controller whose view is in no window yet answered with the
- * application's orientation. Modern UIKit asks the scene, which stays portrait
+ * application's orientation, and a root controller shown landscape answered
+ * with that landscape side. Modern UIKit asks the scene, which stays portrait
  * for a landscape game started upright. Unity 4 sizes its surface from its
  * splash controller, in the window and landscape, and then from the in-game
  * one, not shown yet: told portrait, it went back to a portrait surface while
  * the first scene laid out its controls (Honkai Gakuen: zoomed and cut off).
+ * Likewise, a GLKViewController inside a portrait-hosted canvas container
+ * (Modern Command: leGLViewController) swaps its portrait view.frame size to
+ * landscape only when interfaceOrientation is landscape; told portrait, it
+ * ignored the resize and left the renderer stretched and zoomed at 320x480.
  */
 @interface UIViewController (LC32GuestInterfaceOrientation)
 - (UIInterfaceOrientation)lc32_guestInterfaceOrientation;
@@ -1002,9 +1008,12 @@ static void LC32GuestFinishForwardStatusBarOrientation(
         return ((ObjectGetter)class_getMethodImplementation(cls, selector))(
             object, selector);
     };
-    if(get(UIViewController.class, self, @selector(parentViewController)) ||
-            get(UIViewController.class, self,
-                @selector(presentingViewController))) return native;
+    if(get(UIViewController.class, self, @selector(presentingViewController)))
+        return native;
+    if(LC32UIKitControllerIsInPortraitHostedCanvas(self))
+        return (UIInterfaceOrientation)hosted;
+    if(get(UIViewController.class, self, @selector(parentViewController)))
+        return native;
     UIView *view = get(UIViewController.class, self, @selector(viewIfLoaded));
     if(view && get(UIView.class, view, @selector(window))) return native;
     return (UIInterfaceOrientation)hosted;

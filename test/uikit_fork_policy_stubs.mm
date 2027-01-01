@@ -46,6 +46,9 @@ extern "C" bool LC32UIKitModernIPadRootKeepsPortrait(
 extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void) { return 0; }
 extern "C" void LC32UIKitPortraitHostedSideChanged(UIInterfaceOrientation) {}
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *) { return false; }
+extern "C" bool LC32UIKitControllerIsInPortraitHostedCanvas(UIViewController *) {
+    return false;
+}
 extern "C" void LC32UIKitWindowRootControllerChanged(UIWindow *) {}
 extern "C" void LC32UIKitSyncLegacyPortraitWindow(UIWindow *, bool) {}
 extern "C" void LC32UIKitWindowLayersRebuilt(UIWindow *) {}

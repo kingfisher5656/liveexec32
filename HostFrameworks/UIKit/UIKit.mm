@@ -5502,9 +5502,11 @@ static void LC32RotateClassicIPadGLRootAtLaunch(UIWindow *window,
     }
 }
 
-/* The gate is open: ask portrait-canvas roots on a fixed landscape canvas
+/* The gate is open: ask phone-canvas roots on a fixed landscape canvas
  * whether they allow landscape only (LC32LegacyRootControllerTurnsLandscape),
- * and refit those that do. */
+ * refit portrait-canvas roots that do, and publish their narrower orientation
+ * mask to the container so tilting upright after a sideways launch does not
+ * rotate the scene to portrait. */
 static bool LC32LegacyRootControllerTurnsLandscape(
     UIViewController *controller, UIView *contentView);
 static void LC32TurnLandscapeOnlyRootCanvasesAfterStartup(void) {
@@ -5516,8 +5518,8 @@ static void LC32TurnLandscapeOnlyRootCanvasesAfterStartup(void) {
             LC32LegacyIPadContainerController *container =
                 LC32LegacyContainerForWindow(window);
             if(!container || !container.isViewLoaded ||
-                    container.geometryMode !=
-                        LC32LegacyIPadGeometryModePreservePhonePortraitCanvas)
+                    !LC32GeometryModePreservesPhoneCanvas(
+                        container.geometryMode))
                 continue;
             UIViewController *content = container.guestContentController;
             UIView *contentView = nil;
@@ -5525,8 +5527,16 @@ static void LC32TurnLandscapeOnlyRootCanvasesAfterStartup(void) {
                     !contentView ||
                     !LC32LegacyRootControllerTurnsLandscape(content, contentView))
                 continue;
-            [container fitGuestContentForViewport:container.view.bounds
-                hostOrientation:UIInterfaceOrientationUnknown];
+            if(container.geometryMode ==
+                    LC32LegacyIPadGeometryModePreservePhonePortraitCanvas) {
+                [container fitGuestContentForViewport:container.view.bounds
+                    hostOrientation:UIInterfaceOrientationUnknown];
+            }
+            if(@available(iOS 16.0, *)) {
+                if(!LC32WindowIsPortraitHosted(window)) {
+                    [container setNeedsUpdateOfSupportedInterfaceOrientations];
+                }
+            }
         }
     }
 }
@@ -5984,6 +5994,10 @@ bool LC32LegacyGLRootTurnsLandscape(UIViewController *controller,
 
 /* @YES or @NO once a controller was asked; see below. */
 static char LC32LegacyRootControllerTurnsLandscapeKey;
+/* Landscape-only orientation mask resolved by
+ * LC32LegacyRootControllerTurnsLandscape, preserved across repeated
+ * LC32ApplyLegacyWindowPolicy calls (e.g. a second makeKeyAndVisible). */
+static char LC32LegacyRootControllerLandscapeMaskKey;
 
 /* The constant a guest method returns when its code is nothing else: Thumb
  * `movs r0, #imm8; bx lr` or ARM `mov r0, #imm; bx lr` (Battleship Craft's
@@ -6088,6 +6102,13 @@ static bool LC32LegacyRootControllerTurnsLandscape(
         objc_setAssociatedObject(controller,
             &LC32LegacyRootControllerTurnsLandscapeKey, answer,
             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if(landscapeOnly) {
+            objc_setAssociatedObject(controller,
+                &LC32LegacyRootControllerLandscapeMaskKey, @(mask),
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(controller, LC32LegacyOrientationMaskKey,
+                @(mask), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         fprintf(stderr, "LC32: root controller %s supports 0x%lx%s%s\n",
             object_getClassName(controller), (unsigned long)mask,
             fromCode ? " (constant in its code)" : "",
@@ -7287,6 +7308,11 @@ UIInterfaceOrientationMask LC32SupportedOrientationsForController(
              * initialized renderer explicitly requests a landscape side,
              * keep the native wrapper and scene on that exact side. */
             return requestedMask;
+        }
+        if(NSNumber *landscapeMask = objc_getAssociatedObject(
+                controller, &LC32LegacyRootControllerLandscapeMaskKey)) {
+            return (UIInterfaceOrientationMask)
+                landscapeMask.unsignedLongLongValue;
         }
         /* Renderer-era shouldAutorotate implementations can consult GL state
          * which is not initialized while UIKit installs the root. */
@@ -10079,6 +10105,33 @@ extern "C" NSInteger LC32UIKitPortraitHostedStatusBarOrientation(void) {
 /* LegacyRotation.mm: only this window's hosted turns are announced. */
 extern "C" bool LC32UIKitWindowIsPortraitHosted(UIWindow *window) {
     return LC32WindowIsPortraitHosted(window);
+}
+
+/* GuestSelectorHooks.mm: true when controller is hosted inside a
+ * portrait-hosted fixed phone canvas container. Its view is shown landscape
+ * while the host scene stays portrait, so -[UIViewController interfaceOrientation]
+ * should report the hosted landscape side rather than Portrait. */
+extern "C" bool LC32UIKitControllerIsInPortraitHostedCanvas(
+        UIViewController *controller) {
+    if(!controller || !pthread_main_np() ||
+            !LC32GuestUsesFixedLandscapePhoneCanvas())
+        return false;
+    UIViewController *parent = LC32NativeParentViewController(controller);
+    unsigned depth = 0;
+    while(parent && depth++ < 16) {
+        if([parent isKindOfClass:LC32LegacyIPadContainerController.class]) {
+            LC32LegacyIPadContainerController *container =
+                (LC32LegacyIPadContainerController *)parent;
+            if(!LC32GeometryModePreservesPhoneCanvas(container.geometryMode))
+                return false;
+            UIView *containerView = nil;
+            UIWindow *window = LC32NativeViewIfLoaded(container, &containerView)
+                ? LC32NativeViewWindow(containerView) : nil;
+            return !window || LC32WindowIsPortraitHosted(window);
+        }
+        parent = LC32NativeParentViewController(parent);
+    }
+    return false;
 }
 
 /* Read by the guest-only -[UIApplication setStatusBarOrientation:] hooks in
